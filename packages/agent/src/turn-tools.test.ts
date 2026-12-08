@@ -197,27 +197,6 @@ describe('runToolCalls 参数与分发', () => {
     assert.equal(state.draft.version, 0);
   });
 
-  it('reference 分发 api / block；未知 scope 在 schema 层拒绝', async () => {
-    const { ctx, store } = context();
-    const out = await runToolCalls(
-      [
-        call('reference', { scope: 'api', query: 'walls' }, 0),
-        call('reference', { scope: 'block', query: '楼梯' }, 1),
-        call('reference', { scope: 'example', query: 'walls' }, 2),
-      ],
-      new Set(),
-      initialToolState(),
-      ctx,
-    );
-    store.close();
-    const [api, block, invalid] = texts(out);
-    assert.match(api ?? '', /API · walls/);
-    assert.match(api ?? '', /wallsOptions/);
-    assert.match(block ?? '', /Block · 楼梯/);
-    assert.match(block ?? '', /oak_stairs/);
-    assert.match(invalid ?? '', /^参数不合法，没有执行：scope：/);
-  });
-
   it('没有代码时 check_code、没有存档时 view_building 都给出提示', async () => {
     const { ctx, store } = context();
     const out = await runToolCalls(
@@ -489,29 +468,6 @@ describe('write_design / read_design（AGENT-SPEC §4.5）', () => {
     await runToolCalls([call('write_design', { content: '# 设计\n- 任务目标' }, 0)], new Set(), state, ctx);
     const read = await runToolCalls([call('read_design', {}, 0)], new Set(), state, ctx);
     assert.deepEqual(texts(read), ['# 设计\n- 任务目标']);
-    store.close();
-  });
-
-  it('read_design：有已确认设计源时标注只读来源；write_design 只改自写注记', async () => {
-    const { ctx, store } = context();
-    const state = initialToolState(undefined, {
-      content: '# 设计摘要\n- 概念：茶亭',
-      kind: 'digest',
-      confirmed: true,
-    });
-    const readSource = await runToolCalls([call('read_design', {}, 0)], new Set(), state, ctx);
-    const sourceText = texts(readSource)[0] ?? '';
-    assert.match(sourceText, /【已确认设计源（只读；确定性摘要，完整 design\.md 未随 run 传入）】/);
-    assert.match(sourceText, /完整 design 未随 run 传入/);
-    assert.match(sourceText, /本 run 尚未写设计注记/);
-    await runToolCalls([call('write_design', { content: '# 施工注记' }, 0)], new Set(), state, ctx);
-    assert.equal(state.sourceDesign?.content, '# 设计摘要\n- 概念：茶亭', 'write_design 不得覆盖设计源');
-    assert.equal(state.design, '# 施工注记');
-    const readBoth = await runToolCalls([call('read_design', {}, 0)], new Set(), state, ctx);
-    const bothText = texts(readBoth)[0] ?? '';
-    assert.ok(bothText.includes('# 设计摘要\n- 概念：茶亭'));
-    assert.ok(bothText.includes('# 施工注记'));
-    assert.ok(bothText.indexOf('【已确认设计源') < bothText.indexOf('【本 run 的 write_design 注记'));
     store.close();
   });
 

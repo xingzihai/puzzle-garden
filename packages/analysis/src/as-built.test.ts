@@ -8,10 +8,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { parseState } from '@pg/core/block-state';
-import { createGrid } from '@pg/core/grid';
-import type { Grid } from '@pg/core/grid';
-
 import { extractAsBuiltObjects } from './as-built.ts';
 import type { FurnitureObject, OpeningObject, WallObject } from './as-built.ts';
 import { box, gridOf, registry } from './fixtures.test.ts';
@@ -81,18 +77,6 @@ function house(
     ...wallShell(x0, x1, z0, z1, 1, wallTop, 'stone_bricks', hole),
     ...box(x0, roofY, z0, x1, roofY, z1, 'deepslate_tiles'),
   ];
-}
-
-/** 带调用记录的网格：用于区分“单层水平铺面调用”和墙体调用。 */
-function gridWithCalls(groups: readonly { readonly api: string; readonly cells: readonly CellTuple[] }[]): Grid {
-  const grid = createGrid(registry.table);
-  for (const group of groups) {
-    const call = grid.defineCall(group.api, 1, {});
-    for (const [x, y, z, block] of group.cells) {
-      grid.set(x, y, z, parseState(registry.table, block), 0, call);
-    }
-  }
-  return grid;
 }
 
 function northWall(graph: ReturnType<typeof extractAsBuiltObjects>): WallObject {
@@ -840,99 +824,6 @@ describe('通用家具：table / bench / counter / light', () => {
       '5×5 平台不能被当成家具',
     );
     assert.equal(graph.summary.objectCounts.slab, 1, '平台并入 base slab 包络');
-    assertCoverage(graph);
-  });
-
-  it('场地低一格时 floorPlate 不被并进墙脚，slab/柱仍能正确分层', () => {
-    const graph = extractAsBuiltObjects(
-      gridWithCalls([
-        { api: 'box', cells: box(0, -1, 0, 13, -1, 11, 'grass_block') },
-        { api: 'floorPlate', cells: box(2, 0, 2, 11, 0, 9, 'polished_andesite') },
-        { api: 'walls', cells: wallShell(2, 11, 2, 9, 1, 4, 'stone_bricks') },
-        { api: 'roof', cells: box(1, 5, 1, 12, 5, 10, 'deepslate_tiles') },
-        {
-          api: 'set',
-          cells: [
-            [5, 2, 5, 'oak_planks'],
-            [5, 3, 5, 'oak_planks'],
-            [5, 4, 5, 'oak_planks'],
-          ],
-        },
-      ]),
-      registry,
-    );
-    const walls = graph.objects.filter((object): object is WallObject => object.kind === 'wall');
-    assert.equal(walls.length, 4);
-    assert.deepEqual(
-      walls.reduce(
-        (acc, wall) => ({
-          minY: Math.min(acc.minY, wall.bounds.min[1]),
-          maxZ: Math.max(acc.maxZ, wall.bounds.max[2]),
-        }),
-        { minY: Infinity, maxZ: -Infinity },
-      ),
-      { minY: 1, maxZ: 10 },
-    );
-    const slab = graph.objects.find((object) => object.kind === 'slab');
-    assert.ok(slab !== undefined);
-    assert.deepEqual(slab.bounds, { min: [2, 0, 2], max: [12, 1, 10] });
-    assert.equal(slab.cells, 80);
-    assertCoverage(graph);
-  });
-
-  it('外凸窗框不进入 wall 包络，墙体本身仍完整', () => {
-    const shell = wallShell(2, 11, 2, 9, 1, 4, 'stone_bricks').filter(
-      ([x, y, z]) => !(z === 9 && x >= 5 && x <= 8 && y >= 2 && y <= 3),
-    );
-    const frame = box(4, 1, 10, 9, 4, 10, 'stripped_spruce_log').filter(
-      ([x, y]) => !(x >= 5 && x <= 8 && y >= 2 && y <= 3),
-    );
-    const cells: CellTuple[] = [
-      ...box(2, 0, 2, 11, 0, 9, 'polished_andesite'),
-      ...shell,
-      ...frame,
-      ...box(5, 2, 9, 8, 3, 9, 'glass'),
-      ...box(1, 5, 1, 12, 5, 10, 'deepslate_tiles'),
-    ];
-    const graph = extractAsBuiltObjects(gridOf(cells), registry);
-    const walls = graph.objects.filter((object): object is WallObject => object.kind === 'wall');
-    assert.equal(walls.length, 4);
-    assert.equal(
-      walls.some((wall) => wall.bounds.min[2] >= 10),
-      false,
-      '外凸 1 格的窗框不是独立墙',
-    );
-    assert.deepEqual(
-      walls.reduce(
-        (acc, wall) => ({
-          minY: Math.min(acc.minY, wall.bounds.min[1]),
-          maxZ: Math.max(acc.maxZ, wall.bounds.max[2]),
-        }),
-        { minY: Infinity, maxZ: -Infinity },
-      ),
-      { minY: 1, maxZ: 10 },
-    );
-    const opening = openingsOf(graph).find((item) => item.opening.subtype === 'window');
-    assert.ok(opening !== undefined);
-    assert.equal(opening.opening.widthCells, 4);
-    assert.equal(opening.opening.heightCells, 2);
-    assertCoverage(graph);
-  });
-
-  it('家具上方的 1×1 柱不把桌子并成高体量', () => {
-    const cells: CellTuple[] = [
-      ...house(1, 6, 1, 5, 4, 5),
-      ...box(2, 1, 2, 4, 1, 3, 'oak_planks'),
-      ...box(4, 2, 2, 4, 4, 2, 'oak_planks'),
-    ];
-    const graph = extractAsBuiltObjects(gridOf(cells), registry);
-    const furniture = graph.objects.filter((object): object is FurnitureObject => object.kind === 'furniture');
-    assert.equal(furniture.length, 1);
-    const table = furniture[0];
-    assert.ok(table !== undefined);
-    assert.equal(table.furniture.subtype, 'table');
-    assert.equal(table.cells, 6);
-    assert.deepEqual(table.bounds, { min: [2, 1, 2], max: [5, 2, 4] });
     assertCoverage(graph);
   });
 

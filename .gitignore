@@ -13,6 +13,19 @@ node_modules/
 # Minecraft 官方资源（.work/mc-assets/）只在本机使用，禁止提交 jar / 贴图 / 官方模型 JSON。
 .work/
 
-# Graphify 知识图谱：本地生成物，不入库（公开仓库不跟踪 10MB 生成图）。
-# 需要图谱时在本地运行 graphify（见 AGENTS.md）。
-graphify-out/
+# Graphify 本地缓存、历史备份与运行期文件；graph.json / 报告可入库。
+graphify-out/cache/
+graphify-out/????-??-??/
+graphify-out/.graphify_detect.json
+graphify-out/.graphify_python
+graphify-out/.graphify_root
+graphify-out/.graphify_semantic_marker
+
+# Graphify 技能流程的中间产物（语义分块 / 缓存 / 临时文件）。
+graphify-out/.graphify_ast.json
+graphify-out/.graphify_cached.json
+graphify-out/.graphify_semantic*.json
+graphify-out/.graphify_uncached.txt
+graphify-out/.graphify_chunk_*.json
+graphify-out/.graphify_labels.pending.json
+graphify-out/*.tmp

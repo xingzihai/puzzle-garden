@@ -583,7 +583,6 @@ test('markdown：包含对象 / must / 链接状态 / 材料 / 冲突 / 最终�
   for (const heading of [
     '# BuildSheet',
     '## 基准面',
-    '## 施工调用卡',
     '## 期望对象',
     '## 材料 / 层次做法',
     '## Must 链接状态',
@@ -595,17 +594,12 @@ test('markdown：包含对象 / must / 链接状态 / 材料 / 冲突 / 最终�
   }
   for (const id of RUN9_IDS) assert.ok(markdown.includes(id), `missing object ${id}`);
   for (const must of RUN9_SPEC.musts) assert.ok(markdown.includes(must.id), `missing must ${must.id}`);
-  // W11-07：must 行必须带 text 全文，模型才能只凭 BuildSheet 核对语义。
-  const firstMust = RUN9_SPEC.musts[0];
-  assert.ok(firstMust !== undefined);
-  assert.ok(markdown.includes(`；text: ${firstMust.text}`), 'missing must text');
   assert.match(markdown, /must linked ≠ must verified：25\/41 有对象或声明链接，16 未链接/);
   assert.match(markdown, /未链接 must 保持 unverified/);
   assert.match(markdown, /machine truth/);
   assert.match(markdown, /design\.md/);
   assert.match(markdown, /never silently chosen/);
-  // 13,275：新增 must 全文（41 条、1,189 字符）后的实测值；原 13k 上限无法覆盖合同文本。
-  assert.ok(markdown.length < 14_000, `markdown too long: ${String(markdown.length)}`);
+  assert.ok(markdown.length < 10_000, `markdown too long: ${String(markdown.length)}`);
 });
 
 test('H1–H4 good：同样 5 个对象，且不产生假齐平冲突', () => {
@@ -646,10 +640,6 @@ test('齐平冲突只在场地顶面低于站立面且 must 要求齐平时出�
   assert.deepEqual(conflict.mustIds, flushMustIds(gap));
   assert.match(conflict.actual, /室外地面 y0/);
   assert.equal(conflict.resolution, '将场地/基座抬至 y1；否则由用户明确选择接受高差或豁免 must，不得静默接受。');
-  const conflictMarkdown = renderBuildSheetMarkdown(gapSheet);
-  assert.match(conflictMarkdown, /options: raise-site=抬高场地\/基座到楼面标高/);
-  assert.match(conflictMarkdown, /accept-step=明确接受现状一格高差/);
-  assert.match(conflictMarkdown, /waive=明确豁免无台阶 \/ 齐平 must/);
 
   // 多层场地顶面取 max=y1：已齐平，不报。
   const multi = BuildSpec.parse({

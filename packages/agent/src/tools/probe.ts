@@ -8,8 +8,7 @@
  *
  * 确定性约定：
  * - points 按输入顺序输出。
- * - box 按 y 降序、z 升序、x 升序列出非空气格；明细最多列 40 格。默认另按方块 / 来源聚合，
- *   按格数降序列出前 12 项，并写明“共 N 格 / 已列出 M 格”。
+ * - box 按 y 降序、z 升序、x 升序列出非空气格；最多列 40 格。
  * - section 行按 y 降序，横向按 z（axis=x）或 x（axis=z）升序；符号按方块规范名码点升序分配，
  *   图例里的“首次来源”取同一扫描顺序下第一次出现该方块的格。
  */
@@ -23,11 +22,10 @@ import type { Grid } from '@pg/core/grid';
 /** 一个格坐标；三个分量都是整数。 */
 export type ProbePoint = readonly [number, number, number];
 
-/** 半开盒：min 含、max 不含。counts 缺省 true；false 时只列明细，不做聚合计。 */
+/** 半开盒：min 含、max 不含。 */
 export interface ProbeBox {
   readonly min: ProbePoint;
   readonly max: ProbePoint;
-  readonly counts?: boolean;
 }
 
 /** 剖面：axis=x 固定 x=at、横向扫 z；axis=z 固定 z=at、横向扫 x。y 为闭区间。 */
@@ -67,8 +65,6 @@ export const PROBE_MAX_POINTS = 32;
 export const PROBE_MAX_BOX_CELLS = 4096;
 /** box 最多列出的非空气格数。 */
 export const PROBE_MAX_LISTED_CELLS = 40;
-/** box 聚合最多列出的“方块 + 来源”组合数。 */
-export const PROBE_MAX_AGGREGATES = 12;
 /** section 的宽度 × 高度上限。 */
 export const PROBE_MAX_SECTION_CELLS = 1200;
 /** section 的前 10 个符号；第 11 种及以后的方块统一用 `?`。 */
@@ -134,45 +130,6 @@ function boxRange(box: ProbeBox): string {
   return `x[${String(box.min[0])},${String(box.max[0])}) y[${String(box.min[1])},${String(box.max[1])}) z[${String(box.min[2])},${String(box.max[2])})`;
 }
 
-interface BoxAggregate {
-  readonly state: string;
-  readonly source: string;
-  readonly cells: number;
-}
-
-function compareText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/** 聚合占比：保留一位小数，去掉无意义的 .0（与 gates 的 percent 写法一致）。 */
-function percentOf(part: number, total: number): string {
-  return `${String(Number(((part / total) * 100).toFixed(1)))}%`;
-}
-
-/**
- * box 的方块 / 来源聚合：按格数降序，同数按 state、source 升序；只列前 PROBE_MAX_AGGREGATES 项。
- * 头部固定写“共 N 格 / 已列出 M 格”，让模型知道当前样本是否覆盖整盒。
- */
-function boxAggregateLines(aggregates: Iterable<BoxAggregate>, nonAir: number): string[] {
-  const sorted = [...aggregates].sort(
-    (a, b) => b.cells - a.cells || compareText(a.state, b.state) || compareText(a.source, b.source),
-  );
-  const shown = sorted.slice(0, PROBE_MAX_AGGREGATES);
-  const listed = shown.reduce((sum, entry) => sum + entry.cells, 0);
-  const lines = [
-    `聚合（按方块 / 来源，前 ${String(PROBE_MAX_AGGREGATES)} 项）：共 ${String(nonAir)} 格 / 已列出 ${String(listed)} 格（${String(shown.length)} 项）。`,
-    ...shown.map(
-      (entry) => `  ${entry.state} ← ${entry.source}：${String(entry.cells)} 格（${percentOf(entry.cells, nonAir)}）`,
-    ),
-  ];
-  const omitted = sorted.slice(PROBE_MAX_AGGREGATES);
-  if (omitted.length > 0) {
-    const omittedCells = omitted.reduce((sum, entry) => sum + entry.cells, 0);
-    lines.push(`  …另有 ${String(omitted.length)} 项 / ${String(omittedCells)} 格未列出`);
-  }
-  return lines;
-}
-
 function boxText(grid: Grid, box: ProbeBox, byId: ReadonlyMap<number, string>): ProbeResult {
   const total = boxVolume(box);
   if (total > PROBE_MAX_BOX_CELLS) {
@@ -188,7 +145,6 @@ function boxText(grid: Grid, box: ProbeBox, byId: ReadonlyMap<number, string>): 
   }
 
   const lines: string[] = [];
-  const aggregates = new Map<string, BoxAggregate>();
   let nonAir = 0;
   // 固定顺序：y 降序，再 z 升序，再 x 升序。
   for (let y = box.max[1] - 1; y >= box.min[1]; y -= 1) {
@@ -197,17 +153,10 @@ function boxText(grid: Grid, box: ProbeBox, byId: ReadonlyMap<number, string>): 
         const cell = grid.get(x, y, z);
         if (cell === undefined) continue;
         nonAir += 1;
-        const state = formatState(cell.state);
-        const source = sourceOf(cell.call, byId);
-        const key = `${state}\u0000${source}`;
-        const aggregate = aggregates.get(key);
-        if (aggregate === undefined) {
-          aggregates.set(key, { state, source, cells: 1 });
-        } else {
-          aggregates.set(key, { ...aggregate, cells: aggregate.cells + 1 });
-        }
         if (lines.length < PROBE_MAX_LISTED_CELLS) {
-          lines.push(`(${String(x)},${String(y)},${String(z)}) ${state} ← ${source}`);
+          lines.push(
+            `(${String(x)},${String(y)},${String(z)}) ${formatState(cell.state)} ← ${sourceOf(cell.call, byId)}`,
+          );
         }
       }
     }
@@ -215,12 +164,9 @@ function boxText(grid: Grid, box: ProbeBox, byId: ReadonlyMap<number, string>): 
 
   const summary = `box ${boxRange(box)}：共 ${String(total)} 格，非空气 ${String(nonAir)} 格。`;
   if (lines.length === 0) return { status: 'ok', text: `${summary}\n（没有非空气格。）` };
-  const parts = [summary];
-  if (box.counts !== false) parts.push(...boxAggregateLines(aggregates.values(), nonAir));
-  parts.push(`明细（y 降序，已列出 ${String(lines.length)} / 非空气 ${String(nonAir)} 格）：`, ...lines);
   const omitted = nonAir - lines.length;
-  if (omitted > 0) parts.push(`…另有 ${String(omitted)} 格未列出`);
-  return { status: 'ok', text: parts.join('\n') };
+  const tail = omitted > 0 ? [`…另有 ${String(omitted)} 格未列出`] : [];
+  return { status: 'ok', text: [summary, ...lines, ...tail].join('\n') };
 }
 
 function sectionTooLarge(

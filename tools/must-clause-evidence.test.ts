@@ -143,7 +143,7 @@ describe('must-clause evidence：run-7 完美网格', () => {
     assert.equal(evaluation.groups.length, 41);
     assert.equal(evaluation.summary.musts, 41);
     assert.equal(evaluation.summary.leaves, 109);
-    assert.equal(evaluation.unattributedHardFails.length, 0);
+    assert.deepEqual(evaluation.unattributedHardFails, []);
     assert.equal(evaluation.summary.notMet, 0);
 
     for (const clauseId of [
@@ -207,9 +207,10 @@ describe('must-clause evidence：run-9 v2 hard fail 归因', () => {
     const { evaluation } = buildRun9();
     assert.equal(evaluation.groups.length, 41);
     assert.equal(evaluation.summary.leaves, 109);
-    // material hard fail 已归因到材料 must；两盏吊灯没有对应 must，必须是带理由的全局阻断。
-    // mezzanine 已不在未归因列表：as-built 把单层水平铺面从墙脚排除后，该检查不再把厚楼板误报成夹层。
-    assert.equal(evaluation.unattributedHardFails.length, 0);
+    // material hard fail 已归因到材料 must；两盏吊灯没有对应 must，必须是带理由的全局阻断；
+    // mezzanine 覆盖检查仍是无 must 的 hard fail，保留在未归因列表。
+    assert.equal(evaluation.unattributedHardFails.length, 1);
+    assert.match(evaluation.unattributedHardFails[0] ?? '', /check:absence:mezzanine/);
     assert.equal(evaluation.summary.globalBlockers.length, 2);
     assert.equal(evaluation.summary.globalBlockers.filter((id) => id.startsWith('furniture:f-light-ridge-')).length, 2);
     assert.equal(
@@ -285,8 +286,7 @@ describe('must-clause evidence：run-9 v2 hard fail 归因', () => {
   it('从 conformance-diff 报告重新计算时仍保留未归因 hard fail 与显式全局阻断', () => {
     const { spec, grid } = buildRun9();
     const evaluation = evaluate(spec, grid);
-    // 楼板不再被当成墙脚 → check:absence:mezzanine 不再误报夹层，未归因 hard fail 归零。
-    assert.equal(evaluation.unattributedHardFails.length, 0);
+    assert.equal(evaluation.unattributedHardFails.length, 1);
     assert.equal(evaluation.summary.globalBlockers.length, 2);
     assert.equal(
       evaluation.summary.notMet,

@@ -14,9 +14,7 @@
  * 不写构件参数规则：参数由类型预检与构件报错纠正（DESIGN §7：靠提示词纠正参数误用已证伪）。
  */
 
-import type { PromptVersion } from '@pg/config';
-
-import { BUILD_PLAYBOOK_SECTION, buildPromptV2 } from './build-playbook.ts';
+import { BUILD_PLAYBOOK_SECTION } from './build-playbook.ts';
 import { CRAFT_SECTION } from './craft.ts';
 import { CRAFT_SMALL_SECTION } from './craft-small.ts';
 import { CRAFT2_SECTION } from './craft2.ts';
@@ -93,25 +91,6 @@ export interface SystemPromptInput {
    * 与传入的工具表同步（host 未接线 → 8 个）。缺省 true，保持加入该开关前的调用方行为逐字节不变。
    */
   readonly massingEnabled?: boolean;
-  /**
-   * 提示词版本（W11-02）：缺省 `v1`，旧输出逐字节不变。`v2` 只对 fixed / build 路径生效
-   * （`designAuthority: 'fixed'` 且 variant 为 `base` / `craft-small`）；free 与旧实验变体
-   * 继续走 v1。真正的环境开关是 `PG_PROMPT_VERSION`，由调用方把配置传入本字段。
-   */
-  readonly promptVersion?: PromptVersion;
-}
-
-/**
- * 选择实际生效的提示版本（纯函数，便于契约测试与回滚）。
- * v2 只替换 fixed / build 的 system；free 路径即使请求 v2 也保持 v1，保证 benchmark 可比。
- */
-export function resolvePromptVersion(
-  input: Pick<SystemPromptInput, 'promptVersion' | 'designAuthority' | 'variant'>,
-): PromptVersion {
-  if (input.promptVersion !== 'v2') return 'v1';
-  if (input.designAuthority !== 'fixed') return 'v1';
-  const variant = input.variant ?? 'base';
-  return variant === 'base' || variant === 'craft-small' ? 'v2' : 'v1';
 }
 
 /** 约定段。数字由 {@link systemPrompt} 填入；改动这段文字即改变 `versions.prompt`。 */
@@ -200,15 +179,6 @@ export function systemPrompt(input: SystemPromptInput): string {
   }
   if (input.windowTools.length === 0) throw new RangeError('windowTools 为空：提交窗口内至少要能 submit');
   if (input.worldDts.trim() === '') throw new RangeError('worldDts 为空：应传入 @pg/geometry/world.d.ts 全文');
-  // v2 不常驻 world.d.ts：完整签名走 reference / 预检。worldDts 仍校验，避免调用方误传空串。
-  if (resolvePromptVersion(input) === 'v2') {
-    return buildPromptV2({
-      maxTurns: input.maxTurns,
-      submitWindow: input.submitWindow,
-      windowTools: input.windowTools,
-      massingEnabled: input.massingEnabled ?? true,
-    });
-  }
   const dts = input.worldDts.endsWith('\n') ? input.worldDts : `${input.worldDts}\n`;
   return `${conventions(
     input.maxTurns,

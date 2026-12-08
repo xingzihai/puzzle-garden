@@ -543,10 +543,10 @@ describe('evaluateGates：组合与顺序', () => {
 });
 
 describe('gatesLines', () => {
-  it('全过：明确 submit 会被接受，但完成度看对象差异与 must 证据', () => {
+  it('全过：门槛行后追加"可以直接 submit"收尾提示', () => {
     assert.deepEqual(gatesLines({}, { passed: true, failed: [] }, 4), [
       '门槛（骨架阶段）：全部通过。',
-      '骨架门槛已过：submit 会被接受（仅表示提交不会被拒）；完成度看对象差异与 must 证据；check 通过 ≠ review 满意。',
+      '门槛已过：可以直接 submit；若还有实测缺陷就修完再 submit，不要再做没有实测依据的改动。',
     ]);
   });
 

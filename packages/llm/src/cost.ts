@@ -41,13 +41,6 @@ export function costOf(usage: CostUsage): number {
   return octa / OCTA;
 }
 
-/** 常规单次请求的最小输出预留（MODEL-SPEC §4.3）。 */
-export const MIN_REQUEST_MAX_TOKENS = 2000;
-/** 提交窗口最后一口气允许的最小输出预留；低于它仍停。 */
-export const LAST_GASP_MIN_OUTPUT_TOKENS = 256;
-/** 提交窗口最后一口气的输出上限；只够一次 submit / 小编辑，不放宽到常规 40k。 */
-export const LAST_GASP_MAX_OUTPUT_TOKENS = 1024;
-
 export interface ReserveInput {
   /** 上一轮请求的 `prompt_tokens`；首次请求为 0。 */
   readonly prevPromptTokens: number;
@@ -59,28 +52,10 @@ export interface ReserveInput {
   readonly newImages: number;
   readonly spentCny: number;
   readonly limitCny: number;
-  /**
-   * 提交窗口的最后一口气：常规预留已低于 2000 时，若剩余预算仍大于最近一次真实
-   * 请求花费，允许把输出上限压到 256–1024 再发一次。硬约束不变：
-   * `spent + reserved ≤ limit`。缺省时保持原行为。
-   */
-  readonly submitLastGasp?: SubmitLastGasp;
-}
-
-export interface SubmitLastGasp {
-  /** 最近请求的实际花费（元），新的在后；用最大值作为“一次真实请求”的保守估计。 */
-  readonly recentCostsCny: readonly number[];
 }
 
 export type ReserveResult =
-  | {
-      readonly maxTokens: number;
-      readonly reservedCny: number;
-      readonly inputUpper: number;
-      /** true 表示这是低于常规 2000 的提交窗口最后一口气。 */
-      readonly lastGasp?: true;
-    }
-  | { readonly stop: true };
+  { readonly maxTokens: number; readonly reservedCny: number; readonly inputUpper: number } | { readonly stop: true };
 
 function requireCount(value: number, name: string): number {
   if (!Number.isInteger(value) || value < 0) {
@@ -92,10 +67,7 @@ function requireCount(value: number, name: string): number {
 /**
  * 单次请求前的预留（MODEL-SPEC §4.3 第 1 步）。
  * 硬约束：`spentCny + reservedCny ≤ limitCny`（在 spent/limit 为 1e-8 整数倍时精确成立）。
- * 常规 `maxTokens < 2000` 时不发请求，返回 `{ stop: true }`；提交窗口传入
- * `submitLastGasp` 时，只有在剩余仍大于最近真实花费、且能覆盖最坏输入 + 256 token 时，
- * 才放行一次 256–1024 的小输出请求。工具选择在响应前不可知，所以这是“提交窗口最后一口气”，
- * 不是按 submit 名字预判的硬门。
+ * `maxTokens < 2000` 时不发请求，返回 `{ stop: true }`。
  */
 export function reserveFor(input: ReserveInput): ReserveResult {
   requireCount(input.prevPromptTokens, 'prevPromptTokens');
@@ -116,22 +88,6 @@ export function reserveFor(input: ReserveInput): ReserveResult {
   const room = limit - spent - inputOcta;
   // 40k 是成本预留的项目上限，不是 deepseek-flash 的模型输出上限（官方单次 API completion 上限 384K = 393,216）。
   const maxTokens = Math.min(40_000, Math.floor(room / OUTPUT_WEIGHT));
-  if (maxTokens >= MIN_REQUEST_MAX_TOKENS) {
-    return { maxTokens, reservedCny: (inputOcta + maxTokens * OUTPUT_WEIGHT) / OCTA, inputUpper };
-  }
-  // 提交窗口最后一口气：剩余预算大于最近一次真实请求，且仍能覆盖最坏输入 + 小输出。
-  // 不降低输入预留、不伪造成本；maxTokens 仍是硬上限，所以实际花费不会超过 limit。
-  const recent = input.submitLastGasp?.recentCostsCny.filter((cny) => Number.isFinite(cny) && cny >= 0) ?? [];
-  if (recent.length === 0) return { stop: true };
-  const estimateOcta = Math.round(Math.max(...recent) * OCTA);
-  if (estimateOcta <= 0) return { stop: true };
-  if (limit - spent <= estimateOcta) return { stop: true };
-  const lastGaspTokens = Math.min(LAST_GASP_MAX_OUTPUT_TOKENS, Math.floor(room / OUTPUT_WEIGHT));
-  if (lastGaspTokens < LAST_GASP_MIN_OUTPUT_TOKENS) return { stop: true };
-  return {
-    maxTokens: lastGaspTokens,
-    reservedCny: (inputOcta + lastGaspTokens * OUTPUT_WEIGHT) / OCTA,
-    inputUpper,
-    lastGasp: true,
-  };
+  if (maxTokens < 2000) return { stop: true };
+  return { maxTokens, reservedCny: (inputOcta + maxTokens * OUTPUT_WEIGHT) / OCTA, inputUpper };
 }

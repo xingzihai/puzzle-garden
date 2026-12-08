@@ -1,7 +1,7 @@
 # Minecraft 1.20.1 官方资源管线
 
 本目录说明渲染器如何优先使用本机 Minecraft 1.20.1 官方资源，以及没有资源时如何回退。
-官方贴图 / 模型 / client jar **当前源码树不入库**；仓库只保留导入脚本、模型包生成脚本、manifest / sha256 与说明。
+官方贴图 / 模型 / client jar **不入库**；仓库只保留导入脚本、模型包生成脚本、manifest / sha256 与说明。
 
 ## 1. 快速开始
 
@@ -110,8 +110,7 @@ node tools/import-mc-assets.ts --source /path/to/extracted/assets/minecraft
 3. **旋转**：blockstate 的 x/y 旋转按 90° 精确处理；模型元素 45° 等非 90° 旋转（链条、灯笼提梁）取旋转后 AABB。
 4. **动画贴图**：竖条动画贴图取第一帧；隔行 PNG、16 位 PNG 明确报错并跳过。
 5. **随机 variants**：官方 variants 权重数组固定取第一项，保证同一场景逐字节确定性。
-6. **模型 / 贴图版权**：官方资源只在本机 `.work/` 使用；当前源码树不复制 binary，不提交 jar，
-   也**不提交官方纹理的渲染截图**（衍生图，`docs/mc-visual/` 只收 fallback 渲染图）。测试使用合成几何 / PNG。
+6. **模型 / 贴图版权**：官方资源只在本机 `.work/` 使用；仓库不复制 binary，不提交 jar。测试使用合成几何 / PNG。
 
 ## 5. 测试与门禁
 
@@ -125,11 +124,12 @@ node tools/import-mc-assets.ts --source /path/to/extracted/assets/minecraft
 
 ## 6. 视觉验证
 
-- `docs/mc-visual/` 只入库 **fallback** 渲染图（项目自产配色 + 简化几何）：
-  - `fallback-room-iso.png` / `fallback-gallery-top.png` / `fallback-detail-iso.png`。
-- 官方纹理 + 模型的渲染图是 Mojang 资产的衍生图，**只留在本机 `.work/.../visual/`，不提交仓库**：
-  - 小房间剖切轴测 / 南立面 / 俯视室内、20+ 关键方块模型画廊、家具近景。
-  - 需要对照时在本地跑 `node tools/render-mc-gallery.ts` 重新生成。
+- `docs/mc-visual/official-room-iso.png`：官方纹理 + 模型的小房间剖切轴测。
+- `docs/mc-visual/official-room-south.png`：南立面（门 / 窗 / 腰线）。
+- `docs/mc-visual/official-room-top.png`：俯视室内。
+- `docs/mc-visual/official-gallery-iso.png` / `official-gallery-top.png`：20+ 关键方块模型画廊。
+- `docs/mc-visual/official-detail-iso.png`：柜门、桌椅、床、书架、吊灯与门的近景。
+- `docs/mc-visual/fallback-room-iso.png` / `fallback-gallery-top.png` / `fallback-detail-iso.png`：同场景 fallback 对照。
 
 结论：官方资源显著改善了木纹、石砖、门 / 窗 / 家具的方向与厚度；fallback 仍能表达体量与颜色，
 但缺少贴图细节和真实模型轮廓。两者共用同一协议与相机，切换只影响资源状态，不影响场景解析。

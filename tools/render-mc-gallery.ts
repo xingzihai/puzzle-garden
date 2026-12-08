@@ -196,9 +196,13 @@ async function main(): Promise<void> {
 
   const docs = fileURLToPath(new URL('../docs/mc-visual/', import.meta.url));
   mkdirSync(docs, { recursive: true });
-  // 官方纹理渲染图是 Mojang 资产的衍生图，只留在 .work/ 本机对照，绝不拷入仓库
-  // （docs/MC-ASSETS.md §4 第 6 条）。入库的只有项目自产的 fallback 渲染图。
   for (const [from, to] of [
+    [join(out, 'official', 'room-iso-se.png'), 'official-room-iso.png'],
+    [join(out, 'official', 'room-south.png'), 'official-room-south.png'],
+    [join(out, 'official', 'room-top.png'), 'official-room-top.png'],
+    [join(out, 'official', 'gallery-iso-se.png'), 'official-gallery-iso.png'],
+    [join(out, 'official', 'gallery-top.png'), 'official-gallery-top.png'],
+    [join(out, 'official', 'detail-iso-se.png'), 'official-detail-iso.png'],
     [join(out, 'fallback', 'room-iso-se.png'), 'fallback-room-iso.png'],
     [join(out, 'fallback', 'gallery-top.png'), 'fallback-gallery-top.png'],
     [join(out, 'fallback', 'detail-iso-se.png'), 'fallback-detail-iso.png'],

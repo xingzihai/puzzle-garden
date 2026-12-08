@@ -37,8 +37,7 @@ import type { ProbeBox, ProbeInput, ProbePoint, ProbeSection } from './tools/pro
 import { applyPlanAction, initialPlanState } from './tools/plan.ts';
 import type { PlanAction, PlanState } from './tools/plan.ts';
 import { readMassing } from './tools/read-massing.ts';
-import { reference } from './tools/reference.ts';
-import { ALL_TOOL_NAMES, TOOL_ARGS } from './tools/schemas.ts';
+import { TOOL_ARGS, TOOL_NAMES } from './tools/schemas.ts';
 import type { ToolName } from './tools/schemas.ts';
 import { submit } from './tools/submit.ts';
 import { viewBuilding } from './tools/view.ts';
@@ -67,18 +66,8 @@ export interface LastCheck {
   readonly version: number;
   readonly outcome: CheckOutcome;
   readonly hash?: string;
-  /** 本次 check 实际存档字节的 sha256；状态卡用它拒绝复用别的存档的 canonical 报告。 */
-  readonly archiveHash?: string;
   /** 配了 `--gates` 时最近一次执行成功 check 的门槛判定（AGENT-SPEC §5.1）。 */
   readonly gates?: GateOutcome;
-}
-
-/** 上一阶段的设计源（只读）；v2 生产传的是确定性 digest，不是完整 design.md。 */
-export interface DesignSource {
-  readonly content: string;
-  readonly kind: 'full' | 'digest';
-  /** fixed 权威才是“已确认设计源”；free 只能标成上一阶段参考源，不能冒充确认。 */
-  readonly confirmed: boolean;
 }
 
 /** 跨轮的可变 run 状态（工具这一侧）。 */
@@ -92,10 +81,8 @@ export interface ToolState {
   images: number;
   inWindow: boolean;
   renderVersionWritten: boolean;
-  /** 本 run 由 write_design 写的施工注记；整体替换，deliver 时写进交付。 */
+  /** 本阶段的设计文档；write_design 整体替换，deliver 时写进交付。 */
   design: string;
-  /** 上一阶段确认的设计源；只读，不随 write_design 改变，也不写回交付的 design.md。 */
-  sourceDesign: DesignSource | null;
   /** 最后一次被解析的 submit 的交付说明；deliver 时写进交付。 */
   note: string;
   /** 本会话已登记的草模文档（M1c 默认空）；M2 的 massing 工具成功登记后写入，随 check 透传。 */
@@ -106,7 +93,7 @@ export interface ToolState {
   plan: PlanState;
 }
 
-export function initialToolState(seedCode?: string, sourceDesign?: DesignSource): ToolState {
+export function initialToolState(seedCode?: string): ToolState {
   return {
     draft: seedCode === undefined || seedCode === '' ? { code: '', version: 0 } : { code: seedCode, version: 1 },
     lastCheck: null,
@@ -117,7 +104,6 @@ export function initialToolState(seedCode?: string, sourceDesign?: DesignSource)
     inWindow: false,
     renderVersionWritten: false,
     design: '',
-    sourceDesign: sourceDesign === undefined || sourceDesign.content === '' ? null : sourceDesign,
     note: '',
     massingDocuments: [],
     massing: initialMassingState(),
@@ -195,7 +181,7 @@ function checkOutcomeOf(status: CheckStatus): CheckOutcome {
 }
 
 function isToolName(name: string): name is ToolName {
-  return (ALL_TOOL_NAMES as readonly string[]).includes(name);
+  return (TOOL_NAMES as readonly string[]).includes(name);
 }
 
 function issuesText(issues: readonly { readonly path: readonly PropertyKey[]; readonly message: string }[]): string {
@@ -247,13 +233,7 @@ async function runCheck(state: ToolState, ctx: ToolContext, out: Mutable): Promi
   const gatesPart = r.gates === undefined ? {} : { gates: r.gates };
   if (r.run?.kind === 'ok' && r.archive !== undefined && archiveRef !== undefined) {
     state.lastOk = { version: draft.version, hash: r.run.hash, archive: r.archive, ref: archiveRef };
-    state.lastCheck = {
-      version: draft.version,
-      outcome,
-      hash: r.run.hash,
-      archiveHash: sha256Hex(r.archive),
-      ...gatesPart,
-    };
+    state.lastCheck = { version: draft.version, outcome, hash: r.run.hash, ...gatesPart };
   } else {
     state.lastCheck = { version: draft.version, outcome, ...gatesPart };
   }
@@ -405,36 +385,11 @@ async function execute(
       blob(ctx.store, content); // 存 blob 留痕（事件里不再单独记设计文档）
       return { status: 'ok', text: `已写入设计文档，${String(content.length)} 字符。` };
     }
-    case 'read_design': {
-      const source = state.sourceDesign;
-      if (source === null) {
-        return {
-          status: 'ok',
-          text: state.design === '' ? '还没有设计文档；先 write_design。' : state.design,
-        };
-      }
-      const sourceName = source.confirmed ? '已确认设计源' : '上一阶段设计源';
-      const sourceLabel =
-        source.kind === 'digest'
-          ? `【${sourceName}（只读；确定性摘要，完整 design.md 未随 run 传入）】`
-          : `【${sourceName}（只读；来自上一阶段 design.md）】`;
-      const sourceCaveat =
-        source.kind === 'digest'
-          ? '以上是意图 / 风格摘要；数字、对象与 must 全文以 BuildSheet 为准。完整 design 未随 run 传入，如需细节看 BuildSheet / 题面。'
-          : `以上是${source.confirmed ? '上一阶段确认的' : '上一阶段的'}设计源；write_design 只写本 run 的施工注记，不会覆盖它。`;
-      const noteLabel = '【本 run 的 write_design 注记（可整体替换；不是设计源）】';
-      const note =
-        state.design === '' ? '本 run 尚未写设计注记；需要施工计划时用 write_design 写自己的注记。' : state.design;
+    case 'read_design':
       return {
         status: 'ok',
-        text: `${sourceLabel}\n${source.content}\n\n${sourceCaveat}\n\n${noteLabel}\n${note}`,
+        text: state.design === '' ? '还没有设计文档；先 write_design。' : state.design,
       };
-    }
-    case 'reference': {
-      // schema 已校验 scope 为 api / block，query 为非空字符串。
-      const r = reference({ scope: args['scope'] as string, query: args['query'] as string });
-      return { status: r.status, text: r.text };
-    }
     case 'massing': {
       // schema 已校验 brief/maxTurns/maxCny 与可选 seed；子运行编排在 massing/host.ts。
       const r = await runMassingTool(
@@ -494,10 +449,7 @@ export async function runToolCalls(
     if (out.submitted !== null) done = { status: 'skipped-submitted', text: NOT_EXECUTED_SUBMITTED };
     else if (parse === 'invalid-json') done = { status: 'invalid-json', text: NOT_EXECUTED_INVALID_JSON };
     else if (!known) {
-      done = {
-        status: 'unknown-tool',
-        text: `没有名为 ${name} 的工具，没有执行。可用：${ALL_TOOL_NAMES.join('、')}。`,
-      };
+      done = { status: 'unknown-tool', text: `没有名为 ${name} 的工具，没有执行。可用：${TOOL_NAMES.join('、')}。` };
     } else if (!checked?.success) {
       done = { status: 'invalid-args', text: `参数不合法，没有执行：${issuesText(checked?.error.issues ?? [])}` };
     } else if (

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { LAST_GASP_MIN_OUTPUT_TOKENS } from '@pg/llm/cost';
 import { MIN_MAX_TOKENS, costGuard } from './cost.ts';
 import type { GuardState } from './types.ts';
 
@@ -27,26 +26,9 @@ const state = (over: Partial<GuardState> = {}): GuardState => ({
 });
 
 describe('costGuard', () => {
-  it('触发：max_tokens < 2000 → stop cost-budget（提交窗口外）', () => {
+  it('触发：max_tokens < 2000 → stop cost-budget', () => {
     assert.deepEqual(costGuard.beforeRequest(state({ plannedMaxTokens: MIN_MAX_TOKENS - 1 })), { stop: 'cost-budget' });
     assert.deepEqual(costGuard.beforeRetry?.(state({ plannedMaxTokens: 0 })), { stop: 'cost-budget' });
-  });
-
-  it('提交窗口内允许最后一口气的小上限（≥256）；低于 256 仍停', () => {
-    assert.equal(
-      costGuard.beforeRequest(state({ plannedMaxTokens: LAST_GASP_MIN_OUTPUT_TOKENS, inWindow: true })),
-      'continue',
-    );
-    assert.deepEqual(costGuard.beforeRequest(state({ plannedMaxTokens: 1024, inWindow: true })), 'continue');
-    assert.deepEqual(
-      costGuard.beforeRequest(state({ plannedMaxTokens: LAST_GASP_MIN_OUTPUT_TOKENS - 1, inWindow: true })),
-      { stop: 'cost-budget' },
-    );
-    assert.deepEqual(
-      costGuard.beforeRequest(state({ plannedMaxTokens: 1500, inWindow: true })),
-      { stop: 'cost-budget' },
-      '不是最后一口气形状的低预留仍停',
-    );
   });
 
   it('不触发：max_tokens ≥ 2000，或还没预留', () => {

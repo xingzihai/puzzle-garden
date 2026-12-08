@@ -4,7 +4,6 @@ import { describe, it } from 'node:test';
 import { ToolDef } from '@pg/llm/schema';
 
 import {
-  ALL_TOOL_NAMES,
   CheckCodeArgs,
   EditCodeArgs,
   MASSING_DEFAULT_CNY,
@@ -16,16 +15,13 @@ import {
   MAX_EDITS,
   MAX_MASSING_BRIEF,
   MAX_PROBE_POINTS,
-  MAX_REFERENCE_QUERY_CHARS,
   MAX_SUBMIT_NOTE,
   MassingArgs,
   PlanArgs,
   ProbeArgs,
-  REFERENCE_TOOL_NAME,
   ReadCodeArgs,
   ReadDesignArgs,
   ReadMassingArgs,
-  ReferenceArgs,
   SubmitArgs,
   TOOL_ARGS,
   TOOL_DEFS,
@@ -35,49 +31,36 @@ import {
   WriteCodeArgs,
   WriteDesignArgs,
   isMassingToolName,
-  isReferenceToolName,
   parametersOf,
   toolDefs,
 } from './schemas.ts';
 
 describe('TOOL_DEFS', () => {
-  it('13 个工具（既有 12 个 + reference）、名字唯一且顺序固定', () => {
+  it('12 个工具、名字唯一且顺序固定', () => {
     assert.equal(TOOL_NAMES.length, 12);
-    assert.equal(ALL_TOOL_NAMES.length, 13);
-    assert.equal(REFERENCE_TOOL_NAME, 'reference');
-    assert.equal(new Set(ALL_TOOL_NAMES).size, 13);
+    assert.equal(new Set(TOOL_NAMES).size, 12);
     assert.deepEqual(
       TOOL_DEFS.map((d) => d.function.name),
-      [...ALL_TOOL_NAMES],
+      [...TOOL_NAMES],
     );
   });
 
-  it('toolDefs：massing 关闭保留 reference（11 个）；打开时回到原 12 个、不含 reference', () => {
+  it('toolDefs：host 未接线时过滤掉草模工具（10 个），接线时原样返回 12 个', () => {
     assert.deepEqual([...MASSING_TOOL_NAMES], ['massing', 'read_massing']);
     assert.equal(isMassingToolName('massing'), true);
     assert.equal(isMassingToolName('read_massing'), true);
     assert.equal(isMassingToolName('write_code'), false);
-    assert.equal(isReferenceToolName('reference'), true);
-    assert.equal(isReferenceToolName('probe'), false);
-
     const off = toolDefs(false);
-    assert.equal(off.length, 11);
+    assert.equal(off.length, 10);
     assert.deepEqual(
       off.map((d) => d.function.name),
-      [...TOOL_NAMES.filter((n) => !isMassingToolName(n)), 'reference'],
+      TOOL_NAMES.filter((n) => !isMassingToolName(n)),
     );
-
-    const on = toolDefs(true);
-    assert.equal(on.length, 12);
-    assert.deepEqual(
-      on.map((d) => d.function.name),
-      [...TOOL_NAMES],
-    );
-    assert.ok(!on.some((d) => isReferenceToolName(d.function.name)));
+    assert.equal(toolDefs(true), TOOL_DEFS);
   });
 
   it('生成的 JSON Schema 不含 $schema 键（C19），且能被 @pg/llm 的 ToolDef 接受', () => {
-    for (const name of ALL_TOOL_NAMES) {
+    for (const name of TOOL_NAMES) {
       const parameters = parametersOf(name);
       assert.equal(Object.hasOwn(parameters, '$schema'), false, name);
       assert.ok(!JSON.stringify(parameters).includes('$schema'), name);
@@ -90,7 +73,7 @@ describe('TOOL_DEFS', () => {
   it('描述非空且各不相同', () => {
     const descriptions = TOOL_DEFS.map((d) => d.function.description);
     for (const d of descriptions) assert.ok(d.length > 0);
-    assert.equal(new Set(descriptions).size, 13);
+    assert.equal(new Set(descriptions).size, 12);
   });
 
   it('massing 描述金标：含"自由造型/任意曲面适用场景"（决策 #112 修订，改描述即改 versions.tools）', () => {
@@ -175,9 +158,6 @@ describe('工具参数 schema', () => {
     assert.equal(ProbeArgs.safeParse({ points: [[0, 1, 2]], box: { min: [0, 0, 0], max: [1, 1, 1] } }).success, false);
     assert.equal(ProbeArgs.safeParse({}).success, false);
     assert.equal(ProbeArgs.safeParse({ box: { min: [0, 0, 0], max: [2, 3, 4] } }).success, true);
-    assert.equal(ProbeArgs.safeParse({ box: { min: [0, 0, 0], max: [2, 3, 4], counts: true } }).success, true);
-    assert.equal(ProbeArgs.safeParse({ box: { min: [0, 0, 0], max: [2, 3, 4], counts: false } }).success, true);
-    assert.equal(ProbeArgs.safeParse({ box: { min: [0, 0, 0], max: [2, 3, 4], counts: 1 } }).success, false);
     assert.equal(ProbeArgs.safeParse({ box: { min: [1, 0, 0], max: [0, 3, 4] } }).success, false);
     assert.equal(ProbeArgs.safeParse({ box: { min: [0, 0, 0] } }).success, false);
     assert.equal(ProbeArgs.safeParse({ box: { min: [0, 0, 0], max: [2, 3, 4], extra: 1 } }).success, false);
@@ -288,25 +268,7 @@ describe('工具参数 schema', () => {
     assert.equal(oneOf.length, 3);
   });
 
-  it('reference：scope 必须 api / block，query 去空白后非空且 ≤120 字符', () => {
-    assert.equal(ReferenceArgs.safeParse({ scope: 'api', query: 'walls' }).success, true);
-    assert.equal(ReferenceArgs.safeParse({ scope: 'block', query: '楼梯' }).success, true);
-    assert.deepEqual(ReferenceArgs.parse({ scope: 'api', query: '  opening  ' }), { scope: 'api', query: 'opening' });
-    assert.equal(ReferenceArgs.safeParse({ scope: 'example', query: 'walls' }).success, false);
-    assert.equal(ReferenceArgs.safeParse({ scope: 'api' }).success, false);
-    assert.equal(ReferenceArgs.safeParse({ scope: 'api', query: '' }).success, false);
-    assert.equal(ReferenceArgs.safeParse({ scope: 'api', query: '   ' }).success, false);
-    assert.equal(
-      ReferenceArgs.safeParse({ scope: 'api', query: 'x'.repeat(MAX_REFERENCE_QUERY_CHARS + 1) }).success,
-      false,
-    );
-    assert.equal(ReferenceArgs.safeParse({ scope: 'api', query: 'walls', extra: 1 }).success, false);
-    const json = parametersOf('reference');
-    assert.deepEqual(json['required'], ['scope', 'query']);
-    assert.deepEqual(Object.keys(json['properties'] as object), ['scope', 'query']);
-  });
-
   it('TOOL_ARGS 覆盖全部工具名', () => {
-    assert.deepEqual(Object.keys(TOOL_ARGS).sort(), [...ALL_TOOL_NAMES].sort());
+    assert.deepEqual(Object.keys(TOOL_ARGS).sort(), [...TOOL_NAMES].sort());
   });
 });

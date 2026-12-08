@@ -2,7 +2,6 @@
   "name": "@pg/blocks",
   "version": "0.0.0",
   "private": true,
-  "license": "Apache-2.0",
   "type": "module",
   "description": "方块注册表：读 assets/ 的方块数据，注入 @pg/core 的方块表，给出中文名、形态、材质族、颜色、发光。",
   "exports": {

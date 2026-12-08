@@ -28,10 +28,9 @@ import {
   designRunnerInput,
   parseDesignBuildArgs,
   readDesignSession,
-  resolveLiveRuntime,
   runDesignBuild,
 } from './design-build.ts';
-import type { DesignBuildDeps, DesignBuildIo, DesignRunnerInput } from './design-build.ts';
+import type { DesignBuildDeps, DesignBuildIo } from './design-build.ts';
 
 interface Capture {
   readonly io: DesignBuildIo;
@@ -117,7 +116,6 @@ test('--dry-run 读取 design / task / gates，装配 fixed authority，且不�
     assert.match(text, /design\.md: .*（\d+ 字符）/);
     assert.match(text, /build-task\.md: .*原文 \d+ 字符；fed \d+ 字符/);
     assert.match(text, /buildSheet objects: \d+ \[/);
-    assert.match(text, /buildSheet callCards: \d+ \[/);
     assert.match(text, /buildSheet musts: \d+ \[/);
     assert.match(text, /buildSheet datum: 楼板顶 y-?\d+；站立面 y-?\d+；室外地面 y-?\d+；入口 /);
     assert.match(text, /buildSheet conflicts: \d+ \[/);
@@ -138,11 +136,6 @@ test('--dry-run 读取 design / task / gates，装配 fixed authority，且不�
         `buildSheet objects: ${String(session.buildSheet.objects.length)} [${session.buildSheet.objects.map((object) => object.id).join(', ')}]`,
       ),
     );
-    assert.ok(
-      text.includes(
-        `buildSheet callCards: ${String(session.buildSheet.callCards.length)} [${session.buildSheet.callCards.map((card) => card.id).join(', ')}]`,
-      ),
-    );
     assert.ok(text.includes(`buildSheet musts: ${String(session.buildSheet.musts.length)} [`));
     assert.ok(text.includes(`buildSheet datum: ${session.buildSheet.datum.summary}`));
     assert.ok(
@@ -159,9 +152,7 @@ test('--dry-run 读取 design / task / gates，装配 fixed authority，且不�
     assert.equal(artifactJson.schemaVersion, 2);
     assert.equal(artifactJson.tool, 'build-sheet');
     assert.equal(artifactJson.markdown, undefined);
-    const markdown = await readFile(join(dir, 'build-sheet.md'), 'utf8');
-    assert.ok(markdown.includes('# BuildSheet'));
-    assert.ok(markdown.includes('## 施工调用卡'));
+    assert.ok((await readFile(join(dir, 'build-sheet.md'), 'utf8')).includes('# BuildSheet'));
 
     const verifiedSchemes = Object.keys(session.verifiedMapping.schemes);
     const verifiedMusts = verifiedSchemes.reduce(
@@ -313,45 +304,6 @@ test('参数：模式二选一、session 来源互斥、上限校验与 help', a
   assert.deepEqual(captured.out, [DESIGN_BUILD_USAGE]);
 });
 
-test('PG_PROMPT_VERSION 从 live config 进入 RunnerInput 扩展，但不污染 run.start config', async () => {
-  await withTempDir(async (root) => {
-    const dir = await exampleSession(root, 'ses-prompt-version');
-    const options = parseDesignBuildArgs(['--live', '--session-dir', dir]);
-    const runtime = resolveLiveRuntime(options, {
-      loadConfig: () => liveConfig({ liveConfirm: true, promptVersion: 'v2' }),
-      client: {} as ChatClient,
-    });
-    assert.equal(runtime.config.promptVersion, 'v2');
-
-    const session = readDesignSession(dir);
-    const input = designRunnerInput(session, {
-      seed: 0,
-      limits: designRunLimits(options),
-      config: runtime.config,
-    });
-    assert.equal(input.promptVersion, 'v2');
-    assert.deepEqual(input.config, { baseUrl: 'http://127.0.0.1:1', timeoutMs: 1000 });
-    assert.equal('promptVersion' in input.config, false, 'run.start config 必须是 strict schema 的字段');
-    assert.match(input.initialDesign ?? '', /^# 设计摘要：/u, 'v2 fixed 必须传 digest');
-    assert.notEqual(input.initialDesign, session.design, 'v2 fixed 不应再传完整 design.md');
-    assert.equal(input.initialDesignKind, 'digest', 'read_design 必须知道来源是摘要');
-    assert.equal(input.firstRequestBudget?.maxTokens, 20_000, 'v2 生产必须带 20k 首请求硬上限');
-    assert.ok(input.initialDesign?.includes('## 9. Must 摘要（'), 'v2 digest 应有 must 摘要引用');
-    for (const must of session.spec.musts) {
-      assert.ok(!input.initialDesign?.includes(must.text), `v2 digest 不应重复 must 全文 ${must.id}`);
-      assert.ok(input.initialBuildSheet?.includes(must.text), `BuildSheet 必须保留 must 全文 ${must.id}`);
-    }
-
-    const v1 = designRunnerInput(session, {
-      seed: 0,
-      limits: designRunLimits(options),
-      config: { baseUrl: 'http://127.0.0.1:1', timeoutMs: 1000 },
-    });
-    assert.equal(v1.promptVersion, undefined, '缺省必须保持 v1');
-    assert.equal(v1.initialDesign, session.design, 'v1 回滚路径必须逐字保留完整 design.md');
-  });
-});
-
 test('startDesignBuild 包装 RunWriter 转发事件，并返回 runDir / delivery / 渲染图', async () => {
   await withTempDir(async (root) => {
     const dir = await exampleSession(root, 'ses-runner');
@@ -360,21 +312,11 @@ test('startDesignBuild 包装 RunWriter 转发事件，并返回 runDir / delive
     const seen: string[] = [];
     const started: { value: DesignBuildStartInfo | null } = { value: null };
     let seenBuildSheet: string | undefined;
-    let seenInitialDesign: string | undefined;
     let seenExpectedObjects = 0;
-    let seenPromptVersion: string | undefined;
-    let seenShadowTool: unknown;
-    let seenShadowBlocking: number | undefined;
     const fakeRun: NonNullable<DesignBuildDeps['runRun']> = (input, deps) => {
       seenBuildSheet = input.initialBuildSheet;
-      seenInitialDesign = input.initialDesign;
       seenExpectedObjects = deps.check.expectedObjects?.length ?? 0;
-      seenPromptVersion = (input as DesignRunnerInput).promptVersion;
       const archive = writeArchive(createWorld(loadRegistry().table).compose().grid, API_VERSION);
-      const shadowReport = deps.check.conformanceReportOf?.(archive) as
-        { readonly tool?: unknown; readonly summary?: { readonly blockingCount?: number } } | undefined;
-      seenShadowTool = shadowReport?.tool;
-      seenShadowBlocking = shadowReport?.summary?.blockingCount;
       deps.check.onCheckArchive?.(archive);
       deps.store.append('turn.start', 1, { elapsedMs: 0, spentCny: 0 });
       deps.store.writeDelivery([
@@ -422,7 +364,7 @@ test('startDesignBuild 包装 RunWriter 转发事件，并返回 runDir / delive
         },
       },
       {
-        loadConfig: () => liveConfig({ liveConfirm: true, promptVersion: 'v2' }),
+        loadConfig: () => liveConfig({ liveConfirm: true }),
         client: {} as ChatClient,
         runRun: fakeRun,
         now: () => new Date('2026-10-19T00:00:00Z'),
@@ -447,14 +389,6 @@ test('startDesignBuild 包装 RunWriter 转发事件，并返回 runDir / delive
     const session = readDesignSession(dir);
     assert.equal(seenBuildSheet, session.buildSheet.markdown);
     assert.equal(seenExpectedObjects, session.buildSheet.expectedObjects.length);
-    assert.equal(seenPromptVersion, 'v2', '网页 / CLI 共用的 startDesignBuild 也必须透传 promptVersion');
-    assert.match(seenInitialDesign ?? '', /^# 设计摘要：/u, 'startDesignBuild 的 v2 路径也必须传 digest');
-    assert.notEqual(seenInitialDesign, session.design, 'startDesignBuild 不应再传完整 design.md');
-    assert.equal(seenShadowTool, 'conformance-diff', 'check deps 必须拿到生产 shadow 报告，而不是对象图回退');
-    assert.ok(
-      seenShadowBlocking !== undefined && seenShadowBlocking > 0,
-      '空存档对照茶室 BuildSheet 应有 blocking；provider 未接线时会拿不到报告',
-    );
     const artifact = JSON.parse(await readFile(join(dir, 'build-sheet.json'), 'utf8')) as {
       readonly tool?: unknown;
     };

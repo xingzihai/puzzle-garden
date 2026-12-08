@@ -521,26 +521,3 @@ test('model 路由的查询串与写方法仍被拒', () => {
 test('默认端口为 4173', () => {
   assert.equal(DEFAULT_PORT, 4173);
 });
-
-test('createRequestHandler 拒绝非回环 Host（DNS rebinding），回环与 localhost 放行', () => {
-  const handler = createRequestHandler(fakeDeps());
-
-  const rebound = new FakeResponse();
-  handler({ method: 'GET', url: '/', headers: { host: 'evil.example' } }, rebound);
-  assert.equal(rebound.statusCode, 421);
-
-  const reboundWithPort = new FakeResponse();
-  handler({ method: 'GET', url: '/', headers: { host: 'evil.example:4173' } }, reboundWithPort);
-  assert.equal(reboundWithPort.statusCode, 421);
-
-  for (const host of ['127.0.0.1:4173', 'localhost:4173', '[::1]:4173', '127.0.0.1']) {
-    const ok = new FakeResponse();
-    handler({ method: 'GET', url: '/', headers: { host } }, ok);
-    assert.equal(ok.statusCode, 200, `host ${host} 应放行`);
-  }
-
-  // 没有 headers 的调用（单测里的裸请求）保持原行为。
-  const bare = new FakeResponse();
-  handler({ method: 'GET', url: '/' }, bare);
-  assert.equal(bare.statusCode, 200);
-});

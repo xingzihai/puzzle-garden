@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 
 import fc from 'fast-check';
 
-import { costOf, LAST_GASP_MIN_OUTPUT_TOKENS, reserveFor } from './cost.ts';
+import { costOf, reserveFor } from './cost.ts';
 import type { CostUsage } from './cost.ts';
 
 describe('costOf', () => {
@@ -162,65 +162,6 @@ describe('reserveFor：MODEL-SPEC §4.3 推演表（上限 ¥3.50）', () => {
   });
 });
 
-describe('reserveFor：提交窗口最后一口气', () => {
-  const nearLimit = {
-    prevPromptTokens: 36_000,
-    first: false,
-    newBytes: 3_000,
-    newMessages: 2,
-    newImages: 0,
-    spentCny: 1.417,
-    limitCny: 1.5,
-  } as const;
-
-  it('剩余 ¥0.083 + submit：常规预留 stop，最后一口气允许 256–1024 token', () => {
-    assert.deepEqual(reserveFor(nearLimit), { stop: true });
-    const r = reserveFor({ ...nearLimit, submitLastGasp: { recentCostsCny: [0.0413] } });
-    assert.ok(!('stop' in r));
-    assert.equal(r.lastGasp, true);
-    assert.ok(r.maxTokens >= LAST_GASP_MIN_OUTPUT_TOKENS && r.maxTokens <= 1024);
-    assert.ok(1.417 + r.reservedCny <= 1.5 + 1e-12, '硬约束不得突破');
-  });
-
-  it('剩余 ¥0.01：即使允许最后一口气也拒绝', () => {
-    assert.deepEqual(reserveFor({ ...nearLimit, spentCny: 1.49, submitLastGasp: { recentCostsCny: [0.0413] } }), {
-      stop: true,
-    });
-  });
-
-  it('没有最近真实花费 / 剩余不大于最近花费：无法可靠估算，保持 stop', () => {
-    assert.deepEqual(reserveFor({ ...nearLimit, submitLastGasp: { recentCostsCny: [] } }), { stop: true });
-    assert.deepEqual(reserveFor({ ...nearLimit, submitLastGasp: { recentCostsCny: [0] } }), { stop: true });
-    assert.deepEqual(
-      reserveFor({
-        prevPromptTokens: 24_000,
-        first: false,
-        newBytes: 3_000,
-        newMessages: 2,
-        newImages: 0,
-        spentCny: 1.44,
-        limitCny: 1.5,
-        submitLastGasp: { recentCostsCny: [0.07] },
-      }),
-      { stop: true },
-    );
-  });
-
-  it('普通 write/edit 不传 submitLastGasp：仍按原 2000 门槛拒绝', () => {
-    assert.deepEqual(reserveFor(nearLimit), { stop: true });
-    const normal = reserveFor({
-      prevPromptTokens: 0,
-      first: false,
-      newBytes: 0,
-      newMessages: 0,
-      newImages: 0,
-      spentCny: 0,
-      limitCny: 0.0159999,
-    });
-    assert.deepEqual(normal, { stop: true });
-  });
-});
-
 describe('reserveFor：硬约束 spent + reserved ≤ limit', () => {
   it('任意请求序列（花费用 costOf 累加）下都成立', () => {
     fc.assert(
@@ -256,27 +197,6 @@ describe('reserveFor：硬约束 spent + reserved ≤ limit', () => {
           assert.ok(r.maxTokens >= 2000 && r.maxTokens <= 40_000);
         },
       ),
-      { numRuns: 200 },
-    );
-  });
-
-  it('最后一口气也成立：spent + reserved ≤ limit，且输出上限 256–1024', () => {
-    fc.assert(
-      fc.property(fc.nat(1_000_000_000), fc.nat(1_000_000_000), fc.nat(200_000), (limitOcta, spentOcta, recentOcta) => {
-        const r = reserveFor({
-          prevPromptTokens: 36_000,
-          first: false,
-          newBytes: 3_000,
-          newMessages: 2,
-          newImages: 0,
-          spentCny: spentOcta / 1e8,
-          limitCny: limitOcta / 1e8,
-          submitLastGasp: { recentCostsCny: [recentOcta / 1e8] },
-        });
-        if ('stop' in r || r.lastGasp !== true) return;
-        assert.ok(spentOcta + Math.round(r.reservedCny * 1e8) <= limitOcta);
-        assert.ok(r.maxTokens >= LAST_GASP_MIN_OUTPUT_TOKENS && r.maxTokens <= 1024);
-      }),
       { numRuns: 200 },
     );
   });

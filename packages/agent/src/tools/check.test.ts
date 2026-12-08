@@ -382,14 +382,14 @@ describe('checkCode 门槛（AGENT-SPEC §5.1）', () => {
     assert.match(result.text, /测量（事实，不判合格）：/);
   });
 
-  it('门槛全过：首行后两行——"全部通过"与 submit 语义收尾提示', async () => {
+  it('门槛全过：首行后两行——"全部通过"与"可以直接 submit"收尾提示', async () => {
     const build = built();
     const { deps } = depsOf({ run: () => Promise.resolve(okRun(build)), gates: { forbidApis: ['set'] } });
     const result = await checkCode({ code: 'x', version: 8, seed: 5 }, deps);
     assert.deepEqual(result.gates, { passed: true, failed: [] });
     assert.match(
       result.text,
-      /^第 v8 版：执行成功[^\n]*\n门槛（骨架阶段）：全部通过。\n骨架门槛已过：submit 会被接受（仅表示提交不会被拒）；完成度看对象差异与 must 证据；check 通过 ≠ review 满意。\n/,
+      /^第 v8 版：执行成功[^\n]*\n门槛（骨架阶段）：全部通过。\n门槛已过：可以直接 submit；若还有实测缺陷就修完再 submit，不要再做没有实测依据的改动。\n/,
     );
   });
 

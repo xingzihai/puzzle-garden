@@ -56,14 +56,14 @@ export function initialContextMessage(
         ? ''
         : `【已确认施工合同（BuildSheet，机器真相）】\n${options.buildSheet}\n\n`;
     const designPart =
-      design === undefined || design === '' ? '' : `【已确认设计说明 / 摘要（意图、风格、未量化偏好）】\n${design}\n\n`;
-    const authority =
-      '【权威与冲突】BuildSheet 管数字、对象、must id；design 管意图、风格、未量化偏好；题面显式要求优先。数字冲突以 BuildSheet 为准并记录；意图冲突报告，不静默改。\n\n';
+      design === undefined || design === ''
+        ? ''
+        : `【已确认设计说明（散文；与 BuildSheet 冲突时以 BuildSheet 为准）】\n${design}\n\n`;
     const tail = images.length === 0 ? '' : '以下是骨架的渲染图。';
     const current = hasDraft
       ? '【当前稿】当前稿已替换为上一阶段交付的骨架代码（read_code 可见）；原题见上一条消息。'
       : '【当前稿】当前稿为空；按上面的施工合同从零开始建造。';
-    const text = `${contract}${authority}${designPart}${current}${tail}`;
+    const text = `${contract}${designPart}${current}${tail}`;
     if (images.length === 0) return { content: text, imageBytes: 0, images: 0 };
     const parts: (TextPart | ImagePart)[] = [{ type: 'text', text }];
     let imageBytes = 0;

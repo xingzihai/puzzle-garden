@@ -2,7 +2,6 @@
   "name": "@pg/web",
   "version": "0.0.0",
   "private": true,
-  "license": "Apache-2.0",
   "type": "module",
   "description": "本地三维建筑草模查看器与只读服务",
   "exports": {

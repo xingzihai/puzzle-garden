@@ -36,8 +36,8 @@
     },
     "summary": {
       "totalCells": 835,
-      "assignedCells": 698,
-      "unknownCells": 137,
+      "assignedCells": 710,
+      "unknownCells": 125,
       "objectCounts": {
         "wall": 4,
         "slab": 1,
@@ -48,16 +48,16 @@
         "unknown": 6
       },
       "confidenceCounts": {
-        "high": 8,
-        "medium": 1,
+        "high": 7,
+        "medium": 2,
         "low": 6
       }
     },
     "coverage": {
       "totalCells": 835,
-      "assignedCells": 698,
-      "unknownCells": 137,
-      "assignedRatio": 0.8359281437125748
+      "assignedCells": 710,
+      "unknownCells": 125,
+      "assignedRatio": 0.8502994011976048
     },
     "diagnostics": [
       {
@@ -79,11 +79,11 @@
       "furniture": [],
       "unknown": [
         "unknown@1,4,1",
-        "unknown@3,2,5",
-        "unknown@5,2,8",
+        "unknown@3,3,6",
         "unknown@6,3,3",
+        "unknown@6,3,8",
         "unknown@7,2,3",
-        "unknown@7,2,5"
+        "unknown@7,2,8"
       ]
     }
   },
@@ -222,20 +222,20 @@
         "kind": "slab",
         "bounds": {
           "min": [
-            3,
-            1,
-            3
+            2,
+            0,
+            2
           ],
           "max": [
-            11,
-            2,
-            9
+            12,
+            3,
+            10
           ]
         },
-        "confidence": "high",
+        "confidence": "medium",
         "objectCount": 1,
         "objectIds": [
-          "slab@3,1,3"
+          "slab@2,0,2"
         ]
       },
       "delta": {
@@ -249,20 +249,20 @@
             10
           ],
           "actual": [
-            3,
-            1,
-            3,
-            11,
             2,
-            9
+            0,
+            2,
+            12,
+            3,
+            10
           ],
           "delta": [
-            1,
-            1,
-            1,
-            -1,
-            1,
-            -1
+            0,
+            0,
+            0,
+            0,
+            2,
+            0
           ]
         }
       },
@@ -1168,21 +1168,21 @@
       "reason": "unrecognized actual object (ambiguous-geometry)"
     },
     {
-      "id": "unverified:unknown:unknown@3,2,5",
+      "id": "unverified:unknown:unknown@3,3,6",
       "kind": "unknown",
       "expectedId": null,
-      "actualId": "unknown@3,2,5",
+      "actualId": "unknown@3,3,6",
       "status": "unverified",
       "severity": "soft",
       "expected": null,
       "actual": {
-        "id": "unknown@3,2,5",
+        "id": "unknown@3,3,6",
         "kind": "unknown",
         "bounds": {
           "min": [
             3,
-            2,
-            5
+            3,
+            6
           ],
           "max": [
             4,
@@ -1191,8 +1191,8 @@
           ]
         },
         "confidence": "low",
-        "cells": 3,
-        "footprintCells": 2,
+        "cells": 1,
+        "footprintCells": 1,
         "support": null,
         "unknown": {
           "reason": "no-rule-match"
@@ -1200,44 +1200,7 @@
       },
       "delta": {},
       "evidence": [
-        "actual:unknown@3,2,5"
-      ],
-      "reason": "unrecognized actual object (no-rule-match)"
-    },
-    {
-      "id": "unverified:unknown:unknown@5,2,8",
-      "kind": "unknown",
-      "expectedId": null,
-      "actualId": "unknown@5,2,8",
-      "status": "unverified",
-      "severity": "soft",
-      "expected": null,
-      "actual": {
-        "id": "unknown@5,2,8",
-        "kind": "unknown",
-        "bounds": {
-          "min": [
-            5,
-            2,
-            8
-          ],
-          "max": [
-            11,
-            5,
-            9
-          ]
-        },
-        "confidence": "low",
-        "cells": 8,
-        "footprintCells": 6,
-        "support": null,
-        "unknown": {
-          "reason": "no-rule-match"
-        }
-      },
-      "delta": {},
-      "evidence": [
-        "actual:unknown@5,2,8"
+        "actual:unknown@3,3,6"
       ],
       "reason": "unrecognized actual object (no-rule-match)"
     },
@@ -1279,6 +1242,43 @@
       "reason": "unrecognized actual object (no-rule-match)"
     },
     {
+      "id": "unverified:unknown:unknown@6,3,8",
+      "kind": "unknown",
+      "expectedId": null,
+      "actualId": "unknown@6,3,8",
+      "status": "unverified",
+      "severity": "soft",
+      "expected": null,
+      "actual": {
+        "id": "unknown@6,3,8",
+        "kind": "unknown",
+        "bounds": {
+          "min": [
+            6,
+            3,
+            8
+          ],
+          "max": [
+            7,
+            5,
+            9
+          ]
+        },
+        "confidence": "low",
+        "cells": 2,
+        "footprintCells": 1,
+        "support": null,
+        "unknown": {
+          "reason": "no-rule-match"
+        }
+      },
+      "delta": {},
+      "evidence": [
+        "actual:unknown@6,3,8"
+      ],
+      "reason": "unrecognized actual object (no-rule-match)"
+    },
+    {
       "id": "unverified:unknown:unknown@7,2,3",
       "kind": "unknown",
       "expectedId": null,
@@ -1316,31 +1316,31 @@
       "reason": "unrecognized actual object (no-rule-match)"
     },
     {
-      "id": "unverified:unknown:unknown@7,2,5",
+      "id": "unverified:unknown:unknown@7,2,8",
       "kind": "unknown",
       "expectedId": null,
-      "actualId": "unknown@7,2,5",
+      "actualId": "unknown@7,2,8",
       "status": "unverified",
       "severity": "soft",
       "expected": null,
       "actual": {
-        "id": "unknown@7,2,5",
+        "id": "unknown@7,2,8",
         "kind": "unknown",
         "bounds": {
           "min": [
             7,
             2,
-            5
+            8
           ],
           "max": [
             11,
             3,
-            7
+            9
           ]
         },
         "confidence": "low",
-        "cells": 8,
-        "footprintCells": 8,
+        "cells": 4,
+        "footprintCells": 4,
         "support": null,
         "unknown": {
           "reason": "no-rule-match"
@@ -1348,7 +1348,7 @@
       },
       "delta": {},
       "evidence": [
-        "actual:unknown@7,2,5"
+        "actual:unknown@7,2,8"
       ],
       "reason": "unrecognized actual object (no-rule-match)"
     }

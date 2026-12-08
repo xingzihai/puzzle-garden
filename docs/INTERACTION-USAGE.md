@@ -1,6 +1,6 @@
 # 用户交互 Agent 使用说明
 
-> 状态：离线 / mock 已跑通；方案预览、网页 demo、构建后评审已实现。41 条 must 会拆成 109 个叶子子句，评审按 clause 给证据并支持逐条 waiver；完整构建自证（施工骨架 / 自动视觉 QA / 有界自修 / submit 硬门）仍未实现。
+> 状态：离线 / mock 已跑通；方案预览、网页 demo、构建后评审已实现。**Wave 6（Must Clause Compiler）已于 2026-10-22 验收**：41 musts → 109 leaves；run-7 完美基线为 21 met / 20 unverified / 20 waivers 才能 accept；run-9 v2 全 41 waiver 仍不能 accept。2026-10-20 live 设计在 run-7 + 一次定向修订后成功（revision 2，6 artifacts）；真实构建技术成功但施工审计失败、未接受；完整构建自证（施工骨架 / 自动视觉 QA / 有界自修 / submit 硬门）仍未实现。run-7 + run-9 总设计 + 构建费用约 ¥4.117349，第三次另计 ¥1.530192，见 HANDOFF；仍需 owner 逐批授权。
 > 相关：`docs/archive/INTERACTION-AGENT-PLAN.md`（历史规划）、`docs/DESIGN-REPORT-SPEC.md`、`docs/BUILD-SELF-VERIFICATION.md`、`benchmark/interaction/`。
 
 ## 1. 它做什么
@@ -123,7 +123,7 @@ node tools/design-agent.ts --live --task benchmark/interaction/s1-tea-pavilion.m
 - `.env` 中配置 `PG_LLM_BASE_URL` / `PG_LLM_API_KEY` / `PG_LLM_MODEL=deepseek-flash`；
 - `PG_LIVE_CONFIRM=1`；
 - `PG_MAX_RUN_COST_CNY` 现在是硬预算：预留不足时请求不会发送，usage 会写入 `.work/live-audit/<label>.jsonl`；
-- 真实模型调用仍需你明确设定题目 / 次数 / 单次上限。
+- 真实模型调用仍需 owner 明确授权题目 / 次数 / 单次上限。
 
 ## 6. 设计报告 → 构建层
 
@@ -151,12 +151,12 @@ node --env-file=.env tools/design-build.ts --live --session ses-example-tea --ma
 
 - `PG_LIVE_CONFIRM=1`；
 - 模型在价格表；
-- 你明确设定了题目、次数与单次上限；
+- owner 明确授权；
 - 构建会启动真实 Chrome / bwrap / 模型请求。
 
 构建 system 会追加“已确认方案”约定：不得改变主要布局、房间用途 / 数量、外部尺寸、层高、入口、主要屋面 / 主要材质、用户点名细节；可做构造、局部装饰、铺装、灯具与家具细节。
 
-仓库内的 `tools/fixtures/` 保存了若干次真实构建的冻结证据，可离线重放；它们的技术结论是「技术成功、施工审计未通过、构建未接受」，不代表生成质量已经达标。
+2026-10-20 已对 run-7 revision 2 跑过一次真实构建：81 turns、25 code versions、19 checks、¥0.90698792、835 blocks、6 renders，`codeVersion 25`，hash `2dc98c594057881307ed6c82ecf423b4`。技术成功，但 BUILD-AUDIT 发现屋面、洞口、门、家具、灯具等施工缺陷；review `partial`、0 defects、41 musts `unverified`，**构建未接受**。当前不重跑，也不做人工定向构建修订。
 
 ### 构建后评审（网页）
 
@@ -185,7 +185,7 @@ node --env-file=.env tools/design-build.ts --live --session ses-example-tea --ma
 
 ## 8. 当前边界
 
-> 冻结证据里的真实构建在技术上跑通了（`tools/fixtures/` 可离线重放），但施工审计发现屋面 / 洞口 / 门 / 家具 / 灯具等缺陷，评审为 `partial`、41 条 must `unverified`，**构建未接受**。当前硬缺口是完整构建自证闭环（施工骨架 / 自动视觉 QA / 有界自修 / submit 硬门）。
+> 设计层已成功：run-7 + 一次定向修订后 revision 2 确认，6 artifacts 齐全。真实构建技术成功（81 turns、25 code versions、19 checks、¥0.90698792、835 blocks、6 renders，`codeVersion 25`，hash `2dc98c594057881307ed6c82ecf423b4`），但 BUILD-AUDIT 发现施工缺陷，review `partial`、0 defects、41 musts `unverified`（Wave 5 时点），**构建未接受**。Wave 6 已验收 must clause 测量与评审证据层；当前硬缺口是完整构建自证闭环（施工骨架 / 自动视觉 QA / 有界自修 / submit 硬门）。费用与证据见 `docs/INTERACTION-HANDOFF.md` 与 `.work/build-audit.md`。
 
 已实现：
 
@@ -213,8 +213,8 @@ node --env-file=.env tools/design-build.ts --live --session ses-example-tea --ma
 
 ## 9. 推荐下一步
 
-1. 先读 `docs/BUILD-SELF-VERIFICATION.md` 与 `调查记录（不随仓库分发）`，理解“技术成功但施工审计失败”。
-2. **真实构建只做 accept-disabled 的诊断跑**，并先用 `PG_MAX_RUN_COST_CNY` 设一个你愿意承担的上限。只诊断，不自动接受。
+1. 先读 `docs/BUILD-SELF-VERIFICATION.md` 与 `.work/build-audit.md`，理解“技术成功但施工审计失败”。
+2. **Wave 6 已验收；下一步只做一次 accept-disabled diagnostic build**，预算 cap ≤¥1.50、目标 ≤¥1.00，且需要 owner 逐批授权。只诊断，不自动接受。
 3. 不要人工逐条修 run-9，也不要自动重跑构建；run-9 继续只作 fixture / 负例。
 4. 诊断结果决定 M4 是否有界实现；实现时再跑 `npm run check` 与 `npm run check:conformance`。
 5. 离线仍可用 `design:example` / `design:mock` 验证交互流程；截至 2026-10-22 HEAD，全量门禁为 8/8（2386 单测 / 294 suites + 424 工具测试 / 40 suites，合计 2810，覆盖率 96.79% / 90.14% / 95.98%，约 150s）。

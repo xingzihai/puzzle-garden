@@ -78,11 +78,6 @@ describe('BUILD_PLAYBOOK_SECTION', () => {
       '本任务合法挑檐 1 格',
       'box / set 只做装饰、家具',
       'probe({ points | box | section })',
-      'y 是板底，top = y + thickness',
-      'y 是墙底，height 是格数，top = y + height',
-      'width / height 是净宽 / 净高（不含框）',
-      'frame 可选，不传就不外凸',
-      '调用卡：数字由 BuildSheet 派生',
     ]) {
       assert.ok(BUILD_PLAYBOOK_SECTION.includes(text), `缺少：${text}`);
     }

@@ -15,13 +15,7 @@ export const DEFAULTS = {
   timeoutMs: 600_000,
   // v0.2 按全量台账复算：2.5 会拦掉真实交付的 ¥2.94 run，故取 3.5（v02:docs/LESSONS.md §11.13）。
   maxRunCostCny: 3.5,
-  // W11-02：施工提示词默认仍是 v1；v2 先作为 opt-in，live 验证后再由 owner 切默认。
-  promptVersion: 'v1',
 } as const;
-
-/** 可选的施工提示词版本；`v1` 是冻结基线，`v2` 是 W11-02 五层重写。 */
-export const PROMPT_VERSIONS = ['v1', 'v2'] as const;
-export type PromptVersion = (typeof PROMPT_VERSIONS)[number];
 
 /** 空白字符串视为未设置。 */
 const optionalText = z
@@ -63,16 +57,6 @@ const liveConfirm = optionalText.transform((raw, ctx) => {
   return true;
 });
 
-const promptVersion = optionalText.transform((raw, ctx): PromptVersion => {
-  if (raw === undefined) return DEFAULTS.promptVersion;
-  if (raw === 'v1' || raw === 'v2') return raw;
-  ctx.addIssue({
-    code: 'custom',
-    message: `PG_PROMPT_VERSION 只能是 ${PROMPT_VERSIONS.join(' 或 ')}，实际是 ${JSON.stringify(raw)}`,
-  });
-  return z.NEVER;
-});
-
 const baseUrl = optionalText.transform((raw, ctx) => {
   if (raw === undefined) {
     ctx.addIssue({ code: 'custom', message: 'PG_LLM_BASE_URL 未设置' });
@@ -109,7 +93,6 @@ const EnvSchema = z
       max: Number.MAX_SAFE_INTEGER,
     }),
     PG_LIVE_CONFIRM: liveConfirm,
-    PG_PROMPT_VERSION: promptVersion,
   })
   .transform((env) => ({
     llm: {
@@ -119,8 +102,6 @@ const EnvSchema = z
       timeoutMs: env.PG_LLM_TIMEOUT_MS,
     },
     maxRunCostCny: env.PG_MAX_RUN_COST_CNY,
-    /** 施工提示词版本：`v1`（默认，冻结）/ `v2`（W11-02 opt-in）。 */
-    promptVersion: env.PG_PROMPT_VERSION,
     /** `--live` 是否已由 owner 双重确认（AGENT-SPEC §11）。 */
     liveConfirm: env.PG_LIVE_CONFIRM,
   }));
@@ -130,15 +111,9 @@ const EnvSchema = z
  * - `llm.baseUrl`：OpenAI 兼容接口根地址，不含末尾斜杠。
  * - `llm.apiKey`：空字符串表示未配置；离线路径不需要它。
  * - `maxRunCostCny`：单次 run 花费上限（人民币）；0 表示关闭护栏。
- * - `promptVersion`：施工提示词版本，缺省 `v1`；`PG_PROMPT_VERSION=v2` 为 opt-in。
  * - `liveConfirm`：是否设置 `PG_LIVE_CONFIRM=1`；只有 `--live` 用得到。
  */
-type ParsedConfig = z.output<typeof EnvSchema>;
-/**
- * `promptVersion` 在运行时必定有值（默认 v1），但类型上保持可选：一批离线工具测试用手写
- * Config 对象构造依赖，不需要为了新增开关逐个补字段。需要读取时应按 `?? 'v1'` 处理。
- */
-export type Config = Readonly<Omit<ParsedConfig, 'promptVersion'> & { readonly promptVersion?: PromptVersion }>;
+export type Config = Readonly<z.output<typeof EnvSchema>>;
 
 export class ConfigError extends Error {
   readonly problems: readonly string[];

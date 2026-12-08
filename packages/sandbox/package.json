@@ -2,7 +2,6 @@
   "name": "@pg/sandbox",
   "version": "0.0.0",
   "private": true,
-  "license": "Apache-2.0",
   "type": "module",
   "description": "模型代码预检（TypeScript 类型检查 + 语法规则）与 bwrap 执行（见 docs/SANDBOX-SPEC.md）。",
   "exports": {
