@@ -3,7 +3,6 @@
  * 不启动线程（precheck-worker.ts 提供线程外壳），不处理超时 / OOM（precheck.ts 的宿主负责）。
  */
 import ts from 'typescript';
-import { basename, dirname, resolve, sep } from 'node:path';
 
 import { fromTsDiagnostic, makeDiagnostic, normalizeDiagnostics, pg000Result } from './diagnostics.ts';
 import { SandboxError } from './errors.ts';
@@ -52,32 +51,6 @@ const COMPILER_OPTIONS: ts.CompilerOptions = {
   noEmit: true,
   skipLibCheck: true,
 };
-
-/**
- * 唯一允许读取的真实目录：TypeScript 自带的 `lib/`。
- *
- * 预检必须能拿到 `lib.es2023*.d.ts`（否则连 `Array` 都不认识），而它只可能来自
- * 安装好的 typescript 包。除这个目录外，编译器宿主对任何路径都必须表现为"文件不存在"，
- * 否则生成代码可以用 `/// <reference path>` 或 `import` 读到宿主任意文件，再借 TS 诊断
- * 把内容（字面量类型、声明文本）回显到模型上下文里 —— 那是一条完整的本地文件外带通道。
- */
-const TYPESCRIPT_LIB_DIR = dirname(ts.getDefaultLibFilePath(COMPILER_OPTIONS));
-
-/** TypeScript 的 lib 目录归一化一次，后面按前缀比对；Windows 上大小写不敏感，统一转小写。 */
-const LIB_DIR_PREFIX = `${resolve(TYPESCRIPT_LIB_DIR)}${sep}`.toLowerCase();
-
-/** 该路径是否是 TypeScript 自带 lib 目录下的 `lib.*.d.ts`（唯一的真实文件读取白名单）。 */
-function isAllowedLibFile(fileName: string): boolean {
-  let normalized: string;
-  try {
-    normalized = resolve(fileName);
-  } catch {
-    return false;
-  }
-  if (!normalized.toLowerCase().startsWith(LIB_DIR_PREFIX)) return false;
-  const base = basename(normalized);
-  return base.startsWith('lib.') && base.endsWith('.d.ts');
-}
 
 /** 宿主缺陷（生成的声明有错）时抛这个；worker 会把它转成 invalid-declaration 响应。 */
 function invalidDeclaration(sourceFile: ts.SourceFile, diagnostic: ts.Diagnostic): SandboxError {
@@ -190,8 +163,6 @@ export function createPrecheckRuntime(declaration: string, options: RuntimeOptio
     if (fileName === WORLD_FILE) return worldSource;
     if (fileName === GLOBALS_FILE) return globalsSource;
     if (fileName === BUILDING_FILE) return buildingSource;
-    // 离开白名单就不存在：不能让 getSourceFile 落到真实文件系统上。
-    if (!isAllowedLibFile(fileName)) return undefined;
     const cached = libCache.get(fileName);
     if (cached !== undefined && shouldCreateNewSourceFile !== true) return cached;
     const source = originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
@@ -202,44 +173,13 @@ export function createPrecheckRuntime(declaration: string, options: RuntimeOptio
   const originalFileExists = baseHost.fileExists.bind(baseHost);
   const originalReadFile = baseHost.readFile.bind(baseHost);
   baseHost.fileExists = (fileName) =>
-    fileName === WORLD_FILE ||
-    fileName === GLOBALS_FILE ||
-    fileName === BUILDING_FILE ||
-    (isAllowedLibFile(fileName) && originalFileExists(fileName));
+    fileName === WORLD_FILE || fileName === GLOBALS_FILE || fileName === BUILDING_FILE || originalFileExists(fileName);
   baseHost.readFile = (fileName) => {
     if (fileName === WORLD_FILE) return declaration;
     if (fileName === GLOBALS_FILE) return globalsText;
     if (fileName === BUILDING_FILE) return buildingText;
-    return isAllowedLibFile(fileName) ? originalReadFile(fileName) : undefined;
+    return originalReadFile(fileName);
   };
-  // 模块解析也走宿主：不锁死的话 `import` 会解析到真实目录树（含 node_modules 与仓库源码）。
-  // 虚拟文件都在根目录下，因此 `dirname(WORLD_FILE)` 必须表现为存在，否则 globals 的
-  // `import './world.js'` 连解析都走不下去（TypeScript 要求所在目录真实存在）。
-  const virtualRoot = resolve(dirname(WORLD_FILE));
-  const originalDirectoryExists = baseHost.directoryExists?.bind(baseHost);
-  if (originalDirectoryExists !== undefined) {
-    baseHost.directoryExists = (directoryName) => {
-      const normalized = resolve(directoryName).toLowerCase();
-      if (normalized === virtualRoot.toLowerCase()) return true;
-      if (normalized.startsWith(LIB_DIR_PREFIX)) return originalDirectoryExists(directoryName);
-      return false;
-    };
-  }
-  const originalGetDirectories = baseHost.getDirectories?.bind(baseHost);
-  if (originalGetDirectories !== undefined) {
-    baseHost.getDirectories = (directoryName) => {
-      const normalized = resolve(directoryName).toLowerCase();
-      // 根目录只暴露虚拟文件，不列举宿主的真实子目录（否则等于泄漏目录结构）。
-      if (normalized === virtualRoot.toLowerCase()) return [];
-      return normalized.startsWith(LIB_DIR_PREFIX) ? originalGetDirectories(directoryName) : [];
-    };
-  }
-  const originalRealpath = baseHost.realpath?.bind(baseHost);
-  if (originalRealpath !== undefined) {
-    baseHost.realpath = (fileName) => (isAllowedLibFile(fileName) ? originalRealpath(fileName) : fileName);
-  }
-  // noEmit 下不该有写入；真被调用时一律拒绝，避免任何路径变成写通道。
-  baseHost.writeFile = () => undefined;
 
   // 声明校验只做一次：skipLibCheck 会压掉声明里的语义错误（包括解析不到 world），必须单独查。
   const validation = ts.createProgram(

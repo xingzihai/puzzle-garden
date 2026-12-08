@@ -1,27 +1,9 @@
 {
   "name": "puzzle-garden",
-  "version": "0.3.0-beta.0",
+  "version": "0.4.0-alpha.1",
   "private": true,
-  "license": "Apache-2.0",
-  "description": "一句自然语言需求 → 可施工的体素建筑：LLM agent、沙箱、几何 / 分析 / 渲染与网页工作台。",
-  "author": "xingzihai",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/xingzihai/puzzle-garden.git"
-  },
-  "homepage": "https://github.com/xingzihai/puzzle-garden#readme",
-  "bugs": {
-    "url": "https://github.com/xingzihai/puzzle-garden/issues"
-  },
-  "keywords": [
-    "voxel",
-    "minecraft",
-    "ai-agent",
-    "llm",
-    "procedural-generation",
-    "typescript"
-  ],
   "type": "module",
+  "description": "一句自然语言需求 → 可施工的体素建筑：LLM agent、沙箱、几何 / 分析 / 渲染与网页工作台。",
   "engines": {
     "node": ">=24.19.0 <25"
   },
@@ -72,5 +54,26 @@
     "typescript": "5.9.3",
     "typescript-eslint": "8.71.0",
     "zod": "4.6.7"
+  },
+  "license": "Apache-2.0",
+  "author": "xingzihai",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xingzihai/puzzle-garden.git"
+  },
+  "homepage": "https://github.com/xingzihai/puzzle-garden#readme",
+  "bugs": {
+    "url": "https://github.com/xingzihai/puzzle-garden/issues"
+  },
+  "keywords": [
+    "voxel",
+    "minecraft",
+    "ai-agent",
+    "llm",
+    "procedural-generation",
+    "typescript"
+  ],
+  "overrides": {
+    "ws": "8.23.1"
   }
 }

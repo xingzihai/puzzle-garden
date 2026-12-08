@@ -1,11 +1,11 @@
 # 用户交互网页 Demo 规格（最小功能测试）
 
-> 状态：离线 / mock 与自动化测试已实现；构建后评审已接线。评审支持 clause 级证据与逐条 waiver（41 条 must 拆成 109 个叶子子句）；完整构建自证（施工骨架 / 自动视觉 QA / 有界自修 / submit 硬门）仍未实现。真实模型调用需 `PG_LIVE_CONFIRM=1`。
+> 状态：离线 / mock 与自动化测试已实现；构建后评审已接线。**Wave 6（Must Clause Compiler）已于 2026-10-22 验收**：41 musts → 109 leaves，评审支持 clause 级证据 / waiver，run-7 为 21 met / 20 unverified / 20 waivers，run-9 v2 全 41 waiver 仍不能 accept。2026-10-20 设计层已成功（run-7 + 一次定向修订，revision 2）；真实构建技术成功但施工审计失败、未接受；完整构建自证（施工骨架 / 自动视觉 QA / 有界自修 / submit 硬门）仍缺失。run-7 + run-9 总设计 + 构建费用约 ¥4.117349，第三次尝试另计 ¥1.530192，见 HANDOFF 与 `docs/BUILD-SELF-VERIFICATION.md`。真实模型调用需 `PG_LIVE_CONFIRM=1` 与 owner 授权。
 > 依赖：`@pg/interaction` 的 conversation / preview / store / schema / review-generate。
 
 ## 1. 目标
 
-让使用者在本地浏览器里完整体验：
+让 owner 在本地浏览器里完整体验：
 
 ```text
 输入一句需求
@@ -25,7 +25,7 @@
 # 离线 mock（不调用模型；用于 UI / 流程演练）
 npm run design:web -- --mock
 
-# 真实模型（需 .env + PG_LIVE_CONFIRM=1 + 显式确认）
+# 真实模型（需 .env + PG_LIVE_CONFIRM=1 + owner 授权）
 npm run design:web -- --live
 ```
 

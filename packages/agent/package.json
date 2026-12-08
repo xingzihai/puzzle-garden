@@ -2,7 +2,6 @@
   "name": "@pg/agent",
   "version": "0.0.0",
   "private": true,
-  "license": "Apache-2.0",
   "type": "module",
   "description": "agent：单一循环、护栏中间件、工具与提示词（AGENT-SPEC）。",
   "exports": {

@@ -11,7 +11,6 @@
  * store 由调用方创建；runner 结束时写 run.end、关闭它并写 trace.json。
  */
 
-import type { PromptVersion } from '@pg/config';
 import type { ChatClient } from '@pg/llm/client';
 import { LLM_CLIENT_VERSION } from '@pg/llm/client';
 import { costOf, reserveFor } from '@pg/llm/cost';
@@ -47,12 +46,6 @@ import { runToolStage } from './tool-stage.ts';
 import { sha256Hex } from './turn-tools.ts';
 import { resolveTarget } from './voxel-target.ts';
 
-/** 首请求硬上限的计数口径；由生产入口注入官方 tokenizer，避免不同入口的粗估口径漂移。 */
-export interface FirstRequestBudget {
-  readonly maxTokens: number;
-  readonly countTokens: (text: string) => number;
-}
-
 /** 已解析好的一次 run 的输入（读文件与 extractTaskBody 由 input.ts 做）。 */
 export interface RunnerInput {
   /** 本次特许候选；省略保持旧 DeepSeek 行为。GPT 无计费且不接草模子运行。 */
@@ -64,29 +57,13 @@ export interface RunnerInput {
   readonly mode: 'live' | 'script' | 'replay';
   /** system 提示变体（决策 #84），进 `versions.promptVariant`，回放时须与原 run 一致。 */
   readonly variant: PromptVariant;
-  /**
-   * 提示版本（W11-06a）：v2 才启用 L2 状态卡；v1 请求形状保持不变。
-   * W11-18 起 v2 也保留完整历史（不做 8 轮压缩），避免滑动 digest 破坏 prompt cache。
-   * 生产入口挂在 `RunnerInput` 扩展字段上，不写进 `run.start.config`。
-   */
-  readonly promptVersion?: PromptVersion;
   readonly initialDraft?: { readonly code: string }; // 种子稿：第 1 版从此代码开始（分段实验第 2 段）
   /** 要求先写设计文档才能 submit（两层实验，AGENT-SPEC §4.5）。 */
   readonly requireDesign?: boolean;
   /** 上一阶段交付的骨架设计文档：有值时作为第三条 user 消息的一部分（两层实验第 2 层）。 */
   readonly initialDesign?: string;
-  /**
-   * initialDesign 的形态：`full` = design.md 原文；`digest` = v2 生产的确定性摘要。
-   * 只影响 read_design 的来源标注，不改变消息内容。缺省按 `full`，避免把完整文档误标成摘要。
-   */
-  readonly initialDesignKind?: 'full' | 'digest';
   /** 设计阶段派生的机器可校验施工合同（BuildSheet markdown）；与 designAuthority: fixed 一起使用。 */
   readonly initialBuildSheet?: string;
-  /**
-   * 生产首请求硬上限：入口用官方 tokenizer 计数，runner 在写 run.start 前检查并抛可行动错误。
-   * 只有生产装配（design-build）设置；缺省不改变测试 / 回放 / 旧调用方行为。
-   */
-  readonly firstRequestBudget?: FirstRequestBudget;
   /**
    * 设计权威：缺省 `free`（旧行为）；`fixed` 表示 initialDesign 是用户确认的唯一方案，
    * system 提示追加"已确认方案"约定，构建 agent 不得自行改设计。
@@ -152,53 +129,6 @@ export interface RunOutcome {
 const OCTA = 1e8;
 const encoder = new TextEncoder();
 
-/** v2 生产首请求的硬上限（官方 tokenizer；system + tools + task + 初始上下文 + 固定开销）。 */
-export const FIRST_REQUEST_HARD_CAP_TOKENS = 20_000;
-/** 与 `tools/prompt-budget.test.ts` 相同的请求包装开销口径。 */
-export const FIRST_REQUEST_OVERHEAD_TOKENS = 300;
-
-/** 首请求预算超限的专用错误：入口据此给出可行动信息，而不是发出去后才发现。 */
-export class FirstRequestBudgetError extends Error {
-  readonly tokens: number;
-  readonly maxTokens: number;
-  constructor(tokens: number, maxTokens: number) {
-    super(
-      `v2 首请求估算 ${String(tokens)} token，超过生产硬上限 ${String(maxTokens)}；` +
-        '请缩短 design digest / BuildSheet，或设置 PG_PROMPT_VERSION=v1 回滚。',
-    );
-    this.name = 'FirstRequestBudgetError';
-    this.tokens = tokens;
-    this.maxTokens = maxTokens;
-  }
-}
-
-/** 首请求 token 估算：与预算测试同口径，不把图片 base64 或工具 schema 的包装重复计入。 */
-export function estimateFirstRequestTokens(args: {
-  readonly system: string;
-  readonly toolsJson: string;
-  readonly task: string;
-  readonly context: string;
-  readonly countTokens: (text: string) => number;
-}): number {
-  return (
-    args.countTokens(args.system) +
-    args.countTokens(args.toolsJson) +
-    args.countTokens(args.task) +
-    args.countTokens(args.context) +
-    FIRST_REQUEST_OVERHEAD_TOKENS
-  );
-}
-
-/** 初始上下文可能是纯文本或文本 + 图片块；只计文本，图片另走 imageBytes 预算。 */
-function initialContextText(content: string | readonly (TextPart | ImagePart)[]): string {
-  return typeof content === 'string'
-    ? content
-    : content
-        .filter((part): part is TextPart => part.type === 'text')
-        .map((part) => part.text)
-        .join('\n');
-}
-
 interface GuardResult {
   readonly stop: StopReason | null;
   readonly warnings: readonly string[];
@@ -222,29 +152,6 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
   const system = target.system(input, limits);
   const tools = [...target.tools];
   const toolsJson = canonicalJson(tools);
-  // 两层实验第 2 层：把上一阶段的骨架设计文档、机器合同与渲染图作为第三条 user 消息传入（不占工具轮）。
-  const hasInitial =
-    input.initialDesign !== undefined || input.initialBuildSheet !== undefined || input.initialImages !== undefined;
-  const initialContext = hasInitial
-    ? initialContextMessage(input.initialDesign, input.initialImages ?? [], {
-        hasInitialDraft: Boolean(input.initialDraft?.code.trim()),
-        ...(input.initialBuildSheet === undefined ? {} : { buildSheet: input.initialBuildSheet }),
-        ...(input.designAuthority === undefined ? {} : { designAuthority: input.designAuthority }),
-      })
-    : null;
-  // 生产硬上限在写 run.start 之前检查，超限不留下半截 run；旧调用方不设预算则行为不变。
-  if (input.firstRequestBudget !== undefined) {
-    const tokens = estimateFirstRequestTokens({
-      system,
-      toolsJson,
-      task: input.task.fed,
-      context: initialContext === null ? '' : initialContextText(initialContext.content),
-      countTokens: input.firstRequestBudget.countTokens,
-    });
-    if (tokens > input.firstRequestBudget.maxTokens) {
-      throw new FirstRequestBudgetError(tokens, input.firstRequestBudget.maxTokens);
-    }
-  }
   const fed = blob(input.task.fed);
   store.append('run.start', null, {
     task: { sha256: sha256Hex(encoder.encode(input.task.raw)), source: input.task.source, fedSha256: fed.sha256, fed },
@@ -308,10 +215,18 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
   // 父预算：图片计数与子运行预留共用 `tool` / `run` 同一份状态（SUBAGENT-LOOP-SPEC §3.1）。
   const tool = createRunBudget(limits, run);
   const session = target.create(input, tool);
-  if (initialContext !== null) {
-    messages.push({ role: 'user', content: initialContext.content });
-    tool.imageBytes += initialContext.imageBytes;
-    tool.images += initialContext.images;
+  // 两层实验第 2 层：把上一阶段的骨架设计文档、机器合同与渲染图作为第三条 user 消息传入（不占工具轮）。
+  const hasInitial =
+    input.initialDesign !== undefined || input.initialBuildSheet !== undefined || input.initialImages !== undefined;
+  if (hasInitial) {
+    const ctx = initialContextMessage(input.initialDesign, input.initialImages ?? [], {
+      hasInitialDraft: Boolean(input.initialDraft?.code.trim()),
+      ...(input.initialBuildSheet === undefined ? {} : { buildSheet: input.initialBuildSheet }),
+      ...(input.designAuthority === undefined ? {} : { designAuthority: input.designAuthority }),
+    });
+    messages.push({ role: 'user', content: ctx.content });
+    tool.imageBytes += ctx.imageBytes;
+    tool.images += ctx.images;
   }
   const totals = {
     requests: 0,
@@ -376,11 +291,6 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
     const fresh = messages.slice(run.sent);
     const content = newContent(fresh);
     const first = run.sent === 0;
-    // W11-18：v2 默认不压缩历史，完整消息逐轮追加，保证相邻请求的公共前缀稳定。
-    // 旧的 compactHistory 会随轮次滑动 cutoff 并重写 digest，把 prompt cache 在 digest 处打断
-    // （v2 smoke：T10 起 LCP 25→3、cache hit 冻结在 18,944）。55 轮实测约 39k，1M 窗口足够；
-    // 未来长 run 若需压缩，应先改成固定 checkpoint 且压缩后的旧消息冻结，再显式接线。
-    const requestMessages = messages;
     const reserveNow = (pendingOcta = 0): ReserveResult =>
       unmetered
         ? { maxTokens: 0, reservedCny: 0, inputUpper: 0 }
@@ -392,11 +302,6 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
             newImages: content.images,
             spentCny: (run.spentOcta + run.subrunReservedOcta + pendingOcta) / OCTA,
             limitCny: limits.maxCostCny === 0 ? spentCny() + UNLIMITED_CNY : limits.maxCostCny,
-            // 提交窗口的最后一口气：只有窗口内且已有真实花费时，才允许把输出上限压到
-            // 256–1024 再试一次；普通 write/edit / 窗口外仍沿用 2000 的原始预留门槛。
-            ...(!first && tool.inWindow && run.recentCosts.length > 0
-              ? { submitLastGasp: { recentCostsCny: run.recentCosts.slice(-3) } }
-              : {}),
           });
     const reserve = reserveNow();
     const planned = 'stop' in reserve ? 0 : reserve.maxTokens;
@@ -410,7 +315,7 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
     // deepseek-flash 支持 reasoning；这里关闭 thinking 是当前刻意配置，不是模型能力限制。
     const req: ChatRequest = {
       model,
-      messages: requestMessages,
+      messages: [...messages],
       tools,
       ...(unmetered
         ? { reasoning_effort: 'low' as const }
@@ -425,7 +330,7 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
       requestSha: sha256Hex(body),
       manifest: blob(canonicalJson(encoded.manifest)),
       bodyBytes: body.length,
-      messages: requestMessages.length,
+      messages: messages.length,
       images: tool.images,
       imageBytes: tool.imageBytes,
       reserve: {

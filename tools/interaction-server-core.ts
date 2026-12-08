@@ -1,8 +1,7 @@
 /**
  * 网页 demo 的 HTTP 服务：只监听 127.0.0.1，提供静态页面、JSON API、SVG 预览与请求体上限。
  *
- * 负责：路由、方法校验、1 MiB 请求体上限、路径穿越拒绝、静态资源与 JSON 响应头、
- *       本机服务的 Host / Origin 校验（防 DNS rebinding 与跨站请求伪造）。
+ * 负责：路由、方法校验、1 MiB 请求体上限、路径穿越拒绝、静态资源与 JSON 响应头。
  * 不负责：会话状态 / 模型调用 / 预览渲染（interaction-server-session.ts）、参数与 live 配置。
  */
 import { readFile } from 'node:fs/promises';
@@ -124,56 +123,6 @@ function wantsEventStream(req: IncomingMessage): boolean {
   return accept.split(',').some((part) => part.trim().toLowerCase().startsWith('text/event-stream'));
 }
 
-/**
- * 本机服务的 Host 白名单：只接受回环地址，端口必须是本次监听的端口。
- *
- * 没有这道校验时，外部域名可以解析到 127.0.0.1（DNS rebinding），浏览器仍认为
- * 请求同源，于是能读走全部会话（brief、对话、构建命令）。返回 421 而不是 403，
- * 是为了让"打到了错误主机"这件事在日志和测试里一眼可辨。
- */
-function hostAllowed(host: string | undefined, port: number): boolean {
-  if (host === undefined) return false;
-  const match = /^(?:\[([0-9a-fA-F:]+)\]|([^:]+))(?::(\d+))?$/.exec(host.trim());
-  if (match === null) return false;
-  const hostname = (match[1] ?? match[2] ?? '').toLowerCase();
-  const portText = match[3];
-  const effectivePort = portText === undefined ? 80 : Number(portText);
-  if (effectivePort !== port) return false;
-  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
-}
-
-/**
- * 跨站请求伪造：浏览器发出的跨站请求一定带 Origin，本机页面带的 Origin 必然命中白名单。
- * 命令行客户端（curl、测试）不发 Origin，因此"缺失"放行、"存在但不对"拒绝。
- */
-function originAllowed(origin: string | undefined, port: number): boolean {
-  if (origin === undefined) return true;
-  let parsed: URL;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'http:') return false;
-  return hostAllowed(parsed.host, port);
-}
-
-/**
- * 只接受 JSON 的写请求。
- *
- * 这条挡住的是"简单请求"通道：`<form>`、`text/plain`、`multipart/form-data` 不触发
- * CORS 预检，可以打到任意本机端口。强制 JSON 后，跨站请求必须先过预检，而我们不发
- * CORS 头，预检必然失败。
- */
-function jsonContentTypeAllowed(req: IncomingMessage): boolean {
-  const method = (req.method ?? 'GET').toUpperCase();
-  if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH') return true;
-  if ((req.headers['content-length'] ?? '0') === '0' && req.headers['transfer-encoding'] === undefined) return true;
-  const raw = req.headers['content-type'];
-  if (raw === undefined) return false;
-  return /^application\/json(?:[ \t]*;|$)/i.test(raw.trim());
-}
-
 function lastEventIdOf(req: IncomingMessage): number | null {
   const header = req.headers['last-event-id'];
   const raw = Array.isArray(header) ? header[0] : header;
@@ -200,20 +149,12 @@ class InteractionHttpServer {
   private readonly mode: SessionManagerOptions['mode'];
   private readonly bodyLimit: number;
   private readonly staticRoot: string;
-  /** 实际监听端口；`port: 0` 时只有 listen 之后才确定，因此可变。 */
-  private port: number;
 
   constructor(options: InteractionServerOptions) {
     this.manager = new SessionManager(options);
     this.mode = options.mode;
     this.bodyLimit = options.bodyLimitBytes ?? DEFAULT_BODY_LIMIT;
     this.staticRoot = join(import.meta.dirname, 'interaction-web');
-    this.port = options.port;
-  }
-
-  /** 把系统分配的端口写回来，Host / Origin 校验要用它。 */
-  setPort(port: number): void {
-    this.port = port;
   }
 
   async ready(): Promise<void> {
@@ -238,16 +179,6 @@ class InteractionHttpServer {
 
   private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? 'GET';
-    const host = req.headers.host;
-    if (!hostAllowed(host, this.port)) {
-      throw new HttpError(421, `拒绝服务的主机名：${host ?? '(缺失)'}。本服务只接受 127.0.0.1 / localhost。`);
-    }
-    if (!originAllowed(req.headers.origin, this.port)) {
-      throw new HttpError(403, `拒绝跨站请求：Origin ${req.headers.origin ?? ''} 不在白名单。`);
-    }
-    if (!jsonContentTypeAllowed(req)) {
-      throw new HttpError(415, '写请求必须使用 Content-Type: application/json。');
-    }
     let pathname: string;
     try {
       pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
@@ -506,7 +437,6 @@ export async function startInteractionServer(options: InteractionServerOptions):
     await closeServer(server);
     throw new Error('无法读取监听端口。');
   }
-  app.setPort(address.port);
   return {
     server,
     port: address.port,

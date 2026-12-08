@@ -1,18 +1,15 @@
 /**
- * 施工工具的 zod 定义与生成的 JSON Schema（AGENT-SPEC §4；决策 #115 新增 massing / read_massing；
- * Phase 3C 新增 probe；Phase 3E 新增 plan；W11-03 新增按需参考 reference）。
+ * 12 个工具的 zod 定义与生成的 JSON Schema（AGENT-SPEC §4；决策 #115 新增 massing / read_massing；
+ * Phase 3C 新增 probe；Phase 3E 新增 plan）。
  *
  * 负责：参数 schema、给模型看的 JSON Schema（去掉 `$schema` 键，C19）与整体工具定义数组。
- * 不负责：执行工具（code-edit / submit / check / view / probe / plan / design / massing / reference）、拼 ChatRequest（runner）。
+ * 不负责：执行工具（code-edit / submit / check / view / probe / plan / design / massing）、拼 ChatRequest（runner）。
  * 本文件是纯函数：只依赖 zod，不做 I/O。工具描述会影响 token 预算（§3.1），改动要重测。
  */
 
 import { z } from 'zod';
 
-/**
- * 既有 12 个施工工具。v1 提示与既有测试以此为基线，保持不变；
- * `reference` 单独放在 {@link ALL_TOOL_NAMES} 末尾，由 {@link toolDefs} 按 profile 决定是否暴露。
- */
+/** 工具名的唯一来源：system 提示、runner、测试都从这里取，保证同源（AGENT-SPEC §3.1）。 */
 export const TOOL_NAMES = [
   'write_code',
   'edit_code',
@@ -27,13 +24,7 @@ export const TOOL_NAMES = [
   'massing',
   'read_massing',
 ] as const;
-
-/** 按需参考工具名（W11-03）；工具名本身必须精确为 `reference`。 */
-export const REFERENCE_TOOL_NAME = 'reference' as const;
-
-/** 全部施工工具：既有 12 个 + reference。runner 的请求工具表从这里生成。 */
-export const ALL_TOOL_NAMES = [...TOOL_NAMES, REFERENCE_TOOL_NAME] as const;
-export type ToolName = (typeof ALL_TOOL_NAMES)[number];
+export type ToolName = (typeof TOOL_NAMES)[number];
 
 /**
  * 草模子运行工具（决策 #112）：只有宿主接线（`RunnerDeps.massing` 存在）时才暴露给模型。
@@ -48,11 +39,6 @@ export function isMassingToolName(name: string): name is MassingToolName {
   return (MASSING_TOOL_NAMES as readonly string[]).includes(name);
 }
 
-/** 名字是否是按需参考工具。 */
-export function isReferenceToolName(name: string): name is typeof REFERENCE_TOOL_NAME {
-  return name === REFERENCE_TOOL_NAME;
-}
-
 /** 视图名（RENDER-SPEC §11）：与 @pg/render 的 ViewName 同集合；此处不 import render，避免运行时依赖。 */
 export const VIEW_NAMES = ['south', 'east', 'north', 'west', 'top', 'iso-se', 'iso-nw', 'interior', 'cutaway'] as const;
 
@@ -62,8 +48,6 @@ export const MAX_EDITS = 20;
 export const MAX_SUBMIT_NOTE = 2000;
 /** 设计文档字符上限（AGENT-SPEC §4.5）：骨架层与细化层各写一份，太长会挤占上下文。 */
 export const MAX_DESIGN_CHARS = 24000;
-/** reference 查询串上限：只查一个符号 / 方块 / 类别，避免把提示词或整段文档塞进来。 */
-export const MAX_REFERENCE_QUERY_CHARS = 120;
 
 /** 建模简报字符上限（SUBAGENT-LOOP-SPEC §1.1）：4000 字符约 1300 token。 */
 export const MAX_MASSING_BRIEF = 4000;
@@ -115,8 +99,6 @@ export const ProbeArgs = z
       .strictObject({
         min: ProbePointArgs,
         max: ProbePointArgs,
-        /** 缺省 true：按方块 / 来源聚合前 12 项；false 时只列逐格明细。 */
-        counts: z.boolean().optional(),
       })
       .optional(),
     section: z
@@ -172,15 +154,6 @@ export const ReadMassingArgs = z.strictObject({
   to: z.int().min(1).optional(),
 });
 
-/**
- * reference 参数（W11-03）：scope 只允许 api / block，query 去首尾空白后 1–120 字符。
- * 工具只读常量数据源，不接受路径；路径式 query 由实现返回可行动错误。
- */
-export const ReferenceArgs = z.strictObject({
-  scope: z.enum(['api', 'block']),
-  query: z.string().trim().min(1).max(MAX_REFERENCE_QUERY_CHARS),
-});
-
 /** 计划项上限；与 tools/plan.ts 的 MAX_PLAN_ITEMS 一致（纯入口之间不互相 import）。 */
 const PLAN_ITEM_LIMIT = 64;
 
@@ -227,7 +200,6 @@ export const TOOL_ARGS = {
   read_design: ReadDesignArgs,
   massing: MassingArgs,
   read_massing: ReadMassingArgs,
-  reference: ReferenceArgs,
 } as const satisfies Record<ToolName, z.ZodType>;
 
 /** 与 §4 表一一对应的描述；改动即改变 `versions.tools`。 */
@@ -239,7 +211,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   view_building: '渲染最近一次执行成功的存档（缺省 iso-se 与 iso-nw），图附在本轮末尾。',
   probe:
     '读取最近一次执行成功的存档，回答“这一格最终是什么、是谁写的”。' +
-    'points 逐点返回最终方块与来源调用（最多 32 个）；box 汇总半开盒（最多 4096 格），按方块 / 来源聚合前 12 项并列出实体格（最多 40 个）；' +
+    'points 逐点返回最终方块与来源调用（最多 32 个）；box 汇总半开盒（最多 4096 格）并列出实体格（最多 40 个）；' +
     'section 输出固定宽度 ASCII 剖面（axis=x 扫 z，axis=z 扫 x，行按 y 降序；最多 1200 格）。三种模式任选一种，不渲染图片。',
   plan:
     '维护施工计划：read 读回当前计划；update 整体替换阶段与 must 清单（id / status / evidence）；' +
@@ -253,9 +225,6 @@ const DESCRIPTIONS: Record<ToolName, string> = {
     '简报写清形体、比例与关键尺寸，不写施工细节；子运行花费从本 run 预算扣，失败不会中断本 run。' +
     '当需求包含现有构件不易表达的自由造型（如连续凹曲屋面、穹顶、任意旋转体等）时使用。',
   read_massing: '按引用 id 带行号读草模代码；缺省全文，一次最多 400 行。',
-  reference:
-    '按需查 API 局部声明或方块用法：scope api 按构件 / 符号名返回声明与一行用法，scope block 按方块 id / ' +
-    '中文名 / 类别返回状态与组合用法；只读，单次约 2500 / 1500 字符，超出会截断。',
 };
 
 /** 去掉 `$schema` 键后的 JSON Schema（C19）。 */
@@ -281,24 +250,14 @@ function definitionOf(name: ToolName): ToolDefinition {
   return { type: 'function', function: { name, description: DESCRIPTIONS[name], parameters: parametersOf(name) } };
 }
 
-/** ChatRequest 的工具上限（`@pg/llm/schema` 的 `tools.max(12)`）。 */
-export const MAX_TOOL_DEFS = 12;
-
-/** 全部工具定义（含 reference），顺序固定；具体 profile 由 {@link toolDefs} 过滤。 */
-export const TOOL_DEFS: readonly ToolDefinition[] = ALL_TOOL_NAMES.map(definitionOf);
+/** 12 个工具的完整定义，顺序固定；runner 直接放进 ChatRequest.tools（上限 12）。 */
+export const TOOL_DEFS: readonly ToolDefinition[] = TOOL_NAMES.map(definitionOf);
 
 /**
- * 按 profile 选暴露给模型的工具，保证不超过 {@link MAX_TOOL_DEFS}：
- * - `massingEnabled` 为 false：过滤 `massing` / `read_massing`，保留 reference（11 个，v2 施工 profile）；
- * - `massingEnabled` 为 true：过滤 reference，保留原 12 个工具（A 组行为逐字节不变）；
- *   此时按需参考降级为提示词内的速查卡，避免 13 个工具超过请求上限。
+ * 按 host 是否接线选暴露给模型的工具：`massingEnabled` 为 false 时过滤掉
+ * `massing` / `read_massing`（剩 10 个）；为 true 时原样返回 {@link TOOL_DEFS}，
+ * 与加入该开关前逐字节相同（A 组行为不回退）。
  */
 export function toolDefs(massingEnabled: boolean): readonly ToolDefinition[] {
-  const defs = massingEnabled
-    ? TOOL_DEFS.filter((d) => !isReferenceToolName(d.function.name))
-    : TOOL_DEFS.filter((d) => !isMassingToolName(d.function.name));
-  if (defs.length > MAX_TOOL_DEFS) {
-    throw new Error(`工具数 ${String(defs.length)} 超过上限 ${String(MAX_TOOL_DEFS)}`);
-  }
-  return defs;
+  return massingEnabled ? TOOL_DEFS : TOOL_DEFS.filter((d) => !isMassingToolName(d.function.name));
 }

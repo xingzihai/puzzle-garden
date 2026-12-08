@@ -152,12 +152,6 @@ interface Context {
   readonly columnsSorted: readonly Column[];
   readonly byKey: ReadonlyMap<number, IndexedCell>;
   readonly callsById: ReadonlyMap<number, CallDef>;
-  /**
-   * 按调用分组的格子；只用于识别“单层水平铺面”调用（楼板 / 平台），
-   * 避免这类格子被并入墙面板的墙脚。没有调用信息的网格（call=0）不受影响。
-   */
-  readonly cellsByCall: ReadonlyMap<number, readonly IndexedCell[]>;
-  readonly horizontalPlateCalls: ReadonlySet<number>;
   readonly pk: Packer;
   readonly minY: number;
   readonly groundBandTop: number;
@@ -448,23 +442,6 @@ function indexGrid(grid: Grid, registry: BlockRegistry): Context | undefined {
   }
   const columnsSorted = [...columns.values()].sort((a, b) => a.x - b.x || a.z - b.z);
   const callsById = new Map(grid.calls().map((call) => [call.id, call] as const));
-  const cellsByCall = new Map<number, IndexedCell[]>();
-  for (const cell of cells) {
-    if (cell.call <= 0) continue;
-    const list = cellsByCall.get(cell.call);
-    if (list === undefined) cellsByCall.set(cell.call, [cell]);
-    else list.push(cell);
-  }
-  const horizontalPlateCalls = new Set<number>();
-  for (const [call, callCells] of cellsByCall) {
-    if (callCells.length < 4) continue;
-    const extent = extentOfCells(callCells);
-    // 单层、且水平两个方向都成面：楼板 / 平台调用。单格的 set、沿一条线的矮墙、
-    // 多层体量（walls / box）都不满足，因此不会被误当成水平铺面。
-    if (extent.minY !== extent.maxY) continue;
-    if (extent.maxX - extent.minX < 1 || extent.maxZ - extent.minZ < 1) continue;
-    horizontalPlateCalls.add(call);
-  }
   return {
     grid,
     registry,
@@ -474,8 +451,6 @@ function indexGrid(grid: Grid, registry: BlockRegistry): Context | undefined {
     columnsSorted,
     byKey,
     callsById,
-    cellsByCall,
-    horizontalPlateCalls,
     pk,
     minY: bounds.min[1],
     groundBandTop: bounds.min[1] + 1,
@@ -980,10 +955,6 @@ function detectWalls(ctx: Context, roofClaimed: ReadonlySet<number>): WallResult
   };
   for (const cell of ctx.cells) {
     if (roofClaimed.has(cellKeyOf(ctx, cell.x, cell.y, cell.z))) continue;
-    // 单层水平铺面（floorPlate / 平台）的边格在网格最低带会与墙脚同高；
-    // 它们属于楼板 / 场地，不是墙。只有该调用整体是一层水平面时才排除，
-    // 墙调用的墙脚仍按原规则参与墙板。
-    if (ctx.horizontalPlateCalls.has(cell.call)) continue;
     if (!isWallCandidate(ctx, cell, roofClaimed)) continue;
     addBucket('x', cell.z, cell);
     addBucket('z', cell.x, cell);
@@ -1051,10 +1022,7 @@ function detectWalls(ctx: Context, roofClaimed: ReadonlySet<number>): WallResult
     }
   }
   panels.sort((a, b) => compareText(a.key, b.key));
-  // 洞口套框是贴在墙外侧 1 格的单层环（窗框 / 门框），不是独立墙体。
-  // 它必须紧邻一块更大的同向墙板，且自己的整圈洞口与该墙板的洞口对齐。
-  const wallLikePanels = panels.filter((panel) => !isOpeningFramePanel(panel, panels));
-  const trimmed = trimEaveCaps(ctx, wallLikePanels, roofClaimed);
+  const trimmed = trimEaveCaps(ctx, panels, roofClaimed);
   // 2–3 格高的实心室内体量（桌 / 柜台 / 矮柜）可能刚好形成“墙面板”，但它们不在外轮廓上。
   // 外轮廓墙保留；低矮的内部面板留给通用家具，避免把家具报成假墙。
   const xPlanes = trimmed.panels.filter((panel) => panel.axis === 'z').map((panel) => panel.plane);
@@ -1174,59 +1142,6 @@ function panelCellSet(panel: Panel): Set<string> {
   const set = new Set<string>();
   for (const cell of panel.cells) set.add(panelEntryKey(panel.axis, cell));
   return set;
-}
-
-interface GapRect {
-  readonly uMin: number;
-  readonly uMax: number;
-  readonly yMin: number;
-  readonly yMax: number;
-}
-
-function gapRect(gap: readonly (readonly [number, number])[]): GapRect {
-  return {
-    uMin: Math.min(...gap.map(([u]) => u)),
-    uMax: Math.max(...gap.map(([u]) => u)),
-    yMin: Math.min(...gap.map(([, y]) => y)),
-    yMax: Math.max(...gap.map(([, y]) => y)),
-  };
-}
-
-/**
- * 洞口套框：整块面板恰好是一圈 1 格厚的环（自己的缺口等于面板内缩一格），
- * 且外侧 1 格处有一块更大的同向墙板，其洞口包住这个环的缺口。
- * 只是“贴着墙的小面板”不够——真实 L 形 / 多段墙不会整块都是环。
- */
-function isOpeningFramePanel(panel: Panel, panels: readonly Panel[]): boolean {
-  // 至少 3×2；窗框通常是完整的环，门框允许底部敞开（没有门槛）。
-  if (panel.lengthCells < 3 || panel.heightCells < 2) return false;
-  const ownGaps = gapComponents(panel, panelCellSet(panel)).map(gapRect);
-  for (const gap of ownGaps) {
-    // 框宽 rim 可以大于 1；环必须左右对称、顶部同宽，窗框四面闭合，门框允许底部敞开。
-    const rim = gap.uMin - panel.uMin;
-    if (rim < 1 || gap.uMax !== panel.uMax - rim || gap.yMax !== panel.yMax - rim) continue;
-    if (gap.yMin !== panel.yMin && gap.yMin !== panel.yMin + rim) continue;
-    for (const host of panels) {
-      if (host === panel || host.axis !== panel.axis) continue;
-      if (Math.abs(host.plane - panel.plane) !== 1) continue;
-      // 套框必须贴在一块向两侧都延伸的墙板上，而不是整面墙本身。
-      if (!(host.uMin < panel.uMin && host.uMax > panel.uMax)) continue;
-      if (!(host.yMin <= panel.yMin && host.yMax >= panel.yMax)) continue;
-      const hostGaps = gapComponents(host, panelCellSet(host)).map(gapRect);
-      if (
-        hostGaps.some(
-          (hostGap) =>
-            hostGap.uMin <= gap.uMin &&
-            hostGap.uMax >= gap.uMax &&
-            hostGap.yMin <= gap.yMin &&
-            hostGap.yMax >= gap.yMax,
-        )
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 function gapComponents(
@@ -1555,29 +1470,6 @@ function isRaisedSmallTop(ctx: Context, group: readonly IndexedCell[], wallCells
   return !hasWallSupportBelow(ctx, group, wallCells);
 }
 
-/**
- * 只保留同一 y 层内面积 >=4 的 4-连通块。单格 / 细杆（柱、灯杆）会附着在楼板上，
- * 6-连通分组时把楼板撑成多层体量；按层先看水平连通块可把它们排除。
- * 水平面本身的最小面积门槛与 slab 的 `areaCells >= 4` 一致。
- */
-function horizontalCoreCells(ctx: Context, cells: readonly IndexedCell[], minArea = 4): readonly IndexedCell[] {
-  const byY = new Map<number, IndexedCell[]>();
-  for (const cell of cells) {
-    const list = byY.get(cell.y);
-    if (list === undefined) byY.set(cell.y, [cell]);
-    else list.push(cell);
-  }
-  const keep = new Set<number>();
-  for (const layer of byY.values()) {
-    const keys = new Set(layer.map((cell) => cellKeyOf(ctx, cell.x, cell.y, cell.z)));
-    for (const component of componentsOf(ctx, layer, keys)) {
-      if (component.length < minArea) continue;
-      for (const cell of component) keep.add(cellKeyOf(ctx, cell.x, cell.y, cell.z));
-    }
-  }
-  return cells.filter((cell) => keep.has(cellKeyOf(ctx, cell.x, cell.y, cell.z)));
-}
-
 function detectHorizontals(
   ctx: Context,
   claimedBefore: ReadonlySet<number>,
@@ -1585,7 +1477,6 @@ function detectHorizontals(
   openings: readonly OpeningObject[],
   buildingFootprint: ReadonlySet<string>,
   wallCells: ReadonlySet<number>,
-  floorTop: number | null,
 ): HorizontalResult {
   const eligible: IndexedCell[] = [];
   const allowed = new Set<number>();
@@ -1620,19 +1511,10 @@ function detectHorizontals(
   for (const component of componentsOf(ctx, eligible, allowed)) {
     const insideCells = component.filter((cell) => hasBuildingColumn(cell));
     const outsideCells = component.filter((cell) => !hasBuildingColumn(cell));
-    // 室内的“站立面层”才是楼板：低于 floorTop 的是地形 / 垫层（v2 场地降到 y−1 时
-    // 室内草地也会落在这里）；再剔掉同层面积 <4 的竖向构件（柱 / 灯杆），
-    // 否则它们会把整块楼板连成 5–6 格厚的体量。室外仍按场地规则处理。
-    const belowFloor = floorTop === null ? [] : insideCells.filter((cell) => cell.y < floorTop);
-    const slabCells = floorTop === null ? insideCells : insideCells.filter((cell) => cell.y >= floorTop);
-    // 楼面以下的室内地形仍是场地（只是被建筑盖住），和室外地面一起按 site 处理；
-    // 这样不会在楼板下面留出一整层 unknown。
-    const terrainCells = [...outsideCells, ...belowFloor];
-    const groups: { readonly group: readonly IndexedCell[]; readonly isInsideGroup: boolean }[] = [
-      ...subComponents(ctx, horizontalCoreCells(ctx, slabCells)).map((group) => ({ group, isInsideGroup: true })),
-      ...subComponents(ctx, terrainCells).map((group) => ({ group, isInsideGroup: false })),
-    ];
-    for (const { group, isInsideGroup } of groups) {
+    for (const group of [...subComponents(ctx, insideCells), ...subComponents(ctx, outsideCells)]) {
+      const first = group[0];
+      if (first === undefined) continue;
+      const isInsideGroup = hasBuildingColumn(first);
       const split = detachRaisedSmallTop(ctx, group, wallCells);
       for (const part of subComponents(ctx, split.base)) {
         if (isInsideGroup) {
@@ -1724,9 +1606,6 @@ function standingFloorTop(
   wallBaseY: number,
 ): number | null {
   const counts = new Map<number, number>();
-  // 同层是否只由薄台面形状（slab / pressure_plate）组成；平局时优先实体方块层，
-  // 避免把盖满室内的小台面当成站立楼板。
-  const smallTopOnly = new Map<number, boolean>();
   for (const cell of ctx.cells) {
     if (cell.y > wallBaseY) continue;
     const key = cellKeyOf(ctx, cell.x, cell.y, cell.z);
@@ -1735,24 +1614,13 @@ function standingFloorTop(
     if (!enclosed.has(column) || wallFootprint.has(column)) continue;
     if (!horizontalCandidate(cell)) continue;
     counts.set(cell.y, (counts.get(cell.y) ?? 0) + 1);
-    if (!isSmallTopShape(cell)) smallTopOnly.set(cell.y, false);
-    else if (!smallTopOnly.has(cell.y)) smallTopOnly.set(cell.y, true);
   }
   let bestY: number | null = null;
   let bestCount = 0;
   for (const [y, count] of counts) {
-    if (count > bestCount) {
+    if (count > bestCount || (count === bestCount && (bestY === null || y > bestY))) {
       bestY = y;
       bestCount = count;
-      continue;
-    }
-    if (count !== bestCount || bestY === null) continue;
-    const ySmall = smallTopOnly.get(y) ?? false;
-    const bestSmall = smallTopOnly.get(bestY) ?? false;
-    if (ySmall !== bestSmall) {
-      if (bestSmall && !ySmall) bestY = y;
-    } else if (y > bestY) {
-      bestY = y;
     }
   }
   return bestY;
@@ -1804,7 +1672,7 @@ function detectGenericFurniture(
   enclosed: ReadonlySet<string>,
   wallFootprint: ReadonlySet<string>,
   roofClaimed: ReadonlySet<number>,
-  floorTop: number | null,
+  wallBaseY: number,
   mode: 'structural' | 'light',
 ): FurnitureResult {
   const empty: FurnitureResult = {
@@ -1812,9 +1680,11 @@ function detectGenericFurniture(
     claimed: new Set<number>(),
     cellsByDraft: new Map<FurnitureObject, readonly IndexedCell[]>(),
   };
+  const floorTop = standingFloorTop(ctx, claimedBefore, excluded, enclosed, wallFootprint, wallBaseY);
   if (floorTop === null) return empty;
 
   const seeds: IndexedCell[] = [];
+  const allowed = new Set<number>();
   for (const cell of ctx.cells) {
     if (cell.y <= floorTop) continue;
     const key = cellKeyOf(ctx, cell.x, cell.y, cell.z);
@@ -1826,18 +1696,15 @@ function detectGenericFurniture(
     // 光源与实体家具分开分组：贴墙吊灯不会和长凳合成一个体量。
     if (mode === 'light' ? !light : light || !isStructuralCell(cell.info)) continue;
     seeds.push(cell);
+    allowed.add(key);
   }
 
   // 家具贴墙是正常摆放；实体家具只把屋面认领格当作禁区。吊灯可以贴顶，不设禁区。
   const blocked = mode === 'light' ? new Set<number>() : new Set<number>(roofClaimed);
-  // 实体家具上方常有 1×1 立柱 / 灯杆穿过桌面；6-连通会把它们并进家具体量，
-  // 让原本 1 格高的桌子变成 4 格高而漏检。先按层去掉 1×1 竖杆（保留 1×2 的柜台面）。
-  const furnitureSeeds = mode === 'structural' ? horizontalCoreCells(ctx, seeds, 2) : seeds;
-  const furnitureKeys = new Set(furnitureSeeds.map((cell) => cellKeyOf(ctx, cell.x, cell.y, cell.z)));
   const drafts: FurnitureObject[] = [];
   const claimed = new Set<number>();
   const cellsByDraft = new Map<FurnitureObject, readonly IndexedCell[]>();
-  for (const component of componentsOf(ctx, furnitureSeeds, furnitureKeys)) {
+  for (const component of componentsOf(ctx, seeds, allowed)) {
     const extent = extentOfCells(component);
     // 家具必须落在站立面上；悬空吊灯仍留给 unknown（避免改变 run-9 冻结对象图）。
     if (extent.minY !== floorTop + 1) continue;
@@ -2158,14 +2025,9 @@ export function extractAsBuiltObjects(grid: Grid, registry: BlockRegistry): AsBu
 
   const claimed = new Set<number>([...roofs.claimed, ...walls.claimed, ...openings.claimed]);
   const wallBaseY = walls.drafts.reduce((min, wall) => Math.min(min, wall.bounds.min[1]), Infinity);
-  // 站立面只算一次：家具与楼板共用同一层带。低于该层的是地形 / 垫层，不是室内楼板。
-  const floorTop =
-    solidMass || !hasInterior || !Number.isFinite(wallBaseY)
-      ? null
-      : standingFloorTop(ctx, claimed, walls.eaveTrim, enclosed, walls.footprint, wallBaseY);
   // 通用家具必须先于 horizontals：否则贴地桌面/长凳会被 floor slab 合并。
   const genericStructural =
-    floorTop === null
+    solidMass || !hasInterior || !Number.isFinite(wallBaseY)
       ? emptyFurniture
       : detectGenericFurniture(
           ctx,
@@ -2174,12 +2036,12 @@ export function extractAsBuiltObjects(grid: Grid, registry: BlockRegistry): AsBu
           enclosed,
           walls.footprint,
           roofs.claimed,
-          floorTop,
+          wallBaseY,
           'structural',
         );
   for (const key of genericStructural.claimed) claimed.add(key);
   const genericLights =
-    floorTop === null
+    solidMass || !hasInterior || !Number.isFinite(wallBaseY)
       ? emptyFurniture
       : detectGenericFurniture(
           ctx,
@@ -2188,7 +2050,7 @@ export function extractAsBuiltObjects(grid: Grid, registry: BlockRegistry): AsBu
           enclosed,
           walls.footprint,
           roofs.claimed,
-          floorTop,
+          wallBaseY,
           'light',
         );
   for (const key of genericLights.claimed) claimed.add(key);
@@ -2199,7 +2061,7 @@ export function extractAsBuiltObjects(grid: Grid, registry: BlockRegistry): AsBu
   };
   const horizontals = solidMass
     ? emptyHorizontals
-    : detectHorizontals(ctx, claimed, walls.eaveTrim, openings.drafts, buildingFootprint, walls.claimed, floorTop);
+    : detectHorizontals(ctx, claimed, walls.eaveTrim, openings.drafts, buildingFootprint, walls.claimed);
   for (const key of horizontals.claimed) claimed.add(key);
   const tokenFurniture = solidMass ? emptyFurniture : detectFurniture(ctx, claimed);
   for (const key of tokenFurniture.claimed) claimed.add(key);

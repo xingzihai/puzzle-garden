@@ -18,12 +18,11 @@ import { fileURLToPath } from 'node:url';
 import { gatesSchema } from '@pg/agent/gates';
 import type { GateConfig } from '@pg/agent/gates';
 import type { RunOutcome, RunnerDeps, RunnerInput } from '@pg/agent/runner';
-import { FIRST_REQUEST_HARD_CAP_TOKENS, runRun } from '@pg/agent/runner';
+import { runRun } from '@pg/agent/runner';
 import { extractTaskBody } from '@pg/agent/task-body';
-import type { DiffReport } from '@pg/analysis/object-diff';
 import { loadRegistry } from '@pg/blocks/load';
 import { ConfigError, loadConfigFromProcess } from '@pg/config';
-import type { Config, PromptVersion } from '@pg/config';
+import type { Config } from '@pg/config';
 import { planVerifiedObjectMap } from '@pg/interaction/must-links';
 import { BuildSpec, buildMustLedger, DesignScheme, RequirementGraph } from '@pg/interaction/schema';
 import {
@@ -63,12 +62,10 @@ import { formatConformanceDeliveryNote } from './conformance-note.ts';
 import { computeShadowForArchive, computeShadowForRun, shadowSummaryLine } from './conformance-shadow.ts';
 import type { ShadowConformanceResult, ShadowDatumInput, VerifiedMustMapping } from './conformance-shadow.ts';
 import { projectExpectedFurniture } from './coverage-evidence.ts';
-import { buildDesignDigest } from './design-digest.ts';
 import { gitSnapshot, realClock, realSleep } from './model-agent-deps.ts';
 import { assertLiveModel, tightenCost } from './model-agent-live.ts';
 import { buildRunReview, writeRunReview } from './run-review.ts';
 import { adoptRunReviewIntoSession } from './session-review.ts';
-import { loadTokenCounter } from './tokens.ts';
 
 /** 设计 → 构建交接的 system 提示变体；小体量与室内做法段与设计报告的范围一致。 */
 export const DESIGN_BUILD_VARIANT = 'craft-small' as const;
@@ -106,53 +103,6 @@ export function shadowSummaryOf(result: ShadowConformanceResult | null): ShadowR
     diffPath: result.diffPath,
     evidencePath: result.evidencePath,
     error: result.error,
-  };
-}
-
-/** live check / 交付注记共享的影子入口；`current()` 返回最近一次成功 check 或交付的 canonical 报告。 */
-export interface CheckShadowHooks {
-  readonly conformanceReportOf: (archive: Uint8Array) => DiffReport | undefined;
-  readonly onCheckArchive: (archive: Uint8Array) => void;
-  readonly current: () => ShadowConformanceResult | null;
-}
-
-/**
- * 把生产 shadow 接到 `CheckDeps`：check_code 用本次存档拿到与 review 同源的 canonical 报告，
- * 而不是退回 expectedObjects 的对象图摘要。同一份存档字节只计算一次；任何失败都返回 / 保留 null，
- * 让 check_code 回退且不改变 submit / gates。
- */
-export function checkShadowHooks(
-  session: Pick<DesignSession, 'specPath' | 'verifiedMapping' | 'buildSheet'>,
-  outDir: string,
-): CheckShadowHooks {
-  let last: ShadowConformanceResult | null = null;
-  let lastArchive: Uint8Array | null = null;
-  const resolve = (archive: Uint8Array): ShadowConformanceResult | null => {
-    if (lastArchive === archive) return last;
-    lastArchive = archive;
-    try {
-      last = computeShadowForArchive({
-        specPath: session.specPath,
-        archive,
-        outDir,
-        datum: shadowDatumOf(session),
-        verifiedMapping: session.verifiedMapping,
-      });
-    } catch {
-      last = null;
-    }
-    return last;
-  };
-  return {
-    conformanceReportOf: (archive) => {
-      const report = resolve(archive)?.report;
-      // ConformanceDiffReport 是 DiffReport 的生产超集；check_code 只读共享字段。
-      return report === null || report === undefined ? undefined : (report as unknown as DiffReport);
-    },
-    onCheckArchive: (archive) => {
-      resolve(archive);
-    },
-    current: () => last,
   };
 }
 
@@ -476,69 +426,24 @@ export function writeSessionBuildSheet(session: Pick<DesignSession, 'dir' | 'bui
   }
 }
 
-/**
- * 构建入口的 live config：比 `RunnerInput.config` 多一个 `promptVersion`。
- * `run.start` 的 config 是 strict schema（只认 baseUrl / timeoutMs），所以版本只作为
- * `RunnerInput` 的扩展字段传给体素适配层，不写进事件里的 config。
- */
-export interface DesignRunnerConfig {
-  readonly baseUrl: string;
-  readonly timeoutMs: number;
-  readonly promptVersion?: PromptVersion;
-}
-
 export interface DesignRunnerAssembly {
   readonly seed: number;
   readonly limits: RunLimits;
-  readonly config: DesignRunnerConfig | null;
+  readonly config: RunnerInput['config'];
 }
 
-/** design:build 的 RunnerInput 扩展：W11-06a 把 `PG_PROMPT_VERSION` 接到体素 system。 */
-export type DesignRunnerInput = RunnerInput & { readonly promptVersion?: PromptVersion };
-
-/** 拆出 `run.start` 允许的 config 字段；promptVersion 单独挂到输入扩展上。 */
-function runnerConfigOf(config: DesignRunnerConfig | null): Pick<DesignRunnerInput, 'config' | 'promptVersion'> {
-  if (config === null) return { config: null };
-  const { baseUrl, timeoutMs, promptVersion } = config;
-  return {
-    config: { baseUrl, timeoutMs },
-    ...(promptVersion === undefined ? {} : { promptVersion }),
-  };
-}
-
-/** 官方 tokenizer 惰性加载：dry-run 和 v1 不触发；首次真正检查 v2 首请求时才读本地资产。 */
-const officialCounter: { value?: ReturnType<typeof loadTokenCounter> } = {};
-function officialTokenCount(text: string): number {
-  officialCounter.value ??= loadTokenCounter();
-  return officialCounter.value.count(text);
-}
-
-/**
- * 组装构建层 RunnerInput：build-task 原文 + fed、设计权威固定。
- * v1 保留完整 design.md（回滚路径逐字不变）；v2 fixed 只传确定性 digest，完整意图仍可从 design.md 回读。
- * v2 同时注入 20k 首请求硬上限；计数走官方 tokenizer，runner 在写 run.start 前拒绝超限。
- */
-export function designRunnerInput(session: DesignSession, assembly: DesignRunnerAssembly): DesignRunnerInput {
-  const promptVersion = assembly.config?.promptVersion ?? 'v1';
-  const digest = promptVersion === 'v2';
-  // v2 首请求已带 BuildSheet 的 must 全文，digest 只引用，避免同一合同重复约 1.2k token。
-  const initialDesign = digest
-    ? buildDesignDigest(session.design, session.spec, { musts: 'reference' })
-    : session.design;
+/** 组装构建层 RunnerInput：build-task 原文 + fed、design.md 为 initialDesign、设计权威固定。 */
+export function designRunnerInput(session: DesignSession, assembly: DesignRunnerAssembly): RunnerInput {
   return {
     task: { raw: session.taskRaw, fed: session.taskFed, source: session.taskPath },
     seed: assembly.seed,
     limits: assembly.limits,
     mode: 'live',
     variant: DESIGN_BUILD_VARIANT,
-    initialDesign,
-    initialDesignKind: digest ? 'digest' : 'full',
+    initialDesign: session.design,
     initialBuildSheet: session.buildSheet.markdown,
     designAuthority: 'fixed',
-    ...(digest
-      ? { firstRequestBudget: { maxTokens: FIRST_REQUEST_HARD_CAP_TOKENS, countTokens: officialTokenCount } }
-      : {}),
-    ...runnerConfigOf(assembly.config),
+    config: assembly.config,
   };
 }
 
@@ -555,7 +460,7 @@ export function designRunLimits(options: DesignBuildOptions): RunLimits {
 /** live 运行时：配置 / client / 最终 limits；供 `design-build-runner.ts` 复用。 */
 export interface LiveRuntime {
   readonly client: ChatClient;
-  readonly config: DesignRunnerConfig & { readonly promptVersion: PromptVersion };
+  readonly config: NonNullable<RunnerInput['config']>;
   readonly limits: RunLimits;
 }
 
@@ -602,11 +507,7 @@ export function resolveLiveRuntime(options: DesignBuildOptions, deps: DesignBuil
   const limits = tightenCost(designRunLimits(options), config.maxRunCostCny > 0 ? config.maxRunCostCny : undefined);
   return {
     client,
-    config: {
-      baseUrl: config.llm.baseUrl,
-      timeoutMs: config.llm.timeoutMs,
-      promptVersion: config.promptVersion ?? 'v1',
-    },
+    config: { baseUrl: config.llm.baseUrl, timeoutMs: config.llm.timeoutMs },
     limits,
   };
 }
@@ -646,7 +547,8 @@ async function runLive(
     const git = gitSnapshot();
     const runStore = createRunDir(DEFAULT_OUT_DIR, runId);
     store = runStore;
-    const shadowHooks = checkShadowHooks(session, runStore.dir);
+    let lastShadow: ShadowConformanceResult | null = null;
+    const datum = shadowDatumOf(session);
     const versions = voxelExternalVersions(runStore, readyPrechecker.version, git, worldDts);
     const runnerDeps: RunnerDeps = {
       client: runtime.client,
@@ -657,8 +559,15 @@ async function runLive(
         gates: session.gates,
         expectedObjects: session.buildSheet.expectedObjects,
         expectedFurniture: projectExpectedFurniture(session.spec),
-        conformanceReportOf: shadowHooks.conformanceReportOf,
-        onCheckArchive: shadowHooks.onCheckArchive,
+        onCheckArchive: (archive) => {
+          lastShadow = computeShadowForArchive({
+            specPath: session.specPath,
+            archive,
+            outDir: runStore.dir,
+            datum,
+            verifiedMapping: session.verifiedMapping,
+          });
+        },
         runCode,
       },
       render: (archive, request) => readyRenderer.render(archive, request),
@@ -669,8 +578,8 @@ async function runLive(
       countTokens: deps.countTokens ?? estimateTokens,
       deliveryNote: ({ codeVersion, hash }) =>
         formatConformanceDeliveryNote({
-          report: shadowHooks.current()?.report ?? null,
-          evidence: shadowHooks.current()?.evidence ?? null,
+          report: lastShadow?.report ?? null,
+          evidence: lastShadow?.evidence ?? null,
           codeVersion,
           hash,
           runId: basename(runStore.dir),
@@ -682,12 +591,11 @@ async function runLive(
       config: runtime.config,
     });
     const outcome = await (deps.runRun ?? runRun)(input, runnerDeps);
-    let finalShadow = shadowHooks.current();
     if (outcome.delivery !== null) {
-      finalShadow = computeShadowForRun({
+      lastShadow = computeShadowForRun({
         specPath: session.specPath,
         runDir: runStore.dir,
-        datum: shadowDatumOf(session),
+        datum,
         verifiedMapping: session.verifiedMapping,
       });
       try {
@@ -711,7 +619,7 @@ async function runLive(
         io.stderr(`评审落盘失败（run 证据仍保留）：${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    return report(outcome, io, shadowSummaryOf(finalShadow));
+    return report(outcome, io, shadowSummaryOf(lastShadow));
   } catch (error) {
     io.stderr(`构建运行失败：${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
     if (store !== undefined) io.stderr(`run 目录: ${store.dir}`);
@@ -737,9 +645,6 @@ function printDryRun(io: DesignBuildIo, session: DesignSession, input: RunnerInp
   io.stdout(`designAuthority: ${input.designAuthority ?? 'free'}`);
   io.stdout(
     `buildSheet objects: ${String(session.buildSheet.objects.length)} [${session.buildSheet.objects.map((object) => object.id).join(', ')}]`,
-  );
-  io.stdout(
-    `buildSheet callCards: ${String(session.buildSheet.callCards.length)} [${session.buildSheet.callCards.map((card) => card.id).join(', ')}]`,
   );
   io.stdout(
     `buildSheet musts: ${String(session.buildSheet.musts.length)} [${session.buildSheet.musts.map((must) => must.id).join(', ')}]`,

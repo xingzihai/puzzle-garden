@@ -33,10 +33,10 @@ import {
 } from './agent-massing-args.ts';
 import { estimateTokens, loadWorldDts, massingRunId, voxelExternalVersions } from './agent-massing-deps.ts';
 import { formatConformanceDeliveryNote } from './conformance-note.ts';
-import { computeShadowForRun } from './conformance-shadow.ts';
+import { computeShadowForArchive, computeShadowForRun } from './conformance-shadow.ts';
+import type { ShadowConformanceResult } from './conformance-shadow.ts';
 import { projectExpectedFurniture } from './coverage-evidence.ts';
 import {
-  checkShadowHooks,
   DesignBuildError,
   designRunnerInput,
   readDesignSession,
@@ -184,7 +184,8 @@ export async function startDesignBuild(
     const runStore = createRunDir(runRoot, runId);
     store = forwardingWriter(runStore, options.onEvent);
     options.onStart?.({ runId, runDir: runStore.dir });
-    const shadowHooks = checkShadowHooks(session, runStore.dir);
+    let lastShadow: ShadowConformanceResult | null = null;
+    const datum = shadowDatumOf(session);
     const versions = voxelExternalVersions(runStore, readyPrechecker.version, git, worldDts);
     const runnerDeps: RunnerDeps = {
       client: runtime.client,
@@ -195,8 +196,15 @@ export async function startDesignBuild(
         gates: session.gates,
         expectedObjects: session.buildSheet.expectedObjects,
         expectedFurniture: projectExpectedFurniture(session.spec),
-        conformanceReportOf: shadowHooks.conformanceReportOf,
-        onCheckArchive: shadowHooks.onCheckArchive,
+        onCheckArchive: (archive) => {
+          lastShadow = computeShadowForArchive({
+            specPath: session.specPath,
+            archive,
+            outDir: runStore.dir,
+            datum,
+            verifiedMapping: session.verifiedMapping,
+          });
+        },
         runCode,
       },
       render: (archive, request) => readyRenderer.render(archive, request),
@@ -207,8 +215,8 @@ export async function startDesignBuild(
       countTokens: deps.countTokens ?? estimateTokens,
       deliveryNote: ({ codeVersion, hash }) =>
         formatConformanceDeliveryNote({
-          report: shadowHooks.current()?.report ?? null,
-          evidence: shadowHooks.current()?.evidence ?? null,
+          report: lastShadow?.report ?? null,
+          evidence: lastShadow?.evidence ?? null,
           codeVersion,
           hash,
           runId: basename(runStore.dir),
@@ -220,12 +228,11 @@ export async function startDesignBuild(
       config: runtime.config,
     });
     const outcome = await (deps.runRun ?? runRun)(input, runnerDeps);
-    let finalShadow = shadowHooks.current();
     if (outcome.delivery !== null) {
-      finalShadow = computeShadowForRun({
+      lastShadow = computeShadowForRun({
         specPath: session.specPath,
         runDir: runStore.dir,
-        datum: shadowDatumOf(session),
+        datum,
         verifiedMapping: session.verifiedMapping,
       });
     }
@@ -251,7 +258,7 @@ export async function startDesignBuild(
       runDir: runStore.dir,
       delivery: outcome.delivery,
       renders: listDeliveryRenders(runStore.dir),
-      shadow: shadowSummaryOf(finalShadow),
+      shadow: shadowSummaryOf(lastShadow),
       review,
     };
   } finally {

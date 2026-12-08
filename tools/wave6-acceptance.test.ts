@@ -150,11 +150,10 @@ test('acid：run-9 v2 全量 41 waiver 也不能 accept，4 类 hard fail 仍 no
         expectedId,
       );
     }
-    // material 已归因；两盏灯没有必须项，必须作为带理由的显式全局阻断。
-    // mezzanine 不再出现在未归因列表：as-built 已把单层水平铺面（楼板 / 平台）从墙脚排除，
-    // check:absence:mezzanine 不再把厚楼板误报成夹层（配套测试见 as-built.test.ts）。
+    // material 已归因；两盏灯没有必须项，必须作为带理由的显式全局阻断；mezzanine 仍无 must 覆盖。
     assert.ok(evidence.clauseSummary !== undefined);
-    assert.equal(evidence.clauseSummary.unattributedHardFails.length, 0);
+    assert.equal(evidence.clauseSummary.unattributedHardFails.length, 1);
+    assert.match(evidence.clauseSummary.unattributedHardFails[0] ?? '', /check:absence:mezzanine/);
     assert.equal(evidence.clauseSummary.globalBlockers.length, 2);
     assert.equal(evidence.clauseSummary.globalBlockers.filter((id) => id.includes('f-light-ridge-')).length, 2);
     assert.equal(

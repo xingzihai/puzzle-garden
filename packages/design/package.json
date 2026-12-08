@@ -2,7 +2,6 @@
   "name": "@pg/design",
   "version": "0.0.0",
   "private": true,
-  "license": "Apache-2.0",
   "type": "module",
   "description": "层3纯函数：方案 schema、净空检查、版本差异与人工地下综合体样例。",
   "exports": {

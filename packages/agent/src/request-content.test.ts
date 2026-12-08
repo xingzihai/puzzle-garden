@@ -124,7 +124,7 @@ describe('initialContextMessage（两层实验第 2 层）', () => {
     }
   });
 
-  it('fixed 权威：BuildSheet 管数字 / 对象 / must id，design / digest 管意图，冲突分型处理', () => {
+  it('fixed 权威：BuildSheet 标为已确认施工合同，design.md 标为散文，绝不出现参考材料措辞', () => {
     const ctx = initialContextMessage('# 设计说明', [], {
       hasInitialDraft: false,
       buildSheet: '# BuildSheet\n- slab y0',
@@ -133,25 +133,7 @@ describe('initialContextMessage（两层实验第 2 层）', () => {
     assert.equal(typeof ctx.content, 'string');
     const content = ctx.content as string;
     assert.match(content, /【已确认施工合同（BuildSheet，机器真相）】\n# BuildSheet/);
-    assert.match(content, /【已确认设计说明 \/ 摘要（意图、风格、未量化偏好）】\n# 设计说明/);
-    assert.match(content, /BuildSheet 管数字、对象、must id/);
-    assert.match(content, /design 管意图、风格、未量化偏好/);
-    assert.match(content, /题面显式要求优先/);
-    assert.match(content, /数字冲突以 BuildSheet 为准并记录/);
-    assert.match(content, /意图冲突报告，不静默改/);
-    assert.doesNotMatch(content, /一律以 BuildSheet 为准/);
+    assert.match(content, /【已确认设计说明（散文；与 BuildSheet 冲突时以 BuildSheet 为准）】\n# 设计说明/);
     assert.doesNotMatch(content, /参考材料|参考设计文档|不是当前稿|上一阶段交付/);
-  });
-
-  it('fixed 权威也接受 digest 文本：同一参数不绑定完整 design.md', () => {
-    const digest = '# 设计摘要：茶亭\n- 概念：低檐木石。\n- Must 全文：\n  - req-1：能看稻田。\n';
-    const ctx = initialContextMessage(digest, [], {
-      hasInitialDraft: false,
-      buildSheet: '# BuildSheet',
-      designAuthority: 'fixed',
-    });
-    assert.equal(typeof ctx.content, 'string');
-    assert.match(ctx.content as string, /# 设计摘要：茶亭/);
-    assert.match(ctx.content as string, /数字冲突以 BuildSheet 为准并记录/);
   });
 });

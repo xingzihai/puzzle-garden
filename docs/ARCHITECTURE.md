@@ -2,7 +2,7 @@
 
 > 适用版本：`0.3.0-beta.0`  
 > 整理日期：2026-10-19  
-> 2026-10-20 补充：新增 `@pg/interaction`（用户交互层）与 MC 官方资源管线；交互层用法见 `docs/INTERACTION-USAGE.md`，数据契约见 `docs/DESIGN-INTENT-SPEC.md`。2026-11-11：包清单已补 `interaction`，层级图仍以构建链路为主。
+> 2026-10-20 补充：新增 `@pg/interaction`（用户交互层）与 MC 官方资源管线；交互层当前主线见 `docs/INTERACTION-HANDOFF.md`、`docs/DESIGN-INTENT-SPEC.md`，本文的包清单与层级图尚未覆盖这些新增内容。
 > 知识图谱：4583 节点 / 12306 边 / 214 社区（Graphify 0.9.92，基于提交 `01c1994`）  
 > 本文是开发导航，不替代代码与测试；若与代码冲突，以代码和测试为准。
 
@@ -28,7 +28,7 @@
 
 ```text
 .
-├── packages/                  # 14 个工作区包
+├── packages/                  # 13 个工作区包
 │   ├── agent/                 # Agent 主循环、护栏、提示词、工具
 │   ├── analysis/              # 可达、悬空、对称、接缝、屋顶轮廓
 │   ├── blocks/                # 方块注册表、调色板、材质族
@@ -36,7 +36,6 @@
 │   ├── core/                  # 纯函数核心：坐标、方块状态、网格、归档、哈希、RNG
 │   ├── design/                # Blueprint schema、检查、差分、示例方案
 │   ├── geometry/              # World API：世界、墙、屋顶、壳体、碰撞、Writer
-│   ├── interaction/           # 需求图、DesignIntent、方案 / 报告 / 构建任务书
 │   ├── llm/                   # LLM 客户端、SSE、请求 schema、计费、mock
 │   ├── modeling/              # Model API：参数化部件、网格、变换、体素化
 │   ├── render/                # Chrome + three 渲染、相机、场景缓冲
@@ -48,7 +47,7 @@
 ├── assets/                    # 方块数据、调色板、基准资产
 ├── generated/                 # 生成的 World API 文档
 ├── .opencode/                 # OpenCode Graphify 技能与插件
-└── graphify-out/              # 知识图谱、报告、可视化（本地生成物，不入库）
+└── graphify-out/              # 知识图谱、报告、可视化
 ```
 
 ## 3. 分层与依赖
@@ -132,22 +131,21 @@ flowchart TB
 
 ## 4. 包职责
 
-| 包                | 职责                                                                                                     | 关键入口                                         |
-| ----------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `@pg/core`        | 坐标、方块状态规范化、稀疏体素网格、`PGAR` 归档、哈希、确定性 RNG；零 I/O                                | `grid.ts` / `block-state.ts` / `archive.ts`      |
-| `@pg/blocks`      | 从 `assets/` 加载方块表，提供注册表、颜色和材质族                                                        | `load.ts` / `registry.ts` / `color.ts`           |
-| `@pg/modeling`    | `createModel()` 记录参数化部件；box / revolve / extrude / surface / bezier；网格与变换                   | `model.ts` / `schema.ts`                         |
-| `@pg/geometry`    | `createWorld()` 提供 World API：台基、墙、门窗、楼板、楼梯、屋顶、柱廊、栏杆、院墙、铺装、壳体、草模导入 | `world.ts` / `writer.ts` / `schema.ts`           |
-| `@pg/analysis`    | 对 `Grid` 做可达、悬空、对称、接缝、屋顶轮廓等测量                                                       | `reach.ts` / `floating.ts` / `symmetry.ts`       |
-| `@pg/design`      | `Blueprint` schema、净空检查、版本差分、示例方案                                                         | `schema.ts` / `checks.ts` / `diff.ts`            |
-| `@pg/interaction` | 需求图、DesignIntent、方案 / 报告 / 构建任务书、会话存储与网页 API                                       | `scheme.ts` / `build.ts` / `session.ts`          |
-| `@pg/render`      | 解析 `PGAR`、网格化、相机取景、驱动 Chrome 渲染                                                          | `render.ts` / `browser.ts`                       |
-| `@pg/web`         | 只读本地查看器、页面模块、模型三视图截图                                                                 | `server.ts` / `page/main.ts` / `model-render.ts` |
-| `@pg/sandbox`     | 类型预检、bwrap 子进程、体素/建模执行、协议与逃逸防护                                                    | `precheck.ts` / `run.ts` / `modeling.ts`         |
-| `@pg/agent`       | 单次 run 的主循环、10 个工具、护栏、提示词、体素/建模 target                                             | `runner.ts` / `turn-tools.ts` / `guards/`        |
-| `@pg/llm`         | 流式 Chat Completions 客户端、SSE 拼装、重试、计费、mock                                                 | `client.ts` / `sse.ts` / `cost.ts`               |
-| `@pg/store`       | `.work/runs/<runId>/`、`events.jsonl`、Blob、请求编码、trace 派生                                        | `run-dir.ts` / `events.ts`                       |
-| `@pg/config`      | 读取并校验 `PG_*` 环境变量，非法值直接报错                                                               | `config.ts`                                      |
+| 包             | 职责                                                                                                     | 关键入口                                         |
+| -------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `@pg/core`     | 坐标、方块状态规范化、稀疏体素网格、`PGAR` 归档、哈希、确定性 RNG；零 I/O                                | `grid.ts` / `block-state.ts` / `archive.ts`      |
+| `@pg/blocks`   | 从 `assets/` 加载方块表，提供注册表、颜色和材质族                                                        | `load.ts` / `registry.ts` / `color.ts`           |
+| `@pg/modeling` | `createModel()` 记录参数化部件；box / revolve / extrude / surface / bezier；网格与变换                   | `model.ts` / `schema.ts`                         |
+| `@pg/geometry` | `createWorld()` 提供 World API：台基、墙、门窗、楼板、楼梯、屋顶、柱廊、栏杆、院墙、铺装、壳体、草模导入 | `world.ts` / `writer.ts` / `schema.ts`           |
+| `@pg/analysis` | 对 `Grid` 做可达、悬空、对称、接缝、屋顶轮廓等测量                                                       | `reach.ts` / `floating.ts` / `symmetry.ts`       |
+| `@pg/design`   | `Blueprint` schema、净空检查、版本差分、示例方案                                                         | `schema.ts` / `checks.ts` / `diff.ts`            |
+| `@pg/render`   | 解析 `PGAR`、网格化、相机取景、驱动 Chrome 渲染                                                          | `render.ts` / `browser.ts`                       |
+| `@pg/web`      | 只读本地查看器、页面模块、模型三视图截图                                                                 | `server.ts` / `page/main.ts` / `model-render.ts` |
+| `@pg/sandbox`  | 类型预检、bwrap 子进程、体素/建模执行、协议与逃逸防护                                                    | `precheck.ts` / `run.ts` / `modeling.ts`         |
+| `@pg/agent`    | 单次 run 的主循环、10 个工具、护栏、提示词、体素/建模 target                                             | `runner.ts` / `turn-tools.ts` / `guards/`        |
+| `@pg/llm`      | 流式 Chat Completions 客户端、SSE 拼装、重试、计费、mock                                                 | `client.ts` / `sse.ts` / `cost.ts`               |
+| `@pg/store`    | `.work/runs/<runId>/`、`events.jsonl`、Blob、请求编码、trace 派生                                        | `run-dir.ts` / `events.ts`                       |
+| `@pg/config`   | 读取并校验 `PG_*` 环境变量，非法值直接报错                                                               | `config.ts`                                      |
 
 ## 5. 关键运行流程
 
@@ -301,12 +299,11 @@ graphify extract . --backend deepseek --model deepseek-flash
 graphify cluster-only . --backend=deepseek --model=deepseek-flash
 ```
 
-`graphify hook install` 已注册 post-commit / post-checkout / post-merge / post-rewrite 钩子：提交后会自动对代码做 AST 更新。
+`graphify hook install` 已注册 post-commit / post-checkout / post-merge / post-rewrite 钩子：提交后会自动对代码做 AST 更新，并注册 `graphify-out/graph.json` 的 union merge driver。
 
-> graphify-out/ 是**本地生成物，不入库**（已 gitignore）：新克隆仓库后需要先安装 Graphify，
-> 并在仓库根目录跑一次 `graphify build .`（或 `graphify update .`）生成本地图谱；查询前先确认 `graphify-out/graph.json` 存在。
+> 新克隆仓库后，需要先安装 Graphify，并在仓库根目录运行一次 `graphify hook install`，把合并驱动写入本机 `.git/config`；`.githooks/*` 已随仓库入库。
 
-### 产物（本地）
+### 产物
 
 | 文件                                       | 用途                                     |
 | ------------------------------------------ | ---------------------------------------- |

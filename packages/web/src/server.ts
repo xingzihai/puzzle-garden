@@ -157,24 +157,6 @@ export interface WritableResponse {
 export interface IncomingRequest {
   readonly method?: string | undefined;
   readonly url?: string | undefined;
-  readonly headers?: Readonly<Record<string, string | string[] | undefined>> | undefined;
-}
-
-/**
- * Host 必须是回环地址。
- *
- * 这个服务是只读的（没有写接口，请求体一律忽略），所以 CSRF 不成立；但外部域名
- * 解析到 127.0.0.1（DNS rebinding）时，浏览器仍认为同源，能把这些页面与示例蓝图读走。
- * 端口不做校验：Host 里的域名本身就足以区分"打到了本机"和"被人借道"。
- */
-function loopbackHostHeader(headers: IncomingRequest['headers']): boolean {
-  const raw = headers?.['host'];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  if (value === undefined) return false;
-  const match = /^(?:\[([0-9a-fA-F:]+)\]|([^:]+))(?::\d+)?$/.exec(value.trim());
-  if (match === null) return false;
-  const hostname = (match[1] ?? match[2] ?? '').toLowerCase();
-  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
 }
 
 // ---------------------------------------------------------------------------
@@ -463,12 +445,6 @@ export function createRequestHandler(deps: ServerDeps): (request: IncomingReques
   return (request, response) => {
     const method = request.method ?? '';
     const url = request.url ?? '';
-    // 只读服务没有写接口，CSRF 不适用；但 Host 不校验就能被 DNS rebinding 借浏览器读走页面。
-    // 单测构造的假请求不带 headers，视为本机调用直接放行。
-    if (request.headers !== undefined && !loopbackHostHeader(request.headers)) {
-      writeResponse(response, textResponse(421, `拒绝服务的主机名：${String(request.headers['host'])}`), method);
-      return;
-    }
     writeResponse(response, routeRequest({ method, url }, deps), method);
   };
 }

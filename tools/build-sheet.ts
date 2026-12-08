@@ -30,8 +30,6 @@ import {
 import { isFlushMustText } from '@pg/interaction/flush-text';
 import { isPlannerVerifiedObjectMap } from '@pg/interaction/must-links';
 
-import type { ConstructionCallCard } from './build-sheet-call-card.ts';
-import { buildConstructionCallCards, renderConstructionCallCards } from './build-sheet-call-card.ts';
 import { projectExpectedObjects } from './conformance-expect.ts';
 import { projectCoverageObjects, projectExpectedFurniture } from './coverage-evidence.ts';
 // 只取类型：conformance-shadow 运行时依赖本文件，值导入会形成循环。
@@ -171,8 +169,6 @@ export interface BuildSheetContent {
   readonly bounds: BuildSpec['bounds'];
   readonly siteBounds: BuildSpec['siteBounds'];
   readonly objects: readonly BuildSheetObject[];
-  /** 包络对象的精确施工调用卡；markdown 直接渲染同一份数据。 */
-  readonly callCards: readonly ConstructionCallCard[];
   /** 结构化家具（来自 interiors.furnitureSpecs），与 must 覆盖检查共用同一份 id。 */
   readonly furnitureObjects: readonly BuildSheetFurniture[];
   /** 可测量覆盖检查（层数 / 净尺寸 / 墙厚 / 材料 / 家具 / 齐平 / 有无）。 */
@@ -708,9 +704,9 @@ export function buildBuildSheet(
   ];
   const { musts, unlinkedMustIds } = buildMusts(spec, allProjected, trustedObjects);
   const byObject = mustsByObject(musts);
-  const derived = {
-    schemaVersion: 2 as const,
-    tool: 'build-sheet' as const,
+  const content: BuildSheetContent = {
+    schemaVersion: 2,
+    tool: 'build-sheet',
     schemeId: spec.schemeId,
     schemeRevision: spec.schemeRevision,
     title: spec.title,
@@ -728,10 +724,6 @@ export function buildBuildSheet(
     unlinkedMustIds,
     mustLinkage: buildMustLinkage(musts),
     conflicts: conflict === null ? [] : [conflict],
-  };
-  const content: BuildSheetContent = {
-    ...derived,
-    callCards: buildConstructionCallCards(spec, derived),
   };
   return { ...content, markdown: renderBuildSheetMarkdown(content) };
 }
@@ -842,7 +834,6 @@ function renderMarkdown(sheet: BuildSheetContent): string {
     `- objects: ${String(sheet.objects.length)}；furniture: ${String(sheet.furnitureObjects.length)}；coverage: ${String(sheet.coverageObjects.length)}；musts: ${String(sheet.musts.length)}`,
   );
   lines.push('', '## 基准面', '', `基准面：${sheet.datum.summary}`, '');
-  lines.push(...renderConstructionCallCards(sheet.callCards), '');
   lines.push('## 期望对象', '');
   lines.push('bounds 为半开区间 `[min]..[max)`。');
   lines.push('');
@@ -875,12 +866,7 @@ function renderMarkdown(sheet: BuildSheetContent): string {
     // objectIds 已展示的投影对象不再在 declared 后缀里重复；这里只剩 declared-only / namespaced 引用。
     const declaredExtras = must.declaredObjectIds.filter((id) => !must.objectIds.includes(id));
     const declaredObjects = declaredExtras.length === 0 ? '' : `；declared: ${declaredExtras.join(', ')}`;
-    // W11-07：L1 承诺 must 全文可用于核对语义；这里直接渲染 text，避免模型只能回读 task.fed。
-    const text = must.text.replace(/\s+/g, ' ').trim();
-    const mustText = text === '' ? '' : `；text: ${text}`;
-    lines.push(
-      `- \`${must.id}\` [${must.source}] (${must.linkScope}${reason}) → ${objects}${declaredObjects}${mustText}`,
-    );
+    lines.push(`- \`${must.id}\` [${must.source}] (${must.linkScope}${reason}) → ${objects}${declaredObjects}`);
   }
   lines.push('', '## 冲突', '');
   if (sheet.conflicts.length === 0) {
@@ -892,8 +878,6 @@ function renderMarkdown(sheet: BuildSheetContent): string {
       lines.push(`  - expected: ${conflict.expected}`);
       lines.push(`  - actual: ${conflict.actual}`);
       lines.push(`  - resolution: ${conflict.resolution}`);
-      // W11-07：L1 承诺冲突 options 可见；用户选择持久化需要这些 id / label。
-      lines.push(`  - options: ${conflict.options.map((option) => `${option.id}=${option.label}`).join('；')}`);
     }
   }
   lines.push('', '## 规则', '');

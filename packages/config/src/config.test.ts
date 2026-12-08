@@ -28,16 +28,8 @@ describe('loadConfig', () => {
         timeoutMs: DEFAULTS.timeoutMs,
       },
       maxRunCostCny: DEFAULTS.maxRunCostCny,
-      promptVersion: 'v1',
       liveConfirm: false,
     });
-  });
-
-  it('PG_PROMPT_VERSION 缺省 v1，v2 可选，其他值报错', () => {
-    assert.equal(loadConfig(BASE).promptVersion, 'v1');
-    assert.equal(loadConfig({ ...BASE, PG_PROMPT_VERSION: 'v2' }).promptVersion, 'v2');
-    assert.equal(loadConfig({ ...BASE, PG_PROMPT_VERSION: '' }).promptVersion, 'v1');
-    assert.match(problemsOf({ ...BASE, PG_PROMPT_VERSION: 'v3' })[0] ?? '', /PG_PROMPT_VERSION/);
   });
 
   it('PG_LIVE_CONFIRM=1 才是确认；其它值报错，未设置是 false', () => {

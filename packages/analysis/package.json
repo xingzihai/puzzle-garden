@@ -2,7 +2,6 @@
   "name": "@pg/analysis",
   "version": "0.0.0",
   "private": true,
-  "license": "Apache-2.0",
   "type": "module",
   "description": "事实测量：悬空、夹层、可达、屋面剖面。纯函数，只报数字与可定位的样例，不判合格。",
   "exports": {

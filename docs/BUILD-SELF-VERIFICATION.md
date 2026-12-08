@@ -3,7 +3,7 @@
 > 状态：**方向草案；矩阵 / 对象图 / 通用 diff 已落地，Wave 6 must clause 证据已接入**（2026-10-22）。CONF-NEXT-01/02/03 已完成；施工骨架、自动视觉 QA、有界自修与 submit 硬门仍未锁实现。
 > 本文只固定问题判断、原则、通用不变量和边界；不决定具体算法、文件、schema、接口或重试预算。
 > 当前实现状态：`design-conformance` 仍是**原型 / 安全网**，只覆盖屋面 + 门窗洞口，**未接 submit 硬门**；`conformance-matrix` 用 4 类房子 × 3 类样本证明它不是只认 run-9；`@pg/analysis/as-built` 已能从 `building.pgar` 提取墙 / 板 / 屋面 / 洞口 / 场地 / 少量家具 / unknown 的事实对象图；通用对象 diff 已落地。Wave 6 把 41 条 must 拆成 109 个 leaf，并把 target-bound 证据接入 shadow / review（run-7 21 met / 20 unverified；run-9 v2 全 41 waiver 不 accept）；施工骨架与自动视觉 QA 尚未实现。
-> 相关：`docs/DESIGN-INTENT-SPEC.md`、`docs/OPTIMIZATION-ROADMAP.md`。
+> 相关：`docs/INTERACTION-NEXT-DIRECTION.md`、`docs/INTERACTION-HANDOFF.md`、`.work/build-audit.md`。
 
 ## 反过拟合原则 / 不是 bug 清单
 
@@ -45,7 +45,7 @@
 run-7 加上同 session 一次定向设计修订后，设计层已经成立：revision 2 确认，6 个 artifacts 齐全，家具硬偏差已修正。随后真实构建也技术成功：
 
 - 81 turns，25 code versions，19 checks；
-- 835 blocks，6 renders；
+- ¥0.90698792，835 blocks，6 renders；
 - `codeVersion 25`，hash `2dc98c594057881307ed6c82ecf423b4`。
 
 但 BUILD-AUDIT 发现了真实施工缺陷（以下是审计事实，不是检查规则清单；通用规则见 §3）：
@@ -59,7 +59,7 @@ run-7 加上同 session 一次定向设计修订后，设计层已经成立：re
 | 室内家具不完整     | 仅 8 个坐垫标记，不是 5+5=10；桌腿 0、凳面板缺失、柜台只有台板；y=1 家具被同层楼板覆盖 |
 | 吊灯未连接         | 吊灯链在 y=4，y=5 上方为空，未连接到屋面                                               |
 
-构建后评审的结果是 `partial`、0 defects、41 musts `unverified`（Wave 5 时点）。这不是“通过”，而是“客观测量没有覆盖施工一致性，视觉评审也没有接入”；**构建未接受**。如果人要逐条读出这些问题、再写一份精确返工单，这个环节仍然是在调试脚手架，不是在交付产品。
+构建后评审的结果是 `partial`、0 defects、41 musts `unverified`（Wave 5 时点）。这不是“通过”，而是“客观测量没有覆盖施工一致性，视觉评审也没有接入”；**构建未接受**。run-7 + run-9 总设计 + 构建费用约 ¥4.117349；第三次尝试另计 ¥1.530192，未交付。如果人要逐条读出这些问题、再写一份精确返工单，这个环节仍然是在调试脚手架，不是在交付产品。
 
 ## 2. 原则
 
@@ -214,11 +214,11 @@ run-9 的 BUILD-AUDIT 只是这套矩阵中的一个 fixture / 负例，不是�
 | **CONF-NEXT-03（已完成）** | 通用对象 diff：身份、尺寸、位置、连接、遮挡、容差、unknown；期望来自 BuildSpec / DesignScheme             | run-9 仍能抓住已知缺陷；好样本不误报；不新增 run-9 专用规则       |
 | **CONF-NEXT-04**           | 施工骨架：墙 / 洞口 / 屋面 / 家具的确定性做法，施工 agent 消费骨架，只做局部细节                          | 同一设计重复构建几何一致；不靠事后检查兜底；离线 golden tests     |
 
-**前三刀结果（2026-10-21）**：CONF-NEXT-01 矩阵 12/12 met，`--strict` exit 0；它没有为 run-9 加规则，反而暴露并修掉了一个与 run-9 无关的单坡分类 bug。CONF-NEXT-02 对象图已完成：H1–H4 四栋都能提取墙 / 板 / 屋面 / 洞口 / 场地，unknown=0；家具第一版只做 bed / storage / shelf。CONF-NEXT-03 通用 diff 已完成：H1–H4 每栋 5 个 expected 全 pass；run-9 抓住 wall / slab / roof / 北门 / 南窗 5 个 hard fail；14×12 只进 notCompared。下一步是 **M4 自证闭环**，不是直接接硬门。详细证据见 `调查记录（不随仓库分发）`、`调查记录（不随仓库分发）`、`调查记录（不随仓库分发）`。
+**前三刀结果（2026-10-21）**：CONF-NEXT-01 矩阵 12/12 met，`--strict` exit 0；它没有为 run-9 加规则，反而暴露并修掉了一个与 run-9 无关的单坡分类 bug。CONF-NEXT-02 对象图已完成：H1–H4 四栋都能提取墙 / 板 / 屋面 / 洞口 / 场地，unknown=0；家具第一版只做 bed / storage / shelf。CONF-NEXT-03 通用 diff 已完成：H1–H4 每栋 5 个 expected 全 pass；run-9 抓住 wall / slab / roof / 北门 / 南窗 5 个 hard fail；14×12 只进 notCompared。下一步是 **M4 自证闭环**，不是直接接硬门。详细证据见 `.work/conf-next-01-assumptions.md`、`.work/conf-next-02-first-cut.md`、`.work/conf-next-03-final-review.md`。
 
 ### CONF-NEXT-01 执行记录（2026-10-21）
 
-- 01A 假设地图：确认原型只覆盖 roof + openings，且现有测试大量从 `run9Spec()` 派生；报告 `调查记录（不随仓库分发）`。
+- 01A 假设地图：确认原型只覆盖 roof + openings，且现有测试大量从 `run9Spec()` 派生；报告 `.work/conf-next-01-assumptions.md`。
 - 01B 多房子矩阵：从零构造 4 类房子 × good / wrong / unsupported，新增 `tools/conformance-matrix*` 与 `npm run conformance:matrix`；首轮 11 met / 1 prototype-gap。
 - 01B2：修 H3 单坡分类；把 fixture 的楼板 / 门洞 / 室外 pad 改成文档真实口径，新增几何自检；矩阵 12/12。
 - 01B3：补 `false-positive` / `false-negative` 语义与退出码，补门洞 / footprint / 屋面覆盖 / pad 自检负例；`--strict` exit 0。
@@ -228,8 +228,8 @@ run-9 的 BUILD-AUDIT 只是这套矩阵中的一个 fixture / 负例，不是�
 
 ### CONF-NEXT-02 执行记录（2026-10-21）
 
-- 02A 设计：从 `building.pgar` 提取对象图，结构先于语义、洞口从墙面板缺口提取、unknown 保留；报告 `调查记录（不随仓库分发）`。
-- 02B 第一刀规格：按独立复审删掉 lighting / table / counter / seat / decor / 完整 contacts / occlusion，只做 wall / slab / roof / opening / site / furniture（bed / storage / shelf）/ unknown；修正 wall 面板规则；报告 `调查记录（不随仓库分发）`。
+- 02A 设计：从 `building.pgar` 提取对象图，结构先于语义、洞口从墙面板缺口提取、unknown 保留；报告 `.work/conf-next-02-design.md`。
+- 02B 第一刀规格：按独立复审删掉 lighting / table / counter / seat / decor / 完整 contacts / occlusion，只做 wall / slab / roof / opening / site / furniture（bed / storage / shelf）/ unknown；修正 wall 面板规则；报告 `.work/conf-next-02-first-cut.md`。
 - 02C 实现：新增 `@pg/analysis/as-built` 纯函数与 `as-built-types.ts`；H1–H4 四栋首轮全部达到结构回归表。
 - 02D 修补：抬高小台面不再并进楼板、opening host 按边界接触最多选择、support schema 固定为 `{state, supportedBy?} | null`，补高书架 / 孤立玻璃 / 结构残片测试。
 - 02E 修补：小薄台面阈值从 8 提到 16，2×2 / 3×3 / 4×4 单层薄面进 unknown，4×4 两层平台仍 slab；H1–H4 host exact 断言。

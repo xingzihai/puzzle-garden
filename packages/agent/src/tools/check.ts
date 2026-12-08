@@ -10,7 +10,6 @@
  */
 
 import { extractAsBuiltObjects } from '@pg/analysis/as-built';
-import type { AsBuiltObjectGraph, WallObject } from '@pg/analysis/as-built';
 import { diagnoseInterfaces, formatInterfaces, interfaceSpecsSchema } from '@pg/analysis/block-interface';
 import type { InterfaceResult, InterfaceSpec } from '@pg/analysis/block-interface';
 import { measureFloating } from '@pg/analysis/floating';
@@ -20,7 +19,7 @@ import { measureRoofProfile } from '@pg/analysis/roof-profile';
 import { measureSeams } from '@pg/analysis/seams';
 import { measureSymmetry } from '@pg/analysis/symmetry';
 import { diffFurnitureObjects, diffObjects } from '@pg/analysis/object-diff';
-import type { DiffItem, DiffReport, ExpectedFurniture, ExpectedObject, ExpectedWall } from '@pg/analysis/object-diff';
+import type { DiffItem, DiffReport, ExpectedFurniture, ExpectedObject } from '@pg/analysis/object-diff';
 import type { MassingColorCandidate } from '@pg/blocks/color';
 import type { BlockRegistry } from '@pg/blocks/registry';
 import { readArchive } from '@pg/core/archive';
@@ -77,13 +76,6 @@ export interface CheckDeps {
    * 只报告，不改变 submit / gates 行为。
    */
   readonly conformanceReport?: DiffReport;
-  /**
-   * 按本次执行存档惰性生成生产 shadow 报告的入口。给定且 `conformanceReport` 未给时，
-   * check_code 在本次存档上调用它，让 live check 与 review 使用同一份 canonical 报告；
-   * 抛错 / 返回 undefined / 返回空报告时回退 `expectedObjects` 的对象图摘要，并在摘要前加
-   * `[fallback]` 标记说明 blocking 可能被低估。只报告，不改变 submit / gates。
-   */
-  readonly conformanceReportOf?: (archive: Uint8Array) => DiffReport | undefined;
   /**
    * report-only 影子钩子：执行成功拿到存档后调用。宿主用它写
    * conformance-diff.json / conformance-evidence.json；异常不得改变 check 状态。
@@ -487,107 +479,6 @@ function consoleSection(report: ChildReport): string {
 }
 
 const FURNITURE_REASON_MAX = 120;
-/** check 文本里的逐对象明细上限；blocking / 未验证对象另有一行短摘要，避免大报告挤占上下文。 */
-const CONFORMANCE_DETAIL_MAX_CHARS = 1600;
-/** 短摘要最多点名的未关闭对象数。 */
-const CONFORMANCE_PENDING_MAX_ITEMS = 6;
-/** 墙材摘要最多列出的方块种类数。 */
-const WALL_MATERIAL_MAX_BLOCKS = 4;
-
-function compareText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function percentText(part: number, total: number): string {
-  return `${String(Number(((part / total) * 100).toFixed(1)))}%`;
-}
-
-/**
- * check 文本的短摘要：先给 blocking 数与未关闭对象 id，再跟 formatConformanceSummary 的逐项明细。
- * 只读 DiffReport，report-only；不参与 submit / gates。
- */
-function isEmptyConformanceReport(report: DiffReport): boolean {
-  const { pass, fail, missing, extra, unverified } = report.summary;
-  return report.items.length === 0 && pass + fail + missing + extra + unverified === 0;
-}
-
-function conformanceFallbackLine(reason: string): string {
-  const detail = reason.replace(/\s*\n\s*/g, ' ').trim();
-  const suffix = detail === '' ? '' : `（${detail}）`;
-  return `[fallback] 一致性：本次未拿到 canonical shadow 报告${suffix}，已回退对象图摘要；blocking 可能被低估，不要据此判断完成度。`;
-}
-
-function conformanceBriefLines(report: DiffReport): string[] {
-  const pending = report.items.filter(
-    (item) => item.status === 'fail' || item.status === 'missing' || item.status === 'unverified',
-  );
-  if (pending.length === 0) return [];
-  const shown = pending.slice(0, CONFORMANCE_PENDING_MAX_ITEMS).map((item) => {
-    const id = item.expectedId ?? item.actualId ?? item.id;
-    const blocking =
-      item.severity === 'hard' && (item.status === 'fail' || item.status === 'missing' || item.status === 'unverified');
-    return `${item.status.toUpperCase()} ${id}${blocking ? '（blocking）' : ''}`;
-  });
-  const more = pending.length > shown.length ? `、…另 ${String(pending.length - shown.length)} 项` : '';
-  return [
-    `未验证 / 未关闭对象（仅报告）：blocking ${String(report.summary.blockingCount)}；${shown.join('、')}${more}。`,
-  ];
-}
-
-/** 运行期校验期望墙 bounds；坏投影只跳过墙材摘要，不改变一致性 / check 状态。 */
-function isWallBounds(value: unknown): value is ExpectedWall['bounds'] {
-  if (typeof value !== 'object' || value === null) return false;
-  const bounds = value as { readonly min?: unknown; readonly max?: unknown };
-  const valid = (tuple: unknown): tuple is readonly [number, number, number] =>
-    Array.isArray(tuple) && tuple.length === 3 && tuple.every((entry) => typeof entry === 'number');
-  return valid(bounds.min) && valid(bounds.max);
-}
-
-/** wall 所在平面是否落在期望墙包络的外侧边上（半开 bounds 的 max 转成最外实体坐标）。 */
-function wallOnEnvelope(wall: WallObject, bounds: ExpectedWall['bounds']): boolean {
-  if (wall.wall.axis === 'x') {
-    return wall.wall.plane === bounds.min[2] || wall.wall.plane === bounds.max[2] - 1;
-  }
-  return wall.wall.plane === bounds.min[0] || wall.wall.plane === bounds.max[0] - 1;
-}
-
-/**
- * 墙面材质摘要（report-only）：复用 as-built 墙对象的 materials 口径，按格数汇总前 4 种方块。
- * 调用方只在有期望墙时调用；这里只统计落在期望墙包络外侧边上的墙段，bounds 不可读时省略。
- * 不判 90% / 不参与 submit；只把“整面墙各材质多少格”亮给模型。
- */
-function wallMaterialLines(
-  graph: AsBuiltObjectGraph,
-  expectedObjects: readonly ExpectedObject[] | undefined,
-): string[] {
-  const expectedWalls =
-    expectedObjects?.filter(
-      (object): object is ExpectedWall => object.kind === 'wall' && isWallBounds(object.bounds),
-    ) ?? [];
-  if (expectedWalls.length === 0) return [];
-  const walls = graph.objects.filter((object): object is WallObject => object.kind === 'wall');
-  const selected = walls.filter((wall) => expectedWalls.some((expected) => wallOnEnvelope(wall, expected.bounds)));
-  if (selected.length === 0) return [];
-
-  const counts = new Map<string, number>();
-  let total = 0;
-  for (const wall of selected) {
-    for (const material of wall.materials) {
-      counts.set(material.block, (counts.get(material.block) ?? 0) + material.cells);
-      total += material.cells;
-    }
-  }
-  if (total === 0) return [];
-
-  const sorted = [...counts].sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]));
-  const top = sorted.slice(0, WALL_MATERIAL_MAX_BLOCKS);
-  const parts = top.map(
-    ([block, cells], index) =>
-      `${block} ${String(cells)}/${String(total)}（${percentText(cells, total)}${index === 0 ? '，占比最高' : ''}）`,
-  );
-  const more = sorted.length > top.length ? `；另 ${String(sorted.length - top.length)} 种` : '';
-  return [`墙面材质（仅报告，不影响 submit）：${parts.join('、')}${more}。`];
-}
 
 function furnitureId(item: DiffItem): string {
   const raw = item.expectedId ?? item.actualId ?? item.id;
@@ -624,7 +515,6 @@ function successText(
   gateLines: readonly string[],
   conformanceLines: readonly string[],
   furnitureLines: readonly string[],
-  wallMaterialEvidence: readonly string[],
   extraLines: readonly string[],
   provenanceLines: readonly string[],
 ): string {
@@ -640,7 +530,6 @@ function successText(
     ...gateLines,
     ...conformanceLines,
     ...furnitureLines,
-    ...wallMaterialEvidence,
     ...extraLines,
     ...provenanceLines,
     formatMeasures(measures),
@@ -741,16 +630,6 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
   const grid = readArchive(deps.registry.table, result.archive).grid;
   const interfaces = parsed === undefined ? undefined : diagnoseInterfaces(grid, deps.registry, parsed.data);
   const measures = measureAll(grid, deps.registry);
-  // as-built 对象图同时服务一致性回退、家具核对与墙材摘要；提取失败只降级对应段落，不影响 check 状态。
-  let asBuilt: AsBuiltObjectGraph | undefined;
-  const needsAsBuilt = (deps.expectedObjects?.length ?? 0) > 0 || (deps.expectedFurniture?.length ?? 0) > 0;
-  if (needsAsBuilt) {
-    try {
-      asBuilt = extractAsBuiltObjects(grid, deps.registry);
-    } catch {
-      asBuilt = undefined;
-    }
-  }
   const gateConfig = deps.gates;
   let gates: GateOutcome | undefined;
   let gateLines: readonly string[] = [];
@@ -768,61 +647,29 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
   let conformance: DiffReport | undefined;
   let conformanceLines: readonly string[] = [];
   let furnitureLines: readonly string[] = [];
-  let canonicalReport = deps.conformanceReport;
-  let canonicalFallbackReason: string | null = null;
-  if (canonicalReport === undefined && deps.conformanceReportOf !== undefined) {
-    // live 交接：shadow 报告依赖本次存档，只能在 run 成功后才生成。失败时保持旧的对象图回退，
-    // 但必须在模型可见文本里标记降级，避免把可能低估的 blocking 当成 canonical 结论。
-    try {
-      canonicalReport = deps.conformanceReportOf(result.archive);
-      if (canonicalReport === undefined) {
-        canonicalFallbackReason = 'provider 未返回报告';
-      } else if ((deps.expectedObjects?.length ?? 0) > 0 && isEmptyConformanceReport(canonicalReport)) {
-        canonicalFallbackReason = 'provider 返回了空报告';
-        canonicalReport = undefined;
-      }
-    } catch (error) {
-      canonicalFallbackReason = error instanceof Error ? error.message : String(error);
-      canonicalReport = undefined;
-    }
-  }
+  const canonicalReport = deps.conformanceReport;
   if (canonicalReport !== undefined) {
     conformance = canonicalReport;
-    conformanceLines = [
-      ...conformanceBriefLines(canonicalReport),
-      formatConformanceSummary(canonicalReport, CONFORMANCE_DETAIL_MAX_CHARS),
-    ];
+    conformanceLines = [formatConformanceSummary(canonicalReport)];
   } else if (deps.expectedObjects !== undefined && deps.expectedObjects.length > 0) {
     try {
-      conformance = diffObjects(deps.expectedObjects, asBuilt ?? extractAsBuiltObjects(grid, deps.registry));
-      conformanceLines = [
-        ...(canonicalFallbackReason === null ? [] : [conformanceFallbackLine(canonicalFallbackReason)]),
-        ...conformanceBriefLines(conformance),
-        formatConformanceSummary(conformance, CONFORMANCE_DETAIL_MAX_CHARS),
-      ];
+      conformance = diffObjects(deps.expectedObjects, extractAsBuiltObjects(grid, deps.registry));
+      conformanceLines = [formatConformanceSummary(conformance)];
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      conformanceLines = [
-        ...(canonicalFallbackReason === null ? [] : [conformanceFallbackLine(canonicalFallbackReason)]),
-        `一致性检查不可用：${message.replace(/\s*\n\s*/g, ' ')}`,
-      ];
+      conformanceLines = [`一致性检查不可用：${message.replace(/\s*\n\s*/g, ' ')}`];
     }
   }
   // 家具核对与一致性同口径：report-only，异常只降级为一行提示，不改变 check 状态。
   if (deps.expectedFurniture !== undefined && deps.expectedFurniture.length > 0) {
     try {
-      const items = diffFurnitureObjects(deps.expectedFurniture, asBuilt ?? extractAsBuiltObjects(grid, deps.registry));
+      const items = diffFurnitureObjects(deps.expectedFurniture, extractAsBuiltObjects(grid, deps.registry));
       furnitureLines = [formatFurnitureCheck(items)];
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       furnitureLines = [`家具核对不可用：${message.replace(/\s*\n\s*/g, ' ')}`];
     }
   }
-  // 墙材窗口只在设计交接（有期望墙）时出现，复用已提取的 as-built 对象图；
-  // 提取失败或没有期望墙时静默省略，不新增 check 失败分支，也不改无期望对象时的旧文本。
-  const hasExpectedWall = deps.expectedObjects?.some((object) => object.kind === 'wall') ?? false;
-  const wallMaterialEvidence =
-    asBuilt === undefined || !hasExpectedWall ? [] : wallMaterialLines(asBuilt, deps.expectedObjects);
   // 包络来源 lint：只加模型可见 warning，不并入 gates / measures / submit；顺序在门槛与一致性之后、测量之前。
   const provenanceLines = envelopeProvenanceWarnings(measures.calls);
   // 影子自证是 report-only：回调异常必须吞掉，不能改变 check 状态或文本。
@@ -841,7 +688,6 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
       gateLines,
       conformanceLines,
       furnitureLines,
-      wallMaterialEvidence,
       interfaces === undefined ? [] : formatInterfaces(interfaces),
       provenanceLines,
     ),

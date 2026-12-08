@@ -111,51 +111,6 @@ describe('probeBuilding box', () => {
     assert.ok(result.text.includes('…另有 10 格未列出'));
   });
 
-  it('按方块 / 来源聚合：格数降序、前 12 项、总数与截断都写明', () => {
-    const materials = ['stone', 'glass', 'oak_planks'] as const;
-    const archive = archiveOf((grid, table) => {
-      for (let i = 0; i < 15; i += 1) {
-        const call = grid.defineCall('box', i + 1, {});
-        const cells = 15 - i;
-        for (let n = 0; n < cells; n += 1) {
-          grid.set(n, 0, i, parseState(table, materials[i % materials.length] ?? 'stone'), 0, call);
-        }
-      }
-    });
-    const result = probeBuilding(
-      input(archive, {
-        archiveVersion: 1,
-        draftVersion: 1,
-        box: { min: [0, 0, 0], max: [15, 1, 15] },
-      }),
-      { registry },
-    );
-    assert.equal(result.status, 'ok');
-    assert.ok(result.text.includes('聚合（按方块 / 来源，前 12 项）：共 120 格 / 已列出 114 格（12 项）。'));
-    assert.match(result.text, /^ {2}stone ← box#1：15 格（12\.5%）$/m);
-    assert.match(result.text, /^ {2}glass ← box#2：14 格（11\.7%）$/m);
-    assert.equal(result.text.match(/^ {2}\S+ ← box#\d+：/gm)?.length, 12);
-    assert.doesNotMatch(result.text, /^ {2}\S+ ← box#13：/m);
-    assert.ok(result.text.includes('…另有 3 项 / 6 格未列出'));
-    assert.ok(result.text.includes('明细（y 降序，已列出 40 / 非空气 120 格）：'));
-    assert.ok(result.text.includes('…另有 80 格未列出'));
-  });
-
-  it('counts:false 时关闭聚合，只保留原有逐格明细', () => {
-    const result = probeBuilding(
-      input(cornerArchive(), {
-        archiveVersion: 1,
-        draftVersion: 1,
-        box: { min: [0, 0, 0], max: [3, 1, 3], counts: false },
-      }),
-      { registry },
-    );
-    assert.equal(result.status, 'ok');
-    assert.ok(result.text.includes('共 9 格，非空气 5 格。'));
-    assert.ok(!result.text.includes('聚合（按方块 / 来源'));
-    assert.ok(result.text.includes('明细（y 降序，已列出 5 / 非空气 5 格）：'));
-  });
-
   it('体积超过 4096 格时返回 box-too-large，不逐格扫描', () => {
     const result = probeBuilding(
       input(cornerArchive(), {

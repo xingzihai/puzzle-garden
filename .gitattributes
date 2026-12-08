@@ -7,3 +7,4 @@ package-lock.json linguist-generated
 
 *.jpg binary
 *.png binary
+graphify-out/graph.json merge=graphify

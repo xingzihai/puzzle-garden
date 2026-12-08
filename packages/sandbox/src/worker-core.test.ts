@@ -86,30 +86,6 @@ describe('worker-core', () => {
     assert.deepEqual(codes(result), ['PG000']);
   });
 
-  test('编译宿主是虚拟文件系统：引用宿主任意文件一律 not found，不能把内容回显进诊断', () => {
-    // 回归防线：曾经 baseHost.fileExists / readFile 对非白名单路径回落真实文件系统，
-    // 生成代码可以 /// <reference path> 读宿主任意文件，再让 TS 把字面量类型打进诊断，
-    // 经模型上下文外带出去。
-    const secretPath = fileURLToPath(new URL('./worker-core.ts', import.meta.url));
-    const referenced = runtime.check(
-      `/// <reference path="${secretPath}" />\nexport default function build(w: World): void {}\n`,
-    );
-    assert.equal(referenced.kind, 'failed');
-    // TypeScript 必须认为它不存在，而不是读到内容后发现里面的类型错误。
-    assert.deepEqual(codes(referenced), ['TS6053']);
-
-    // 能读到内容才能把字面量类型回显出来；这里必须是"找不到名字"。
-    const echoed = runtime.check(
-      `/// <reference path="${secretPath}" />\nexport default function build(w: World): void { const x: "WRONG" = HOST_SECRET; }\n`,
-    );
-    assert.equal(echoed.kind, 'failed');
-    assert.ok(codes(echoed).includes('TS2304'));
-    // source 字段会回显我们自己的输入（含路径字符串），所以只断言"文件内容特征"不出现。
-    const text = JSON.stringify(echoed);
-    assert.ok(!text.includes('createPrecheckRuntime'), '诊断里不能出现宿主文件内容');
-    assert.ok(!text.includes('baseHost'), '诊断里不能出现宿主文件内容');
-  });
-
   test('声明无效时抛 SandboxError(invalid-declaration)', () => {
     assert.throws(
       () => createPrecheckRuntime('declare const x: number;\nexport { x };'),

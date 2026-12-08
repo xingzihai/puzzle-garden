@@ -33,9 +33,7 @@ const registry = loadRegistry();
 const FIXTURE_DIR = fileURLToPath(new URL('./fixtures/conformance-run9-v2/', import.meta.url));
 const RUN9_SPEC = join(FIXTURE_DIR, 'build-spec.json');
 const RUN9_ARCHIVE = join(FIXTURE_DIR, 'building.pgar');
-const LIVE_FIXTURE_DIR = fileURLToPath(new URL('./fixtures/live-run-20261022/', import.meta.url));
-const TEA_HOUSE_SPEC = join(LIVE_FIXTURE_DIR, 'build-spec.json');
-const TEA_HOUSE_ARCHIVE = join(LIVE_FIXTURE_DIR, 'building.pgar');
+const TEA_HOUSE_SPEC = fileURLToPath(new URL('./fixtures/live-run-20261022/build-spec.json', import.meta.url));
 
 /**
  * ConformanceDiffReport 是生产 shadow 报告（含 spec / archive 元数据），与 check_code 的 DiffReport
@@ -148,37 +146,6 @@ describe('WS1：check_code 逐对象 diff（report-only）', () => {
     assert.equal(accepted.accepted, true);
   });
 
-  it('live-run fixture 回放：check 文本含 canonical blocking 与整面墙墙材计数', async () => {
-    const { spec, sha256: specSha256 } = loadSpec(TEA_HOUSE_SPEC);
-    const { grid, sha256: archiveSha256, bytes } = loadArchive(TEA_HOUSE_ARCHIVE, registry);
-    const archive = readFileSync(TEA_HOUSE_ARCHIVE);
-    const sheet = buildBuildSheet(spec);
-    const canonicalReport = buildConformanceDiffReport({
-      spec,
-      grid,
-      registry,
-      specPath: TEA_HOUSE_SPEC,
-      specSha256,
-      archivePath: TEA_HOUSE_ARCHIVE,
-      archiveSha256,
-      archiveBytes: bytes,
-    });
-    const result = await runCheck(grid, archive, sheet.expectedObjects, asDiffReport(canonicalReport));
-
-    assert.ok(result.conformance !== undefined);
-    assert.equal(result.conformance.summary.blockingCount, 1);
-    assert.match(result.text, /未验证 \/ 未关闭对象（仅报告）：blocking 1；/u);
-    assert.match(result.text, /UNVERIFIED opening:op-entry-north（blocking）/u);
-    assert.match(result.text, /墙面材质（仅报告，不影响 submit）：/u);
-    assert.match(result.text, /stripped_spruce_log 57\/116（49\.1%，占比最高）/u);
-    assert.match(result.text, /oak_planks 31\/116/u);
-    assert.match(result.text, /stone_bricks 28\/116/u);
-    // 新增证据段保持紧凑：live-run 回放全文仍 < 2,500 字符。
-    assert.ok(result.text.length < 2500, `check 文本 ${String(result.text.length)} 字符`);
-    // submit 仍只受版本 + 执行 + gates 影响，不因 blocking 或墙材摘要被拒。
-    assert.equal(submit({ draftVersion: 1, lastCheck: { version: 1, outcome: 'ok' } }).accepted, true);
-  });
-
   it('H1–H4 good：blocking=0，pass=5，submit 行为不变', async () => {
     for (const house of ['H1', 'H2', 'H3', 'H4'] as const) {
       const fixture = buildFixture(house, 'good');
@@ -212,10 +179,7 @@ describe('WS1：check_code 逐对象 diff（report-only）', () => {
     assert.equal(submit({ draftVersion: 1, lastCheck: { version: 1, outcome: 'ok' } }).accepted, true);
   });
 
-  it('茶室 spec：北凳上方多 1 格时该格被隔离为 unknown，家具本身不被动长高', async () => {
-    // as-built 现在不会把家具上方的零散柱子并进家具体量（见 as-built.test.ts 的
-    // "家具上方的 1×1 柱不把桌子并成高体量"）。因此北凳 bounds 保持 y1..2：
-    // 家具核对不报 bounds 失配，多出来的那一格作为 unknown 只出现在"未验证对象"里，不拦 submit。
+  it('茶室 spec：北凳高出 1 格后家具块报 FAIL bounds，check 仍 ok', async () => {
     const { spec } = loadSpec(TEA_HOUSE_SPEC);
     const grid = buildRun7PerfectGrid(spec);
     const oak = parseState(registry.table, 'oak_planks');
@@ -224,8 +188,8 @@ describe('WS1：check_code 逐对象 diff（report-only）', () => {
     const sheet = buildBuildSheet(spec);
     const result = await runCheck(grid, archive, sheet.expectedObjects, undefined, projectExpectedFurniture(spec));
 
-    assert.match(result.text, /家具核对（仅报告）：pass 6 \/ fail 0 \/ missing 0 \/ extra 0/u);
-    assert.match(result.text, /UNVERIFIED unknown@7,2,3/u);
+    assert.match(result.text, /家具核对（仅报告）：pass 5 \/ fail 1 \/ missing 0 \/ extra 0/u);
+    assert.match(result.text, /- FAIL furniture f-bench-north：furniture mismatch: bounds/u);
     assert.equal(result.status, 'ok');
   });
 
