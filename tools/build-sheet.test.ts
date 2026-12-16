@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { compileBuildSpec } from '@pg/interaction/brief';
+import { exampleRequirements, exampleScheme } from '@pg/interaction/example';
 import { isFlushMustText } from '@pg/interaction/flush-text';
 import { planVerifiedObjectMap } from '@pg/interaction/must-links';
 import { BuildSpec, buildMustLedger, DesignScheme, RequirementGraph } from '@pg/interaction/schema';
@@ -360,6 +361,33 @@ test('run-9：材质按结构 / 楼地面 / 屋面 / 玻璃 / 空气解析，并
   assert.deepEqual(sheet.layers.priority, ['opening', 'structure', 'decoration']);
 });
 
+test('施工与自证共用墙顶和板厚，楼板用明确指定的材料，窗优先使用指定玻璃', () => {
+  const base = compileBuildSpec(exampleScheme());
+  const spec = BuildSpec.parse({
+    ...base,
+    structure: { ...base.structure, floorThickness: 2 },
+    materials: [
+      { ...base.materials.find((entry) => entry.role === 'glass'), id: 'm-blue', block: 'blue_stained_glass' },
+      ...base.materials,
+    ],
+  });
+  const sheet = buildBuildSheet(spec);
+  assert.deepEqual(sheet.expectedObjects, projectExpectedObjects(spec).objects);
+  assert.equal(objectById(sheet, 'wall:lv-ground').bounds.max[1], 5);
+  const slab = objectById(sheet, 'slab:lv-ground');
+  assert.deepEqual(slab.bounds, { min: [4, -1, 4], max: [16, 1, 14] });
+  assert.equal(slab.materialBlock, 'stone_bricks');
+  assert.equal(objectById(sheet, 'opening:op-west-window').materialBlock, 'glass');
+
+  const raisedWall = {
+    ...spec,
+    elements: spec.elements.map((element) =>
+      element.id === 'el-wall-west' ? { ...element, bounds: { ...element.bounds, max: [5, 8, 13] as const } } : element,
+    ),
+  };
+  assert.equal(objectById(buildBuildSheet(raisedWall), 'wall:lv-ground').bounds.max[1], 8);
+});
+
 test('墙主材从墙段投影，不退回 structure.material（Wave 9 契约对齐）', () => {
   const wallElements = RUN9_SPEC.elements.filter((element) => element.kind === 'wall');
   const blocks = new Set(
@@ -396,6 +424,39 @@ test('墙主材按墙段面积取主材；少量异材质墙段不改写 union �
   const wall = buildBuildSheet(mixed).objects.find((object) => object.kind === 'wall');
   assert.ok(wall !== undefined);
   assert.equal(wall.materialBlock, 'dark_oak_planks');
+  assert.deepEqual(
+    wall.materialRegions?.find((region) => region.elementId === smallest.id),
+    { elementId: smallest.id, bounds: smallest.bounds, materialId: 'm-stone', materialBlock: 'stone_bricks' },
+  );
+});
+
+test('分区保留原构件与所属楼层，单材质保持紧凑，未声明的材质不冒充方块', () => {
+  const single = buildBuildSheet(RUN9_SPEC);
+  assert.equal(single.objects.find((object) => object.kind === 'wall')?.materialRegions, undefined);
+  assert.doesNotMatch(single.markdown, /## 材质分区/);
+  const base = compileBuildSpec(exampleScheme());
+  const north = base.elements.find((element) => element.id === 'el-wall-north')!;
+  const second = { ...north, level: 'lv-upper', id: 'upper-wall', material: 'unlisted' };
+  const spec = BuildSpec.parse({
+    ...base,
+    levels: [...base.levels, { id: 'lv-upper', name: '二楼', elevation: 6, height: 4 }],
+    elements: [...base.elements, second],
+  });
+  const sheet = buildBuildSheet(spec);
+  const walls = sheet.objects.filter((object) => object.kind === 'wall');
+  assert.deepEqual(
+    walls[0]?.materialRegions?.map((r) => r.elementId),
+    ['el-wall-north', 'el-wall-south', 'el-wall-west', 'el-wall-east'],
+  );
+  assert.equal(walls[1]?.materialRegions, undefined);
+  assert.deepEqual(sheet.expectedObjects, projectExpectedObjects(spec).objects);
+  assert.match(sheet.markdown, /el-wall-north` \| \[4,1,4\]\.\.\[16,5,5\) \| smooth_sandstone · m-plaster/);
+  const unknown = buildBuildSheet({
+    ...base,
+    elements: base.elements.map((element) => (element === north ? { ...element, material: 'unlisted' } : element)),
+  });
+  assert.equal(unknown.objects.find((object) => object.kind === 'wall')?.materialRegions?.[0]?.materialBlock, null);
+  assert.match(unknown.markdown, /未声明 · unlisted/);
 });
 
 test('run-9：41 条 must 各出现一次，链接与未链接清单互补', () => {
@@ -602,6 +663,14 @@ test('markdown：包含对象 / must / 链接状态 / 材料 / 冲突 / 最终�
   assert.ok(markdown.length < 10_000, `markdown too long: ${String(markdown.length)}`);
 });
 
+test('施工表写明必须项内容，检查目录中的未启用禁项不会误导有平台的方案', () => {
+  const sheet = buildBuildSheet(compileBuildSpec(exampleScheme()));
+  assert.ok(sheet.coverageObjects.some((check) => check.id === 'check:absence:eave-platform'));
+  assert.doesNotMatch(sheet.markdown, /check:absence:eave-platform/);
+  assert.match(sheet.markdown, /洞外同宽同高的一格净空/);
+  for (const must of sheet.musts) assert.ok(sheet.markdown.includes(must.text.replace(/\s+/gu, ' ')));
+});
+
 test('H1–H4 good：同样 5 个对象，且不产生假齐平冲突', () => {
   for (const house of ['H1', 'H2', 'H3', 'H4'] as const) {
     const fixture = buildFixture(house, 'good');
@@ -656,6 +725,39 @@ test('齐平冲突只在场地顶面低于站立面且 must 要求齐平时出�
     musts: fixture.spec.musts.filter((must) => !isFlushMustText(must.text)),
   });
   assert.equal(buildBuildSheet(noFlush).conflicts.length, 0);
+});
+
+test('禁项与 detail must：BuildSheet 输出结构化 forbiddenRules，detail 链接进入 verified mapping', () => {
+  const requirements = exampleRequirements();
+  const scheme = exampleScheme();
+  const spec = BuildSpec.parse(compileBuildSpec(scheme, requirements));
+  const trusted = planVerifiedObjectMap(buildMustLedger(requirements, scheme).entries, scheme);
+  const sheet = buildBuildSheet(spec, trusted);
+
+  assert.equal(sheet.forbiddenRules.length, spec.forbidden.length);
+  const constraintRule = sheet.forbiddenRules.find((rule) => rule.id === 'constraint-reqc-forbid');
+  assert.ok(constraintRule);
+  assert.equal(constraintRule.status, 'unverified');
+  assert.equal(constraintRule.source, 'constraint');
+  assert.match(sheet.markdown, /## 禁止项（/);
+  assert.match(sheet.markdown, /constraint-reqc-forbid/);
+  assert.match(sheet.markdown, /constraint-reqc-forbid.*unverified/);
+
+  const detailMust = sheet.musts.find((must) => must.id === 'detail-d-eave');
+  assert.ok(detailMust);
+  assert.equal(detailMust.linkScope, 'verified');
+  assert.deepEqual(detailMust.explicitObjectIds, ['roof']);
+  assert.deepEqual(buildVerifiedMustMapping(spec, trusted).schemes['scheme-tea']?.['detail-d-eave'], ['roof']);
+
+  const raw = structuredClone(spec) as Record<string, unknown>;
+  delete raw['forbiddenRules'];
+  const legacySpec = BuildSpec.parse(raw);
+  const legacySheet = buildBuildSheet(legacySpec);
+  assert.equal(legacySheet.forbiddenRules.length, legacySpec.forbidden.length);
+  assert.equal(
+    legacySheet.forbiddenRules.every((rule) => rule.source === 'legacy' && rule.id.startsWith('forbidden-legacy-')),
+    true,
+  );
 });
 
 test('writeBuildSheetArtifacts 写入 build-sheet.json / build-sheet.md，内容可重放', async () => {

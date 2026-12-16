@@ -6,7 +6,7 @@
  *   - assets/mc-1.20.1/block-capabilities.json（机器可读）
  *   - packages/blocks/src/capability-catalog.ts（纯函数入口）
  *   - packages/blocks/src/block-usages.ts（提示词可直接引用的组合用法）
- *   - docs/MC-BLOCK-CAPABILITIES.md（人类可读）
+ *   - generated/MC-BLOCK-CAPABILITIES.md（人类可读）
  *
  * 用法：node tools/build-block-catalog.ts
  */
@@ -418,7 +418,7 @@ export function buildBlockCatalog(): { blocks: number; usages: number } {
   writeFileSync(join(repo, 'assets', 'mc-1.20.1', 'block-capabilities.json'), `${JSON.stringify(json, null, 2)}\n`);
   writeFileSync(join(repo, 'packages', 'blocks', 'src', 'capability-catalog.ts'), renderCapabilityModule(capabilities));
   writeFileSync(join(repo, 'packages', 'blocks', 'src', 'block-usages.ts'), renderUsageModule(usages));
-  writeFileSync(join(repo, 'docs', 'MC-BLOCK-CAPABILITIES.md'), renderMarkdown(capabilities, usages, manifest));
+  writeFileSync(join(repo, 'generated', 'MC-BLOCK-CAPABILITIES.md'), renderMarkdown(capabilities, usages, manifest));
   return { blocks: capabilities.length, usages: usages.length };
 }
 
@@ -428,7 +428,7 @@ function main(): void {
   console.log('assets/mc-1.20.1/block-capabilities.json');
   console.log('packages/blocks/src/capability-catalog.ts');
   console.log('packages/blocks/src/block-usages.ts');
-  console.log('docs/MC-BLOCK-CAPABILITIES.md');
+  console.log('generated/MC-BLOCK-CAPABILITIES.md');
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) main();

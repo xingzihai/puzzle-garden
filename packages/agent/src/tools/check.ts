@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- check_code 的状态分支与模型文本同属一个入口，拆分另立任务。 */
+/* check_code 的状态分支与模型文本同属一个入口，拆分另立任务。 */
 /**
  * check_code 的执行（AGENT-SPEC §4.2、§5）：当前稿 → 预检 → 执行 → 测量 → 模型可见文本 + 宿主侧结果。
  *
@@ -13,6 +13,11 @@ import { extractAsBuiltObjects } from '@pg/analysis/as-built';
 import { diagnoseInterfaces, formatInterfaces, interfaceSpecsSchema } from '@pg/analysis/block-interface';
 import type { InterfaceResult, InterfaceSpec } from '@pg/analysis/block-interface';
 import { measureFloating } from '@pg/analysis/floating';
+import { measurePlacementRisks, placementHint } from '@pg/analysis/placement';
+import { joineryHints } from '@pg/analysis/joinery';
+import { assemblyGapHint } from '@pg/analysis/assembly-gaps';
+import { elevationToReview, measureElevations, type Elevation } from '@pg/analysis/elevations';
+import { measureQualityFacts } from '@pg/analysis/quality-facts';
 import { measureReach } from '@pg/analysis/reach';
 import { reachTargetsByCall } from '@pg/analysis/reach-targets';
 import { measureRoofProfile } from '@pg/analysis/roof-profile';
@@ -25,12 +30,12 @@ import type { BlockRegistry } from '@pg/blocks/registry';
 import { readArchive } from '@pg/core/archive';
 import type { CallDef, Cell, Grid } from '@pg/core/grid';
 import type { MassingDocument } from '@pg/geometry';
-import type { PrecheckResult } from '@pg/sandbox/precheck';
-import type { RunInput, RunResult } from '@pg/sandbox/run';
-import type { PrecheckSummary, RunSummary } from '@pg/store/events';
+import type { PrecheckCallOptions, PrecheckResult } from '@pg/sandbox/precheck';
+import type { RunInput, RunOptions, RunResult } from '@pg/sandbox/run';
+import type { CheckStatus, PrecheckSummary, RunSummary } from '@pg/store/events';
 
-import { formatMeasures, formatOverlaps } from '@pg/agent/facts';
-import type { MeasureInput } from '@pg/agent/facts';
+import { constructionHint, formatMeasures, formatOverlaps } from '@pg/agent/facts';
+import type { MeasureInput, MeasureQuality } from '@pg/agent/facts';
 // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- conformance-summary.ts 是纯格式化模块（无 I/O），尚未登记进 eslint pureFiles。
 import { formatConformanceSummary } from '../conformance-summary.ts';
 import { configuredGateCount, envelopeProvenanceWarnings, evaluateGates, gatesLines } from '../gates.ts';
@@ -46,10 +51,27 @@ export interface CheckInput {
   readonly massingDocuments?: readonly MassingDocument[];
 }
 
+/** 宿主针对本次存档已生成的报告。家具专项独立于主表，缺省时可单独回退。 */
+export interface ArchiveFeedback {
+  readonly report: DiffReport | null;
+  readonly furnitureItems?: readonly DiffItem[];
+  /** 方案指定的路线与实际站立面不符，仅反馈，不能替代可达性门槛。 */
+  readonly routeWarnings?: readonly string[];
+  /** 设计墙面和实际用料不符时，返回具体写入点。与路线一样仅用于反馈。 */
+  readonly materialWarnings?: readonly string[];
+}
+
 /** 注入的外部依赖；真实实现分别来自 `@pg/sandbox/precheck`、`@pg/sandbox/run` 与 `@pg/blocks/load`。 */
 export interface CheckDeps {
-  readonly prechecker: { readonly check: (code: string) => Promise<PrecheckResult> };
-  readonly runCode: (input: RunInput) => Promise<RunResult>;
+  /** 针对 Studio 自由造型的断层定位，只追加可核实的信息。 */
+  readonly inspectAssembly?: boolean;
+  /** signal 透传给沙箱预检/执行；旧依赖忽略第二参数仍兼容。 */
+  readonly prechecker: {
+    readonly check: (code: string, options?: PrecheckCallOptions) => Promise<PrecheckResult>;
+  };
+  readonly runCode: (input: RunInput, options?: RunOptions) => Promise<RunResult>;
+  /** 外部取消/墙钟合并信号；缺省保持旧行为。 */
+  readonly signal?: AbortSignal;
   readonly registry: BlockRegistry;
   /**
    * 草模默认材质的颜色候选（`@pg/blocks/color` 的 `colorCandidates`）；调用方每次 run 缓存一次。
@@ -77,32 +99,19 @@ export interface CheckDeps {
    */
   readonly conformanceReport?: DiffReport;
   /**
-   * report-only 影子钩子：执行成功拿到存档后调用。宿主用它写
-   * conformance-diff.json / conformance-evidence.json；异常不得改变 check 状态。
+   * 宿主在此写 conformance-diff.json / conformance-evidence.json，并可回传本次存档的结果。
+   * 仅作反馈，不参与门槛。旧钩子无返回值或抛错时仍按期望对象和本地网格生成摘要。
    */
-  readonly onCheckArchive?: (archive: Uint8Array) => void;
+  readonly onCheckArchive?: ((archive: Uint8Array) => ArchiveFeedback) | ((archive: Uint8Array) => void);
   readonly clock: () => number;
 }
 
 /**
  * 工具结果的分类（工具自己的 status，不用布尔 ok，MODEL-SPEC §7.3）。
  * `internal-error` 表示宿主 / 沙箱缺陷，runner 应以 `internal-error` 停止；`sandbox-unsupported` 同理。
+ * 与 `@pg/store/events` 的 `CheckStatus` 共用同一集合，避免事件 schema 与工具状态漂移。
  */
-export type CheckStatus =
-  | 'ok'
-  | 'precheck-failed'
-  | 'precheck-too-large'
-  | 'precheck-timeout'
-  | 'precheck-out-of-memory'
-  | 'build-error'
-  | 'run-timeout'
-  | 'run-out-of-memory'
-  | 'run-output-too-large'
-  | 'run-crashed'
-  | 'run-too-large'
-  | 'run-assets-too-large'
-  | 'sandbox-unsupported'
-  | 'internal-error';
+export type { CheckStatus };
 
 /** check_code 的宿主侧结果：文本给模型，其余给 runner 写 `check.result`。 */
 export interface CheckResult {
@@ -122,8 +131,11 @@ export interface CheckResult {
   readonly gates?: GateOutcome;
   /** 仅配置 interfaces 且执行成功时存在；不并入 measures/facts，不作为提交门槛。 */
   readonly interfaces?: readonly InterfaceResult[];
-  /** 逐对象一致性报告；仅传入 expectedObjects 且计算成功时存在。只报告，不参与 submit。 */
+  /** 逐对象一致性报告，依次采用显式报告、本次存档的宿主报告、本地对象图。只报告，不参与 submit。 */
   readonly conformance?: DiffReport;
+  /** Studio 给下一轮看图的朝向建议。未加入数值硬门槛。 */
+  readonly elevation?: Elevation;
+  readonly placementWarning?: string;
   /** 本次 check_code 的墙钟（宿主侧计时，给工具结果事件）。 */
   readonly wallMs: number;
 }
@@ -143,6 +155,61 @@ function formatBytes(bytes: number): string {
 /** 结构上识别 sandbox 的宿主错误，避免纯函数文件运行时 import 非纯入口（STANDARDS §2）。 */
 function isSandboxError(error: unknown): error is Error & { readonly code: string } {
   return error instanceof Error && error.name === 'SandboxError' && 'code' in error && typeof error.code === 'string';
+}
+
+/** 取消错误：纯函数文件不 import 非纯入口，这里本地生成 name=AbortError 的 Error。 */
+function checkAbortError(): Error {
+  const error = new Error('检查已中止');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) throw checkAbortError();
+}
+
+/** 等待预检 / 执行；signal 中止时立刻以 AbortError 拒绝，并消费底层 Promise 的后续结果。 */
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(checkAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(checkAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
+/** 把分析 / 测量异常压成一行可行动原因（截断超长消息，避免污染工具结果）。 */
+function errorReason(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const clean = raw.replace(/\s*\n\s*/g, ' ').trim();
+  const text = clean === '' ? (error instanceof Error ? error.name : '未知错误') : clean;
+  return text.length > 300 ? `${text.slice(0, 299)}…` : text;
 }
 
 /** precheck 的非 ok 结果转模型可见文本（AGENT-SPEC §4.2：诊断用 TypeScript 英文原文）。 */
@@ -351,7 +418,7 @@ function countApiCalls(calls: readonly CallDef[]): Record<string, number> {
 }
 
 /** 执行成功后的全部测量（AGENT-SPEC §5）：与 facts.formatMeasures 的输入同源。 */
-function measureAll(grid: Grid, registry: BlockRegistry): MeasureInput {
+export function measureAll(grid: Grid, registry: BlockRegistry): MeasureInput {
   const cells = [...grid.cells()];
   const calls = grid.calls();
   const callById = new Map(calls.map((c) => [c.id, c]));
@@ -511,7 +578,7 @@ function successText(
   version: number,
   grid: Grid,
   report: ChildReport,
-  measures: MeasureInput,
+  measuresText: string,
   gateLines: readonly string[],
   conformanceLines: readonly string[],
   furnitureLines: readonly string[],
@@ -525,6 +592,7 @@ function successText(
       summary: report.overlapSummary,
       overlapsTruncated: report.overlapsTruncated,
     });
+  const construction = constructionHint(grid.calls());
   return [
     first,
     ...gateLines,
@@ -532,7 +600,8 @@ function successText(
     ...furnitureLines,
     ...extraLines,
     ...provenanceLines,
-    formatMeasures(measures),
+    ...(construction === null ? [] : [construction]),
+    measuresText,
     consoleSection(report),
   ].join('\n');
 }
@@ -543,6 +612,7 @@ function successText(
  */
 export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<CheckResult> {
   const started = deps.clock();
+  throwIfAborted(deps.signal);
   const parsed = deps.interfaces === undefined ? undefined : interfaceSpecsSchema.safeParse(deps.interfaces);
   if (parsed !== undefined && !parsed.success) {
     return {
@@ -559,8 +629,15 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
 
   let checked: PrecheckResult;
   try {
-    checked = await deps.prechecker.check(input.code);
+    throwIfAborted(deps.signal);
+    const precheckPromise = deps.prechecker.check(
+      input.code,
+      deps.signal === undefined ? undefined : { signal: deps.signal },
+    );
+    checked = await raceWithAbort(precheckPromise, deps.signal);
+    throwIfAborted(deps.signal);
   } catch (error) {
+    if (deps.signal?.aborted === true) throw checkAbortError();
     if (isSandboxError(error)) {
       return {
         status: 'internal-error',
@@ -592,13 +669,23 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
 
   let result: RunResult;
   try {
+    throwIfAborted(deps.signal);
     // M1c 资产通道：会话里登记的草模文档 + 宿主颜色候选（调用方每次 run 缓存一次）随输入透传。
     // 没有文档时不发 assets，child 输入与协议 v1 的既有形状一致。
     const documents = input.massingDocuments ?? [];
     const assets: RunInput['assets'] | undefined =
       documents.length === 0 ? undefined : { documents, colorCandidates: deps.massingColorCandidates?.() ?? [] };
-    result = await deps.runCode({ code: input.code, seed: input.seed, ...(assets === undefined ? {} : { assets }) });
+    const runInput: RunInput = {
+      code: input.code,
+      seed: input.seed,
+      ...(assets === undefined ? {} : { assets }),
+    };
+    const runPromise =
+      deps.signal === undefined ? deps.runCode(runInput) : deps.runCode(runInput, { signal: deps.signal });
+    result = await raceWithAbort(runPromise, deps.signal);
+    throwIfAborted(deps.signal);
   } catch (error) {
+    if (deps.signal?.aborted === true) throw checkAbortError();
     if (isSandboxError(error)) {
       return {
         status: 'internal-error',
@@ -628,67 +715,164 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
   }
 
   const grid = readArchive(deps.registry.table, result.archive).grid;
-  const interfaces = parsed === undefined ? undefined : diagnoseInterfaces(grid, deps.registry, parsed.data);
-  const measures = measureAll(grid, deps.registry);
+  let interfaces: readonly InterfaceResult[] | undefined;
+  let interfaceLines: readonly string[] = [];
+  if (parsed !== undefined) {
+    try {
+      interfaces = diagnoseInterfaces(grid, deps.registry, parsed.data);
+      interfaceLines = formatInterfaces(interfaces);
+    } catch (error) {
+      interfaceLines = [`执行成功，但接口分析不可用：${errorReason(error)}`];
+    }
+  }
+  let measures: MeasureInput | undefined;
+  let measureError: string | null = null;
+  let measuresText: string;
+  try {
+    measures = measureAll(grid, deps.registry);
+    measuresText = formatMeasures(measures);
+  } catch (error) {
+    measures = undefined;
+    measureError = errorReason(error);
+    measuresText = `执行成功，但测量/分析不可用：${measureError}`;
+  }
+  // 质量事实独立降级：失败只多一行提示，不改变 measurement-error / gates-error 语义或 gates 判定。
+  if (measures !== undefined) {
+    let quality: MeasureQuality | undefined;
+    try {
+      const facts = measureQualityFacts(grid, deps.registry);
+      if (facts !== undefined) quality = { facts };
+    } catch (error) {
+      quality = { unavailable: errorReason(error) };
+    }
+    if (quality !== undefined) {
+      const withQuality: MeasureInput = { ...measures, quality };
+      try {
+        measuresText = formatMeasures(withQuality);
+        measures = withQuality;
+      } catch (error) {
+        // 质量摘要格式化异常同样只降级质量提示，保留原始测量文本。
+        const unavailable: MeasureInput = { ...measures, quality: { unavailable: errorReason(error) } };
+        try {
+          measuresText = formatMeasures(unavailable);
+          measures = unavailable;
+        } catch {
+          // 原始 measures 与 measuresText 保留。
+        }
+      }
+    }
+  }
   const gateConfig = deps.gates;
   let gates: GateOutcome | undefined;
   let gateLines: readonly string[] = [];
+  let gateError: string | null = null;
   if (gateConfig !== undefined) {
-    gates = evaluateGates(gateConfig, {
-      grid,
-      calls: measures.calls,
-      symmetry: measures.symmetry,
-      reach: measures.reach,
-      reachTargets: measures.reachTargets,
-      registry: deps.registry,
-    });
-    gateLines = gatesLines(gateConfig, gates, configuredGateCount(gateConfig));
+    if (measures === undefined) {
+      gateLines = [`执行成功，但门槛判定不可用：${measureError ?? '测量/分析不可用'}`];
+    } else {
+      try {
+        gates = evaluateGates(gateConfig, {
+          qualityFacts: measures.quality !== undefined && 'facts' in measures.quality ? measures.quality.facts : null,
+          grid,
+          calls: measures.calls,
+          symmetry: measures.symmetry,
+          reach: measures.reach,
+          reachTargets: measures.reachTargets,
+          registry: deps.registry,
+        });
+        gateLines = gatesLines(gateConfig, gates, configuredGateCount(gateConfig));
+      } catch (error) {
+        gates = undefined;
+        gateError = errorReason(error);
+        gateLines = [`执行成功，但门槛判定不可用：${gateError}`];
+      }
+    }
   }
+  // 只请求一次本版报告。即使显式指定主表，宿主仍需写出证据并可返回家具专项。
+  let feedback: ArchiveFeedback | undefined;
+  try {
+    feedback = deps.onCheckArchive?.(result.archive) ?? undefined;
+  } catch {
+    // 宿主自行记录影子自证失败，不中断当前检查。
+  }
+  throwIfAborted(deps.signal);
+  // 主表与家具专项独立降级，只有实际需要回退时才提取对象，成功的结果在本轮共享。
+  let objects: ReturnType<typeof extractAsBuiltObjects> | undefined;
+  const asBuilt = () => (objects ??= extractAsBuiltObjects(grid, deps.registry));
   let conformance: DiffReport | undefined;
   let conformanceLines: readonly string[] = [];
   let furnitureLines: readonly string[] = [];
-  const canonicalReport = deps.conformanceReport;
-  if (canonicalReport !== undefined) {
-    conformance = canonicalReport;
-    conformanceLines = [formatConformanceSummary(canonicalReport)];
-  } else if (deps.expectedObjects !== undefined && deps.expectedObjects.length > 0) {
+  const canonicalReport = deps.conformanceReport ?? feedback?.report ?? null;
+  const expected = deps.expectedObjects ?? [];
+  if (canonicalReport !== null || expected.length > 0) {
     try {
-      conformance = diffObjects(deps.expectedObjects, extractAsBuiltObjects(grid, deps.registry));
-      conformanceLines = [formatConformanceSummary(conformance)];
+      const report = canonicalReport ?? diffObjects(expected, asBuilt());
+      conformanceLines = [formatConformanceSummary(report)];
+      conformance = report;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      conformanceLines = [`一致性检查不可用：${message.replace(/\s*\n\s*/g, ' ')}`];
+      conformanceLines = [`一致性检查不可用：${errorReason(error)}`];
     }
   }
   // 家具核对与一致性同口径：report-only，异常只降级为一行提示，不改变 check 状态。
-  if (deps.expectedFurniture !== undefined && deps.expectedFurniture.length > 0) {
+  const expectedFurniture = deps.expectedFurniture ?? [];
+  if ((feedback?.furnitureItems?.length ?? expectedFurniture.length) > 0) {
     try {
-      const items = diffFurnitureObjects(deps.expectedFurniture, extractAsBuiltObjects(grid, deps.registry));
+      const items = feedback?.furnitureItems ?? diffFurnitureObjects(expectedFurniture, asBuilt(), deps.registry.table);
       furnitureLines = [formatFurnitureCheck(items)];
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      furnitureLines = [`家具核对不可用：${message.replace(/\s*\n\s*/g, ' ')}`];
+      furnitureLines = [`家具核对不可用：${errorReason(error)}`];
     }
   }
-  // 包络来源 lint：只加模型可见 warning，不并入 gates / measures / submit；顺序在门槛与一致性之后、测量之前。
-  const provenanceLines = envelopeProvenanceWarnings(measures.calls);
-  // 影子自证是 report-only：回调异常必须吞掉，不能改变 check 状态或文本。
-  try {
-    deps.onCheckArchive?.(result.archive);
-  } catch {
-    // 影子失败只由宿主日志记录；check_code 继续成功。
+  // 骨架通过后仍可能存在方案偏差，避免同时告诉施工模型直接提交与修正阻断。
+  const warnings = [...(feedback?.routeWarnings ?? []), ...(feedback?.materialWarnings ?? [])];
+  if (gates?.passed && (conformance || furnitureLines.length || warnings.length)) {
+    const issues = conformance?.items.filter((i) => i.severity === 'hard' && i.status !== 'pass') ?? [];
+    const advice =
+      issues.length > 0 || warnings.length > 0
+        ? '先修正下方方案偏差。若是追加装饰导致墙、板或洞口识别变化，撤回相应改动，保留已核准的初稿结构。'
+        : '逐项核对家具、动线和室外细节，按确认方案完成后看图并 submit。不要重复修改已通过的构件。';
+    gateLines = [...gateLines.slice(0, 1), advice];
   }
+  // 包络来源 lint：只加模型可见 warning，不并入 gates / measures / submit；顺序在门槛与一致性之后、测量之前。
+  let provenanceLines: readonly string[];
+  try {
+    provenanceLines = envelopeProvenanceWarnings(measures?.calls ?? grid.calls());
+  } catch (error) {
+    provenanceLines = [`执行成功，但包络来源检查不可用：${errorReason(error)}`];
+  }
+  let elevation: Elevation | undefined;
+  let placementWarning: string | undefined;
+  if (deps.inspectAssembly) {
+    try {
+      const risks = placementHint(measurePlacementRisks(grid));
+      if (risks) placementWarning = risks;
+      if (risks) provenanceLines = [...provenanceLines, '空地试放风险，按最终格检查。优先修复。\n' + risks];
+      const hint = assemblyGapHint(grid);
+      if (hint) provenanceLines = [...provenanceLines, hint];
+      provenanceLines = [...provenanceLines, ...joineryHints(grid)];
+    } catch (error) {
+      provenanceLines = [...provenanceLines, '上下构件连接检查不可用。' + errorReason(error)];
+    }
+    try {
+      elevation = elevationToReview(measureElevations(grid));
+    } catch (error) {
+      provenanceLines = [...provenanceLines, '立面观察方向不可用。' + errorReason(error)];
+    }
+  }
+  throwIfAborted(deps.signal);
+  // 测量 / 门槛异常仍是可审计的执行结果（run / archive / 文本保留），但不能当成功检查通过 submit。
+  const status: CheckStatus = measureError !== null ? 'measurement-error' : gateError !== null ? 'gates-error' : 'ok';
   return {
-    status: 'ok',
+    status,
     text: successText(
       input.version,
       grid,
       result.report,
-      measures,
+      measuresText,
       gateLines,
-      conformanceLines,
+      [...conformanceLines, ...warnings],
       furnitureLines,
-      interfaces === undefined ? [] : formatInterfaces(interfaces),
+      interfaceLines,
       provenanceLines,
     ),
     precheck,
@@ -699,6 +883,8 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
     ...(gates === undefined ? {} : { gates }),
     ...(interfaces === undefined ? {} : { interfaces }),
     ...(conformance === undefined ? {} : { conformance }),
+    ...(elevation === undefined ? {} : { elevation }),
+    ...(placementWarning ? { placementWarning } : {}),
     wallMs: deps.clock() - started,
   };
 }

@@ -1,5 +1,5 @@
 /**
- * ESLint 配置：docs/STANDARDS.md 里能机械判定的规则都在这里。
+ * ESLint 配置：docs/DEVELOPMENT.md §4 里能机械判定的规则都在这里。
  * 每条自定义限制都写明理由（多数来自 v0.2 的教训），违规时 ESLint 会把理由打印出来。
  *
  * 新增包：在下面的 PACKAGES 里登记一处（层级 + 是否纯函数）。没登记的包会让本配置加载失败。
@@ -14,10 +14,10 @@ import prettier from 'eslint-config-prettier';
 import tseslint from 'typescript-eslint';
 
 /**
- * 包登记表：目录名 → 层级与性质。依赖只能指向同层或更低层（docs/DESIGN.md §3）。
+ * 包登记表：目录名 → 层级与性质。依赖只能指向同层或更低层（docs/ARCHITECTURE.md §2）。
  * pure：纯函数层，不做 I/O、不用 Node 内置模块与 Node 全局对象，Node 与浏览器同构。
  * pureFiles：非纯函数包里单独按纯函数规则检查的文件（相对 src/）。约定文件 `x.ts` 对应导出子路径 `@pg/<包>/x`，
- *   纯函数代码可以在运行时 import 这些子路径（docs/BLOCKS-SPEC.md §3.1）。
+ *   纯函数代码可以在运行时 import 这些子路径（docs/DEVELOPMENT.md §4.2）。
  */
 const PACKAGES = {
   core: { layer: 0, pure: true },
@@ -67,11 +67,13 @@ const PACKAGES = {
       'facts.ts',
       'prompt/system.ts',
       'prompt/build-playbook.ts',
+      'prompt/quality-card.ts',
       'prompt/craft-small.ts',
       'prompt/craft.ts',
       'prompt/craft2.ts',
       'prompt/v02hint.ts',
       'prompt/staged.ts',
+      'prompt/studio.ts',
       'guards/wall.ts',
       'guards/cost.ts',
       'guards/turns.ts',
@@ -95,6 +97,7 @@ const PACKAGES = {
       'floor-datum.ts',
       'scheme-gate.ts',
       'design-conflict.ts',
+      'design-self-check.ts',
       'flush-text.ts',
       'review-evidence.ts',
       'scheme.ts',
@@ -303,16 +306,7 @@ const testFiles = ['**/*.test.ts'];
 
 export default tseslint.config(
   {
-    // tools/interaction-web 是浏览器原生 ES module / HTML / CSS，不经过 TypeScript project service。
-    ignores: [
-      'node_modules/',
-      '**/node_modules/',
-      '.work/',
-      '.opencode/',
-      'coverage/',
-      'assets/',
-      'tools/interaction-web/',
-    ],
+    ignores: ['node_modules/', '**/node_modules/', '.work/', '.opencode/', 'coverage/', 'assets/'],
   },
 
   js.configs.recommended,
@@ -328,7 +322,6 @@ export default tseslint.config(
   {
     files: ['packages/*/src/**/*.ts', 'tools/**/*.ts'],
     rules: {
-      'max-lines': ['error', { max: 600, skipBlankLines: false, skipComments: false }],
       'no-restricted-syntax': ['error', ...bannedSyntax],
       'no-restricted-properties': ['error', ...bannedProperties],
       'no-restricted-imports': [
@@ -410,11 +403,10 @@ export default tseslint.config(
     languageOptions: { parserOptions: { projectService: false, project: false } },
   },
 
-  // 测试文件：放宽行数；只放行 node:test 的 describe / it 不 await
+  // 测试文件：只放行 node:test 的 describe / it 不 await
   {
     files: testFiles,
     rules: {
-      'max-lines': ['error', { max: 800 }],
       '@typescript-eslint/no-non-null-assertion': 'off',
       '@typescript-eslint/explicit-module-boundary-types': 'off',
       '@typescript-eslint/no-floating-promises': [

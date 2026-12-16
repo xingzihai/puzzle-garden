@@ -42,6 +42,9 @@ export interface TargetContext {
   readonly remainingWallMs?: () => number;
   /** 草模子运行宿主；未接线时 massing 工具回 no-host（§6）。 */
   readonly massing?: MassingToolHost;
+  /** 回放外部取消触发点：工具分发前（尚未检查 signal）与进入工具执行前。 */
+  readonly onToolBeforeCall?: (index: number, callId: string) => void;
+  readonly onToolBeforeExecute?: (index: number, callId: string) => void;
 }
 
 export type TargetFacts = Omit<FactsInput, 'draftVersion' | 'lastCheck' | 'lastViewVersion'>;
@@ -62,11 +65,17 @@ export interface TargetTurn {
 }
 
 export interface TargetSession {
-  /** 顺序分发，校验 JSON/schema，执行窗口限制，记录 tool.call/result 及目标事件。 */
+  /** 目标可在实物可供评审、或反复施工报错时申请推理，预算与窗口仍由 runner 统一控制。 */
+  readonly requestThinking?: () => boolean;
+  /**
+   * 顺序分发，校验 JSON/schema，执行窗口限制，记录 tool.call/result 及目标事件。
+   * `callErrors` 是 runner 预校验 tool_call 结构后按原下标给出的错误（可选，兼容旧目标实现）。
+   */
   readonly runTools: (
     calls: readonly ToolCall[],
     invalidIndices: ReadonlySet<number>,
     context: TargetContext,
+    callErrors?: ReadonlyMap<number, string>,
   ) => Promise<TargetTurn>;
   readonly formatFacts: (facts: TargetFacts) => string;
   /** 只在 submitted=true 时调用；写 delivery 文件与合法目标 delivery 事件。 */

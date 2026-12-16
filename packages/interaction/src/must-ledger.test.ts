@@ -3,12 +3,15 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { compileBuildSpec } from './brief.ts';
-import { exampleScheme } from './example.ts';
+import { exampleRequirements, exampleScheme } from './example.ts';
 import {
+  buildDetailMustEntries,
+  buildForbiddenMustEntries,
   buildMustIdForConstraint,
   buildMustLedger,
   buildRequirementMustEntries,
   extractMustTargets,
+  MustLedger,
 } from './must-ledger.ts';
 import { RequirementGraph } from './requirements.ts';
 import { DesignScheme } from './scheme.ts';
@@ -95,4 +98,62 @@ test('extractMustTargets 只抽取原文数字短语，不补造目标', () => {
   assert.deepEqual(extractMustTargets('就座共 10 座，南北各 5 座（5+5）。'), ['10 座', '5 座', '5+5']);
   assert.deepEqual(extractMustTargets('方块总量不超过 20000 方块。'), ['20000 方块']);
   assert.deepEqual(extractMustTargets('没有数字的审美要求。'), []);
+});
+
+test('MustLedger.forbidden：禁项独立子集可追踪，不改变 entries / counts.total', () => {
+  const ledger = buildMustLedger(RUN7);
+  assert.deepEqual(
+    ledger.forbidden.map((entry) => entry.id),
+    [
+      'constraint-con-no-partition',
+      'constraint-con-no-outdoor-zone',
+      'constraint-con-no-sign-ticket-frame',
+      'constraint-con-counter-no-service',
+    ],
+  );
+  assert.equal(
+    ledger.forbidden.every(
+      (entry) => entry.check === 'forbidden' && entry.source === 'constraint' && entry.status === 'unverified',
+    ),
+    true,
+  );
+  assert.equal(
+    ledger.entries.some((entry) => entry.check === 'forbidden'),
+    false,
+  );
+  assert.equal(ledger.entries.length, 41);
+  assert.equal(ledger.counts.total, 41);
+  assert.deepEqual(
+    buildForbiddenMustEntries(RUN7).map((entry) => entry.id),
+    ledger.forbidden.map((entry) => entry.id),
+  );
+});
+
+test('MustLedger detail-*：提供 scheme 时与 BuildSpec.musts 同序同 id，旧账本仍兼容', () => {
+  const scheme = exampleScheme();
+  const requirements = exampleRequirements();
+  const spec = compileBuildSpec(scheme, requirements);
+  const ledger = buildMustLedger(requirements, scheme);
+  assert.deepEqual(
+    ledger.entries.map((entry) => [entry.id, entry.text]),
+    spec.musts.map((must) => [must.id, must.text]),
+  );
+  assert.equal(ledger.counts.detail, 2);
+  assert.equal(ledger.counts.total, spec.musts.length);
+  assert.deepEqual(
+    buildDetailMustEntries(scheme).map((entry) => entry.sourceId),
+    ['d-eave', 'd-threshold'],
+  );
+  assert.ok(ledger.entries.some((entry) => entry.id === 'detail-d-eave' && entry.source === 'detail'));
+
+  // 旧序列化账本没有 forbidden / counts.detail 字段，仍可解析并按空 / 0 处理。
+  const legacy = MustLedger.parse({
+    version: 1,
+    requirementsGraphId: 'req-legacy',
+    requirementsRevision: 1,
+    entries: ledger.entries.slice(0, 1),
+    counts: { requirements: 1, constraints: 0, total: 1, met: 0, notMet: 0, unverified: 1, waived: 0 },
+  });
+  assert.deepEqual(legacy.forbidden, []);
+  assert.equal(legacy.counts.detail, 0);
 });

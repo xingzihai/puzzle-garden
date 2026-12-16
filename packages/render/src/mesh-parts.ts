@@ -28,9 +28,11 @@ export const PAINT = {
   chest: 18,
   /** 原木 / 木柱等轴向方块：盒子和 cube 相同，仅顶/底端面按轴提亮或压暗（无纹理近似）。 */
   axis_cube: 19,
+  lantern: 20,
 } as const;
 
-export type LegacyBox = readonly [number, number, number, number, number, number];
+/** 格内半开盒子，单位 1/16 格。局部配色只影响这一件，未指定时沿用方块本身的材质。 */
+export type LegacyBox = readonly [number, number, number, number, number, number, (readonly [number, number, number])?];
 export type LegacyParams = readonly [number, number, number, number];
 
 /** 柱子 + 臂的连接判断集合（RENDER-SPEC §6.2）。 */
@@ -122,8 +124,78 @@ function buttonBoxes(params: LegacyParams): readonly LegacyBox[] {
   return [[13, 5, 5, 16, 11, 11]];
 }
 
+function lanternBoxes(hanging: boolean): readonly LegacyBox[] {
+  // 座灯底座落地，吊灯提环与上一格的梁底相接。金属件不参与灯芯的自发光。
+  const y = hanging ? 3 : 0;
+  const iron = [74, 65, 60] as const;
+  const lip = [126, 91, 57] as const;
+  return [
+    [4, y, 4, 12, y + 1, 12, iron],
+    [5, y + 1, 5, 11, y + 8, 11],
+    [4, y + 1, 4, 6, y + 8, 6, lip],
+    [4, y + 1, 10, 6, y + 8, 12, lip],
+    [10, y + 1, 4, 12, y + 8, 6, lip],
+    [10, y + 1, 10, 12, y + 8, 12, lip],
+    [4, y + 8, 4, 12, y + 9, 12, iron],
+    [5, y + 9, 5, 11, y + 10, 11, lip],
+    [6, y + 10, 7, 7, y + 12, 9, iron],
+    [9, y + 10, 7, 10, y + 12, 9, iron],
+    [6, y + 12, 7, 10, y + 13, 9, iron],
+  ];
+}
+
 function plantBoxes(params: LegacyParams): readonly LegacyBox[] {
   const height = params[0] <= 0 ? 12 : params[0];
+  if (params[1] === 3) {
+    // 麦苗从两格像素高开始生长，成熟时穗子分层露出，不把相邻麦田连成实体墙。
+    const stem = height < 14 ? ([113, 151, 50] as const) : ([190, 148, 56] as const);
+    const boxes: LegacyBox[] = [];
+    for (const [x, z, drop] of [
+      [2, 3, 2],
+      [8, 2, 1],
+      [12, 6, 3],
+      [4, 10, 0],
+      [10, 12, 2],
+    ] as const) {
+      const h = Math.max(1, height - drop);
+      boxes.push([x, 0, z, x + 1, h, z + 1, stem]);
+      if (height >= 14) boxes.push([x, h - 5, z, x + 2, h, z + 2, [238, 192, 79]]);
+    }
+    return boxes;
+  }
+  if (params[1] === 4) {
+    const boxes: LegacyBox[] = [
+      [5, 0, 5, 11, 5, 11, [160, 74, 49]],
+      [4, 5, 4, 12, 6, 12, [194, 104, 70]],
+      [5, 6, 5, 11, 7, 11, [87, 58, 41]],
+      [7, 7, 7, 9, 12, 9, [86, 131, 51]],
+      [4, 9, 6, 7, 11, 9, [119, 153, 68]],
+      [9, 8, 7, 12, 10, 10, [84, 127, 49]],
+    ];
+    if (params[2] === 1) boxes.push([5, 12, 5, 11, 15, 11], [7, 15, 7, 9, 16, 9, [243, 185, 70]]);
+    return boxes;
+  }
+  if (params[1] === 1) {
+    // 草叶不对称错开，保留叶间的视线与透光空隙。
+    return [
+      [4, 0, 4, 6, Math.ceil(height * 0.68), 6, [99, 147, 62]],
+      [7, 0, 7, 9, height, 9],
+      [10, 0, 3, 12, Math.ceil(height * 0.55), 5, [128, 166, 79]],
+      [10, 0, 10, 13, Math.ceil(height * 0.79), 12, [107, 150, 62]],
+      [4, 0, 10, 6, Math.ceil(height * 0.43), 13],
+    ];
+  }
+  if (params[1] === 2) {
+    return [
+      [7, 0, 7, 9, 8, 9, [71, 117, 44]],
+      [4, 3, 6, 7, 5, 9, [114, 156, 63]],
+      [9, 5, 7, 12, 7, 10, [85, 139, 52]],
+      [4, 8, 6, 12, 11, 10],
+      [6, 8, 4, 10, 11, 6],
+      [6, 8, 10, 10, 11, 12],
+      [7, 11, 7, 9, 12, 9, [244, 188, 66]],
+    ];
+  }
   return [
     [7, 0, 0, 9, height, 16],
     [0, 0, 7, 16, height, 9],
@@ -227,6 +299,8 @@ export function legacyBoxes(
       return buttonBoxes(params);
     case PAINT.plant:
       return plantBoxes(params);
+    case PAINT.lantern:
+      return lanternBoxes(params[0] === 1);
     case PAINT.sign:
       return signBoxes(params);
     case PAINT.chest:

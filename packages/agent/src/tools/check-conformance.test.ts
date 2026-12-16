@@ -6,7 +6,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import type { ExpectedObject } from '@pg/analysis/object-diff';
+import { extractAsBuiltObjects } from '@pg/analysis/as-built';
+import { diffFurnitureObjects, diffObjects } from '@pg/analysis/object-diff';
+import type { ExpectedFurniture, ExpectedObject } from '@pg/analysis/object-diff';
 import { loadRegistry } from '@pg/blocks/load';
 import { writeArchive } from '@pg/core/archive';
 import { hashGrid } from '@pg/core/hash';
@@ -85,7 +87,87 @@ function depsOf(build: Built, expected?: readonly ExpectedObject[]): CheckDeps {
   };
 }
 
+function bench(id: string): ExpectedFurniture {
+  return {
+    kind: 'furniture',
+    id: `furniture:${id}`,
+    furnitureKind: 'bench',
+    materialBlock: 'oak_planks',
+    seatCapacity: 2,
+    bounds: { min: [0, 2, 0], max: [2, 3, 1] },
+    unverifiedReason: null,
+  };
+}
+
 describe('checkCode 逐对象一致性（仅报告）', () => {
+  it('先用本次存档回调的报告与家具明细，不重复展示对象图推断结果，不把报告变成提交门槛', async () => {
+    const build = builtSolid();
+    const actual = extractAsBuiltObjects(build.grid, registry);
+    const report = diffObjects(expectedObjects(6), actual);
+    const furnitureItems = diffFurnitureObjects([bench('entry')], actual);
+    const archives: Uint8Array[] = [];
+    const result = await checkCode(
+      { code: 'x', version: 4, seed: 0 },
+      {
+        ...depsOf(build, expectedObjects()),
+        expectedFurniture: [bench('fallback')],
+        gates: { forbidApis: ['set'] },
+        onCheckArchive: (archive) => {
+          archives.push(archive);
+          return { report, furnitureItems };
+        },
+      },
+    );
+    assert.deepEqual(archives, [build.archive]);
+    assert.equal(result.status, 'ok');
+    assert.equal(result.gates?.passed, true);
+    assert.equal(result.conformance, report);
+    assert.match(result.text, /- FAIL wall:f1/);
+    assert.match(result.text, /- MISSING furniture entry/);
+    assert.doesNotMatch(result.text, /- PASS wall:f1|furniture fallback/);
+  });
+
+  it('显式报告优先，仍执行存档回调一次，未单独传期望时也能展示宿主家具明细', async () => {
+    const build = builtSolid();
+    const report = diffObjects(expectedObjects(), extractAsBuiltObjects(build.grid, registry));
+    let calls = 0;
+    const result = await checkCode(
+      { code: 'x', version: 4, seed: 0 },
+      {
+        ...depsOf(build),
+        conformanceReport: report,
+        onCheckArchive: () => {
+          calls += 1;
+          return { report: diffObjects([], []), furnitureItems: diffFurnitureObjects([bench('entry')], []) };
+        },
+      },
+    );
+    assert.equal(calls, 1);
+    assert.equal(result.conformance, report);
+    assert.match(result.text, /- PASS wall:f1/);
+    assert.match(result.text, /- MISSING furniture entry/);
+  });
+
+  it('空报告、旧版无返回值回调或回调失败时保留对象与家具回退，不沿用上一版结果', async () => {
+    const build = builtSolid();
+    const deps = { ...depsOf(build, expectedObjects()), expectedFurniture: [bench('fallback')] };
+    const input = { code: 'x', version: 4, seed: 0 };
+    const fallback = await checkCode(input, deps);
+    assert.match(fallback.text, /- MISSING furniture fallback/);
+    for (const onCheckArchive of [
+      () => ({ report: null }),
+      () => undefined,
+      () => {
+        throw new Error('存档核对失败');
+      },
+    ]) {
+      const result = await checkCode(input, { ...deps, onCheckArchive });
+      assert.equal(result.status, 'ok');
+      assert.equal(result.text, fallback.text);
+      assert.deepEqual(result.conformance, fallback.conformance);
+    }
+  });
+
   it('匹配存档：blocking 0、wall/slab PASS，摘要位于首行与测量之间', async () => {
     const build = builtSolid();
     const result = await checkCode({ code: 'x', version: 4, seed: 0 }, depsOf(build, expectedObjects()));

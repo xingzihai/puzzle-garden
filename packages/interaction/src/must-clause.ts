@@ -160,6 +160,17 @@ export const MustClauseHardFailAttribution = z.strictObject({
 });
 export type MustClauseHardFailAttribution = z.infer<typeof MustClauseHardFailAttribution>;
 
+/** 禁项在证据里的追踪条目：absence 只能保持 unverified 或被检查反证为 violated，永不写 met。 */
+export const MustClauseForbiddenEvidence = z.strictObject({
+  id: Identifier,
+  text: Text,
+  source: z.string().min(1).max(32).nullable().optional(),
+  status: z.enum(['unverified', 'violated']),
+  checkIds: z.array(z.string().min(1).max(160)).max(20).readonly(),
+  reason: z.string().min(1).max(400),
+});
+export type MustClauseForbiddenEvidence = z.infer<typeof MustClauseForbiddenEvidence>;
+
 export const MustClauseEvaluationSummary = z.strictObject({
   musts: z.int().nonnegative(),
   met: z.int().nonnegative(),
@@ -177,6 +188,8 @@ export const MustClauseEvaluationSummary = z.strictObject({
   globalBlockers: z.array(z.string().min(1).max(160)).max(100).default([]),
   /** 旧证据文件没有该字段；默认空数组，语义为“无显式归因记录”。 */
   attributedHardFails: z.array(MustClauseHardFailAttribution).max(100).default([]),
+  /** 结构化禁项追踪；旧证据 / 旧生产者缺省，评审会从 clauses / hard fail 保守反查。 */
+  forbidden: z.array(MustClauseForbiddenEvidence).max(100).readonly().optional(),
 });
 export type MustClauseEvaluationSummary = z.infer<typeof MustClauseEvaluationSummary>;
 

@@ -19,6 +19,33 @@ import type { GateConfig, GateInput } from './gates.ts';
 
 const registry = loadRegistry();
 
+it('场地和方块预算按最终实体判定，诊断定位越界来源，含挑檐和铺装，不计空气', () => {
+  const cfg = gatesSchema.parse({ siteXZ: { x: [-2, 3], z: [0, 4] }, maxBlocks: 2 });
+  assert.equal(configuredGateCount(cfg), 2);
+  const grid = gridOf([
+    [-2, 1, 0, 'stone', 'walls'],
+    [2, 20, 3, 'stone', 'roof'],
+    [3, 1, 0, 'air', 'opening'],
+  ]);
+  assert.equal(evaluateGates(cfg, inputOf(grid)).passed, true);
+  const call = grid.defineCall('paving', 7, {});
+  for (const [x, z] of [
+    [3, 0],
+    [-3, 0],
+    [1, 4],
+    [2, -1],
+  ] as const)
+    grid.set(x, 0, z, parseState(registry.table, 'stone'), 0, call);
+  const outcome = evaluateGates(cfg, inputOf(grid));
+  assert.equal(outcome.passed, false);
+  assert.match(outcome.failed[0] ?? '', /场地越界：4 格.*来源 paving#/);
+  assert.match(outcome.failed[1] ?? '', /实测 6 格.*至少减少 4 格/);
+  assert.equal(evaluateGates({}, inputOf(grid)).passed, true);
+  for (const bad of [{ siteXZ: { x: [3, 3], z: [0, 1] } }, { siteXZ: { x: [-1.5, 1], z: [1, 2] } }, { maxBlocks: 0 }]) {
+    assert.equal(gatesSchema.safeParse(bad).success, false);
+  }
+});
+
 it('来源区域检查存活格与顶面，不允许象征调用、覆盖遮蔽或空区域', () => {
   const cfg = gatesSchema.parse({
     sourceRegions: [
@@ -605,4 +632,62 @@ describe('gatesSchema', () => {
     assert.equal(gatesSchema.safeParse({ reachInsideWalls: { ratio: 0.5 } }).success, false);
     assert.equal(gatesSchema.safeParse({ reachInsideWalls: undefined }).success, true);
   });
+});
+
+it('extent 全作品限高与纵横宽度含零散边饰，主体下限剔除地面、流体、离散格', () => {
+  const grid = gridOf([
+    [-5, 12, 2, 'stone', 'set'],
+    [-4, 12, 2, 'stone', 'set'],
+    [-4, 13, 2, 'stone', 'set'],
+    [-3, 12, 2, 'water', 'set'],
+    [13, 15, 2, 'stone', 'set'],
+    [0, 0, 5, 'stone', 'paving'],
+  ]);
+  const good = { minBodyHeight: 2, minBodySpan: 2, minY: 0, maxY: 15, maxHeight: 16, maxX: 19, maxZ: 4 };
+  assert.equal(evaluateGates({ extent: good }, inputOf(grid)).passed, true);
+  assert.equal(configuredGateCount({ extent: good }), 1);
+  for (const bad of [
+    { maxX: 18 },
+    { maxHeight: 15 },
+    { maxZ: 3 },
+    { minY: 1 },
+    { maxY: 14 },
+    { minBodyHeight: 3 },
+    { minBodySpan: 3 },
+  ]) {
+    assert.equal(evaluateGates({ extent: bad }, inputOf(grid)).passed, false);
+  }
+  assert.equal(evaluateGates({ extent: good }, inputOf(grid, { qualityFacts: null })).passed, false);
+  assert.equal(gatesSchema.safeParse({ extent: { minY: 5, maxY: 4 } }).success, false);
+  assert.equal(gatesSchema.safeParse({ extent: { maxX: 0 } }).success, false);
+});
+
+it('按灯笼的实际 hanging 状态核对上下方，侧面贴墙不能代替承托', () => {
+  const grid = gridOf([
+    [0, 3, 0, 'lantern', 'set'],
+    [1, 3, 0, 'stone', 'set'],
+    [2, 4, 0, 'lantern[hanging=true]', 'set'],
+    [2, 5, 0, 'stone', 'set'],
+  ]);
+  const config = { lanternSupport: true };
+  assert.equal(configuredGateCount(config), 1);
+  assert.match(evaluateGates(config, inputOf(grid)).failed[0] ?? '', /1 处.*下方/);
+  assert.ok(evaluateGates({}, inputOf(grid)).passed);
+  grid.set(0, 2, 0, parseState(registry.table, 'stone'), 0, grid.defineCall('set', 1, {}));
+  assert.ok(evaluateGates(config, inputOf(grid)).passed);
+});
+
+it('花盆下无支承或为流体时可选择拦截，独立于灯笼检查', () => {
+  const grid = gridOf([
+    [0, 2, 0, 'potted_allium', 'set'],
+    [1, 2, 0, 'stone', 'set'],
+    [2, 2, 0, 'flower_pot', 'set'],
+    [2, 1, 0, 'water', 'set'],
+  ]);
+  assert.ok(evaluateGates({ lanternSupport: true }, inputOf(grid)).passed);
+  const cfg = gatesSchema.parse({ potSupport: true });
+  assert.equal(configuredGateCount(cfg), 1);
+  assert.match(evaluateGates(cfg, inputOf(grid)).failed[0] ?? '', /2 处.*air.*water/);
+  for (const x of [0, 2]) grid.set(x, 1, 0, parseState(registry.table, 'stone'), 0, grid.defineCall('set', 1, {}));
+  assert.ok(evaluateGates(cfg, inputOf(grid)).passed);
 });

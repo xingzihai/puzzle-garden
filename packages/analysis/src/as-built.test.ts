@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 提取器按结构 / 洞口 / 水平面 / 家具 / unknown 分组回归。 */
+/* 提取器按结构 / 洞口 / 水平面 / 家具 / unknown 分组回归。 */
 /**
  * CONF-NEXT-02C：通用 as-built 对象图提取器的小网格单测。
  *
@@ -8,7 +8,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { extractAsBuiltObjects } from './as-built.ts';
+import { parseState } from '@pg/core/block-state';
+
+import { extractAsBuiltObjects, measureFloorRugs } from './as-built.ts';
 import type { FurnitureObject, OpeningObject, WallObject } from './as-built.ts';
 import { box, gridOf, registry } from './fixtures.test.ts';
 import { diffFurnitureObjects } from './object-diff.ts';
@@ -102,6 +104,49 @@ function assertCoverage(graph: ReturnType<typeof extractAsBuiltObjects>): void {
 }
 
 describe('extractAsBuiltObjects', () => {
+  it('高窗抵墙顶时保留窗台下的实墙，不把石砖和木板算作落地玻璃', () => {
+    const hole: Bounds = { min: [1, 3, 4], max: [2, 5, 7] };
+    const grid = gridOf([...house(1, 9, 1, 9, 4, 5, hole), ...box(1, 3, 4, 1, 4, 6, 'glass')]);
+    for (let z = 4; z <= 6; z += 1) grid.set(1, 2, z, parseState(registry.table, 'oak_planks'), 0, 0);
+    const graph = extractAsBuiltObjects(grid, registry);
+    const openings = openingsOf(graph);
+    assert.equal(openings.length, 1);
+    const [window] = openings;
+    assert.ok(window);
+    assert.deepEqual(window.bounds, hole);
+    assert.equal(window.opening.sillY, 3);
+    assert.equal(window.opening.heightCells, 2);
+    assert.deepEqual(window.materials, [{ block: 'glass', cells: 6 }]);
+    const wall = graph.objects.find((object) => object.id === window.host);
+    assert.equal(wall?.kind, 'wall');
+    assert.ok(wall.materials.some((entry) => entry.block === 'oak_planks' && entry.cells === 3));
+    assertCoverage(graph);
+  });
+
+  it('凸出门框不能充当外墙、产生第二个洞口或吞并室外铺地，实体仍计入覆盖', () => {
+    const hole: Bounds = { min: [4, 1, 1], max: [6, 3, 2] };
+    const grid = gridOf([...house(1, 8, 1, 7, 4, 5, hole), ...box(4, 0, 0, 5, 0, 0, 'polished_andesite')]);
+    const call = grid.defineCall('opening', 6, { kind: 'door', frame: { material: 'oak_planks' } });
+    const plank = parseState(registry.table, 'oak_planks');
+    for (let x = 3; x <= 6; x += 1) {
+      for (let y = 1; y <= 3; y += 1) {
+        if (x === 3 || x === 6 || y === 3) grid.set(x, y, 0, plank, 0, call);
+      }
+    }
+    const graph = extractAsBuiltObjects(grid, registry);
+    assert.equal(graph.summary.objectCounts.wall, 4);
+    assert.deepEqual(
+      openingsOf(graph).map((opening) => opening.bounds),
+      [hole],
+    );
+    assert.deepEqual(graph.objects.find((object) => object.kind === 'slab')?.bounds, {
+      min: [1, 0, 1],
+      max: [9, 1, 8],
+    });
+    assert.equal(graph.coverage.unknownCells, 8);
+    assertCoverage(graph);
+  });
+
   it('四面墙 + 楼板 + 平屋面：wall/slab/roof 存在且 bounds 半开', () => {
     const graph = extractAsBuiltObjects(gridOf(house(1, 4, 1, 3, 3, 4)), registry);
     assert.deepEqual(graph.summary.objectCounts, {
@@ -131,6 +176,20 @@ describe('extractAsBuiltObjects', () => {
     assert.ok(slab !== undefined);
     assert.deepEqual(slab.bounds, { min: [1, 0, 1], max: [5, 1, 4] });
     assert.equal(slab.support?.state, 'grounded');
+    assertCoverage(graph);
+  });
+
+  it('两格厚墙的内角归入墙面，底板保持原高和面积', () => {
+    const graph = extractAsBuiltObjects(
+      gridOf([...house(1, 11, 1, 9, 4, 5), ...wallShell(2, 10, 2, 8, 1, 4, 'stone_bricks')]),
+      registry,
+    );
+    const slab = graph.objects.find((object) => object.kind === 'slab');
+    assert.ok(slab);
+    assert.equal(slab.cells, 99);
+    assert.deepEqual(slab.bounds, { min: [1, 0, 1], max: [12, 1, 10] });
+    assert.deepEqual(slab.materials, [{ block: 'polished_andesite', cells: 99 }]);
+    assert.equal(graph.summary.unknownCells, 0);
     assertCoverage(graph);
   });
 
@@ -169,6 +228,32 @@ describe('extractAsBuiltObjects', () => {
     assert.equal(north.wall.heightCells, 3);
     assert.deepEqual(north.bounds, { min: [1, 1, 1], max: [4, 4, 2] });
     assertCoverage(graph);
+  });
+
+  it('外侧檐饰不会截断同一笔砌到顶的墙，压顶行仍可作为横梁支座', () => {
+    const grid = gridOf([
+      ...box(1, 0, 1, 10, 0, 10, 'polished_andesite'),
+      ...wallShell(0, 11, 0, 11, 4, 4, 'deepslate_tile_stairs'),
+      ...box(0, 5, 0, 11, 5, 11, 'deepslate_tiles'),
+      ...box(5, 4, 2, 5, 4, 9, 'dark_oak_log[axis=z]'),
+    ]);
+    const walls = grid.defineCall('walls', 1, {});
+    const cap = grid.defineCall('box', 2, {});
+    for (const [x, y, z, block] of wallShell(1, 10, 1, 10, 1, 4, 'stone_bricks')) {
+      grid.set(x, y, z, parseState(registry.table, block), 0, walls);
+    }
+    const graph = extractAsBuiltObjects(grid, registry);
+    assert.equal(northWall(graph).wall.heightCells, 4);
+    assert.equal(graph.summary.objectCounts.slab, 1);
+    assertCoverage(graph);
+    for (const [x, y, z, block] of wallShell(1, 10, 1, 10, 4, 4, 'oak_planks')) {
+      grid.set(x, y, z, parseState(registry.table, block), 0, cap);
+    }
+    const capped = extractAsBuiltObjects(grid, registry);
+    assert.equal(northWall(capped).wall.heightCells, 3);
+    assert.equal(capped.summary.objectCounts.slab, 1);
+    assert.ok(capped.objects.some((object) => object.kind === 'unknown' && object.unknown.overheadSpan === true));
+    assertCoverage(capped);
   });
 
   it('屋面挑檐下的室外草地不算楼板，室内外按墙 footprint 分开', () => {
@@ -558,6 +643,29 @@ describe('CONF-NEXT-02D 边界修补', () => {
     assertCoverage(graph);
   });
 
+  it('长墙面板 + 两个窗洞：gap 边界可用 (u,y) 索引定位，结果与覆盖不变量稳定', () => {
+    const holeAt = (x: number, y: number, z: number): boolean =>
+      z === 1 && y >= 2 && y <= 3 && ((x >= 6 && x <= 7) || (x >= 25 && x <= 26));
+    const cells: CellTuple[] = [
+      ...house(1, 40, 1, 4, 4, 5).filter(([x, y, z]) => !holeAt(x, y, z)),
+      ...box(6, 2, 1, 7, 3, 1, 'glass'),
+      ...box(25, 2, 1, 26, 3, 1, 'glass'),
+    ];
+    const graph = extractAsBuiltObjects(gridOf(cells), registry);
+    const north = northWall(graph);
+    assert.equal(north.wall.lengthCells, 40);
+    assert.equal(north.wall.heightCells, 4);
+    const openings = openingsOf(graph);
+    assert.deepEqual(
+      openings.map((opening) => [opening.bounds.min[0], opening.bounds.max[0], opening.host]),
+      [
+        [6, 8, north.id],
+        [25, 27, north.id],
+      ],
+    );
+    assertCoverage(graph);
+  });
+
   it('support schema：wall 为 {state,supportedBy}，opening 为 unknown，site/unknown 为 null', () => {
     const hole = { min: [2, 2, 1] as const, max: [4, 4, 2] as const };
     const cells: CellTuple[] = [
@@ -658,6 +766,128 @@ describe('通用家具：table / bench / counter / light', () => {
   function furnitureOf(graph: ReturnType<typeof extractAsBuiltObjects>): FurnitureObject[] {
     return graph.objects.filter((object): object is FurnitureObject => object.kind === 'furniture');
   }
+
+  it('悬空单排横梁两端接墙才排除楼板，断开支点、双排平台和低位实体不能标为梁', () => {
+    const measure = (extra: CellTuple[]) => {
+      const graph = extractAsBuiltObjects(gridOf([...house(1, 10, 1, 10, 4, 5), ...extra]), registry);
+      assertCoverage(graph);
+      return {
+        spans: graph.objects.filter((object) => object.kind === 'unknown' && object.unknown.overheadSpan === true),
+        elevated: graph.objects.filter((object) => object.kind === 'slab' && object.slab.topY > 0),
+      };
+    };
+    const span = box(5, 4, 2, 5, 4, 9, 'dark_oak_log[axis=z]');
+    const result = measure([...span, [5, 3, 5, 'lantern[hanging=true]']]);
+    assert.equal(result.elevated.length, 0);
+    assert.deepEqual(
+      result.spans.map((item) => item.cells),
+      [8],
+    );
+    assert.equal(measure(span.slice(1)).spans.length, 0);
+    assert.equal(measure(box(5, 4, 2, 6, 4, 9, 'dark_oak_planks')).spans.length, 0);
+    assert.equal(measure(box(5, 2, 2, 5, 2, 9, 'dark_oak_planks')).spans.length, 0);
+    assert.equal(measure([...span, [5, 3, 5, 'stone_bricks']]).spans.length, 0);
+  });
+
+  it('吊灯须紧贴顶面、连续竖链或有支撑的横梁，断链和悬空木块不能充当支撑', () => {
+    const lights = (extra: CellTuple[]) => {
+      const graph = extractAsBuiltObjects(gridOf([...house(1, 10, 1, 10, 5, 6), ...extra]), registry);
+      assertCoverage(graph);
+      return furnitureOf(graph).filter((object) => object.furniture.subtype === 'light');
+    };
+    const lamp: CellTuple = [5, 3, 5, 'lantern[hanging=true]'];
+    assert.equal(lights([[5, 5, 5, 'lantern[hanging=true]']])[0]?.support?.state, 'supported');
+    assert.equal(lights([lamp, [5, 4, 5, 'chain'], [5, 5, 5, 'chain']]).length, 1);
+    assert.equal(lights([lamp, ...box(2, 4, 5, 9, 4, 5, 'oak_planks')]).length, 1);
+    assert.equal(lights([lamp, [5, 4, 5, 'chain']]).length, 0);
+    assert.equal(lights([lamp, [5, 4, 5, 'oak_planks']]).length, 0);
+    assert.equal(lights([[5, 5, 5, 'lantern']]).length, 0);
+    const [light] = lights([lamp, ...box(2, 4, 5, 9, 4, 5, 'oak_planks')]);
+    assert.ok(light);
+    const expected: ExpectedFurniture = {
+      id: 'hanging',
+      kind: 'furniture',
+      furnitureKind: 'light',
+      bounds: light.bounds,
+      materialBlock: 'lantern[hanging=true]',
+      seatCapacity: null,
+      unverifiedReason: null,
+    };
+    assert.equal(diffFurnitureObjects([expected], [light])[0]?.status, 'pass');
+    const wrong = { ...light, samples: light.samples.map((sample) => ({ ...sample, block: 'lantern' })) };
+    assert.equal(diffFurnitureObjects([expected], [wrong])[0]?.status, 'fail');
+    assert.notEqual(diffFurnitureObjects([expected], [{ ...light, samples: [] }])[0]?.status, 'pass');
+  });
+
+  it('地毯专项证据只取现场完整且有实际楼板承托的矩形，不跨缺口或多色拼接', () => {
+    const rugs = (extra: CellTuple[]) => {
+      const grid = gridOf([...house(1, 10, 1, 10, 4, 5), ...extra]);
+      const graph = extractAsBuiltObjects(grid, registry);
+      assertCoverage(graph);
+      return measureFloorRugs(grid, registry, graph);
+    };
+    const carpet = box(3, 1, 5, 6, 1, 5, 'white_carpet');
+    const [rug] = rugs(carpet);
+    assert.ok(rug);
+    assert.deepEqual(rug.bounds, { min: [3, 1, 5], max: [7, 2, 6] });
+    assert.deepEqual(rug.materials, [{ block: 'white_carpet', cells: 4 }]);
+    assert.equal(rug.furniture.subtype, 'rug');
+    assert.equal(rugs([...carpet, [4, 1, 6, 'white_carpet']]).length, 0);
+    assert.equal(rugs([...carpet, [7, 1, 5, 'gray_carpet']]).length, 0);
+    assert.equal(rugs(box(3, 2, 5, 6, 2, 5, 'white_carpet')).length, 0);
+    assert.equal(rugs(box(3, 1, 5, 6, 1, 5, 'white_wool')).length, 0);
+  });
+
+  it('只从独立单排、完整落地的下半砖计长凳，平台、上半砖和悬空排除', () => {
+    const benches = (extra: CellTuple[]) => {
+      const graph = extractAsBuiltObjects(gridOf([...house(1, 10, 1, 10, 4, 5), ...extra]), registry);
+      assertCoverage(graph);
+      return furnitureOf(graph).filter((object) => object.furniture.subtype === 'bench');
+    };
+    const row = box(3, 1, 5, 6, 1, 5, 'oak_slab');
+    const [bench] = benches(row);
+    assert.ok(bench);
+    const expected: ExpectedFurniture = {
+      id: 'bench',
+      kind: 'furniture',
+      furnitureKind: 'bench',
+      bounds: bench.bounds,
+      materialBlock: 'oak_slab[type=bottom]',
+      seatCapacity: 5,
+      unverifiedReason: null,
+    };
+    assert.equal(diffFurnitureObjects([expected], [bench], registry.table)[0]?.status, 'pass');
+    for (const materialBlock of [
+      'oak_slab[type=top]',
+      'oak_slab[type=invalid]',
+      'birch_slab[type=bottom]',
+      'oak_slab[type=bottom,waterlogged=true]',
+    ]) {
+      assert.equal(
+        diffFurnitureObjects([{ ...expected, materialBlock }], [bench], registry.table)[0]?.status,
+        'fail',
+        materialBlock,
+      );
+    }
+    assert.equal(
+      diffFurnitureObjects([expected], [{ ...bench, samples: bench.samples.slice(1) }], registry.table)[0]?.status,
+      'fail',
+    );
+    const soaked = benches([...row, [4, 1, 5, 'oak_slab[waterlogged=true]']]);
+    assert.equal(diffFurnitureObjects([expected], soaked, registry.table)[0]?.status, 'fail');
+    assert.deepEqual(
+      benches(row).map((object) => object.furniture.seatCapacity),
+      [5],
+    );
+    assert.equal(benches(box(3, 1, 5, 6, 1, 6, 'oak_slab')).length, 0);
+    assert.equal(benches(box(3, 1, 5, 6, 1, 5, 'oak_slab[type=top]')).length, 0);
+    assert.equal(benches(box(3, 2, 5, 6, 2, 5, 'oak_slab')).length, 0);
+    assert.equal(benches([...box(3, 1, 9, 6, 1, 9, 'oak_slab'), [3, 1, 8, 'white_carpet']]).length, 1);
+    assert.equal(benches([...row, [2, 1, 5, 'lantern']]).length, 0);
+    assert.equal(benches([...row, [2, 1, 5, 'chest']]).length, 0);
+    assert.equal(benches([...row, [3, 1, 6, 'oak_planks']]).length, 0);
+    assert.equal(benches([...row, [4, 2, 5, 'oak_planks']]).length, 0);
+  });
 
   it('4×2 桌 + 两条 4×1 凳 + 2×1 台 + 1×1 灯：subtype / seatCapacity / no unknown', () => {
     const graph = extractAsBuiltObjects(gridOf(furnitureRoom()), registry);

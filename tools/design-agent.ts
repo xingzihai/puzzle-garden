@@ -9,27 +9,29 @@
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 import { assertTaskPath } from '@pg/agent/task-body';
 import { ConfigError, loadConfigFromProcess } from '@pg/config';
 import type { Config } from '@pg/config';
-import { compileBuildBrief, lintBrief } from '@pg/interaction/brief';
 import { ConversationError } from '@pg/interaction/conversation';
 import type { ConversationIO } from '@pg/interaction/conversation';
+import { evaluateSchemeWithProgress } from '@pg/interaction/conversation-progress';
 import { exampleRequirements, exampleScheme } from '@pg/interaction/example';
 import { extractRequirements, GenerationError, proposeScheme } from '@pg/interaction/generate';
 import { createIntentHost, proposeIntent } from '@pg/interaction/generate-intent';
-import { compileDesignReport } from '@pg/interaction/report';
-import { SessionTransitionError } from '@pg/interaction/session';
+import { createSession, reduceSession, SessionTransitionError } from '@pg/interaction/session';
 import {
   assertSessionId,
   DEFAULT_SESSION_ROOT,
+  loadSessionForReviewRevalidation,
+  saveSession,
   SessionStoreError,
   sessionDir,
   writeArtifacts,
 } from '@pg/interaction/store';
 import type { ArtifactPaths } from '@pg/interaction/store';
-import type { DesignIntent } from '@pg/interaction/design-intent';
+import type { IntentGenerationResult } from '@pg/interaction/generate-intent';
 import type { DesignScheme, RequirementGraph } from '@pg/interaction/schema';
 import type { ChatClient } from '@pg/llm/client';
 import { createClient } from '@pg/llm/client';
@@ -242,23 +244,44 @@ async function deliver(
   scheme: DesignScheme,
   requirements: RequirementGraph,
   options: DesignAgentOptions,
-  intent?: DesignIntent,
+  generated?: IntentGenerationResult,
 ): Promise<number> {
-  const brief = compileBuildBrief(scheme, requirements);
-  const issues = lintBrief(brief, requirements);
+  // 一次性离线演示也走正式方案门。停在 review，预览和试装配不代替用户确认。
+  const intent = generated?.intent;
+  const understood = reduceSession(createSession(options.sessionId), {
+    kind: 'recordRequirements',
+    graph: requirements,
+  });
+  const proposed = reduceSession(reduceSession(understood, { kind: 'skipClarify' }), {
+    kind: 'proposeDesign',
+    scheme,
+    ...(generated === undefined
+      ? {}
+      : {
+          intent: generated.intent,
+          conflicts: generated.conflicts,
+          datum: generated.facts.datum,
+          datumConflict: generated.facts.datumConflict,
+        }),
+  });
+  const { brief, issues, state } = evaluateSchemeWithProgress(requirements, proposed, scheme, undefined);
   if (issues.length > 0) {
     io.stderr(`构建简报 lint 未通过（${String(issues.length)} 项），不写 artifacts：`);
     for (const issue of issues) io.stderr(`- [${issue.code}] ${issue.message}`);
     return 1;
   }
-  const report = compileDesignReport(scheme, requirements);
-  if (report !== brief.designMarkdown) {
-    io.stderr('内部错误：compileDesignReport 与 compileBuildBrief 生成的 design.md 不一致。');
-    return 1;
+  const storage = { root: options.outDir };
+  const dir = sessionDir(options.sessionId, storage);
+  const existing = await loadSessionForReviewRevalidation(options.sessionId, () => false, storage);
+  if (existing !== null && !isDeepStrictEqual(existing, state)) {
+    throw new DesignAgentArgError(
+      `会话 ${dir} 已有不同记录，已保留原文件。请用 --session 指定新名称或用 --out 指定新目录。`,
+    );
   }
-  const dir = sessionDir(options.sessionId, { root: options.outDir });
   const paths = await writeArtifacts(dir, brief, intent);
+  const sessionPath = await saveSession(state, storage);
   printSummary(io, scheme, requirements, paths);
+  io.stdout(`  - ${sessionPath}（待确认）`);
   return 0;
 }
 
@@ -447,7 +470,7 @@ export async function runDesignAgent(argv: readonly string[], deps: DesignAgentD
         requirements.value,
         createIntentHost(requirements.value, { schemeId: 'scheme-tea' }),
       );
-      return await deliver(io, generated.scheme, requirements.value, options, generated.intent);
+      return await deliver(io, generated.scheme, requirements.value, options, generated);
     }
     return await runLive(io, options, deps);
   } catch (error) {

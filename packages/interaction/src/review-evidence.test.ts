@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- legacy 证据回归与 clause leaf / waiver 状态机共用同一组 fixture，集中对照避免语义漂移。 */
+/* legacy 证据回归与 clause leaf / waiver 状态机共用同一组 fixture，集中对照避免语义漂移。 */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
@@ -41,6 +41,7 @@ function rawEvidence(
     readonly clauseGroups?: readonly unknown[];
     readonly clauseSummary?: Record<string, unknown>;
     readonly clauseCompilerVersion?: string;
+    readonly forbidden?: readonly unknown[];
   } = {},
 ): Record<string, unknown> {
   return {
@@ -64,6 +65,7 @@ function rawEvidence(
       source: 'build-spec',
     },
     musts: options.musts ?? [],
+    ...(options.forbidden === undefined ? {} : { forbidden: options.forbidden }),
     ...(options.clauses === undefined ? {} : { clauses: options.clauses }),
     ...(options.clauseGroups === undefined ? {} : { clauseGroups: options.clauseGroups }),
     ...(options.clauseSummary === undefined ? {} : { clauseSummary: options.clauseSummary }),
@@ -795,6 +797,20 @@ test('clause 证据是 target-bound 实测：verified mapping 不要求 met must
   assert.ok(staleMust);
   assert.equal(staleMust.status, 'unverified');
   assert.deepEqual(staleMust.clauses, []);
+});
+
+test('解析可选 forbidden 字段：旧证据缺省不报错，新证据保留禁项状态', () => {
+  const legacy = evidence({});
+  assert.equal(legacy.forbidden, undefined);
+  const parsed = evidence({
+    forbidden: [{ ruleId: 'constraint-con-no-sign', status: 'violated', reason: '发现售票窗口' }],
+  });
+  const forbidden = parsed.forbidden;
+  assert.ok(forbidden !== undefined);
+  const first = forbidden[0];
+  assert.ok(first !== undefined);
+  assert.equal(first.ruleId, 'constraint-con-no-sign');
+  assert.equal(first.status, 'violated');
 });
 
 test('解析新证据字段：clauses / clauseGroups / clauseSummary / clauseCompilerVersion 与 waiver clauseId 原样保留', () => {

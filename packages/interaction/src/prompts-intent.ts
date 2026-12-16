@@ -1,10 +1,10 @@
-/* eslint-disable max-lines */
 /**
  * DesignIntent 生成提示词：模型只写 12 个顶层字段，3D bounds / 面积 / counts / 宿主 id 由宿主派生。
  *
  * 负责：紧凑需求 brief + 完整字段契约 + 一个可验证的最小 DesignIntent 示例 → system / user prompt。
  * 不负责：调用模型、解析结构或展开；本文件是纯函数。
  */
+import { DESIGN_QUALITY_CARD } from '@pg/agent/prompt/quality-card';
 import { z } from 'zod';
 
 import { DesignIntentDraft } from './design-intent-draft.ts';
@@ -72,6 +72,8 @@ export interface IntentPromptOptions {
   readonly capabilitySummary?: string;
   readonly previousIntent?: DesignIntent;
   readonly feedback?: string;
+  /** 上一版方案的事实自检摘要（只报数字 / 位置，不判合格；用于修订定向）。 */
+  readonly previousSelfCheck?: string;
   /** content-json：不调用工具，只在正文输出单个 JSON 对象。 */
   readonly outputFormat?: 'tool' | 'content-json';
   /** 上一阶段的设计叙事；只是 JSON 的上下文，不进入最终 intent。 */
@@ -126,7 +128,7 @@ export const INTENT_EXAMPLE = {
         level: 'f1',
         kind: 'room',
         rect: { x: [3, 11], z: [3, 9] },
-        occupancy: 6,
+        occupancy: 3,
         adjacency: [],
         daylight: 'required',
         notes: null,
@@ -283,7 +285,7 @@ export const INTENT_EXAMPLE = {
     {
       id: 'dec-roof',
       topic: '屋面',
-      choice: '双坡木屋面，脊线沿东西向。',
+      choice: '木构双坡深瓦屋面，脊线沿东西向。',
       rationale: '南向深檐框景稻田，同时形成可用的檐下平台。',
       source: 'agent',
       requirementIds: ['req-view'],
@@ -319,7 +321,8 @@ function sideFromText(text: string | null): string | null {
 }
 
 function suggestedKind(space: RequirementSpace): 'room' | 'service' | 'circulation' {
-  const text = `${space.name} ${space.purpose}`.toLowerCase();
+  // 用途常提到邻近设施和排除项，如“阅览室，不设卫生间”，不能把它们当成本房间的名称。
+  const text = space.name.toLowerCase();
   if (/楼梯|走廊|过道|门厅|前厅|circulation|corridor|stair|hallway/.test(text)) return 'circulation';
   if (
     /服务|储物|储藏|厨房|卫生|厕所|设备|备餐|柜台|机房|storage|service|kitchen|bath|toilet|utility|counter/.test(text)
@@ -396,11 +399,11 @@ function roomSection(requirements: RequirementGraph): string {
       space.areaM2 === null ? '—' : String(space.areaM2)
     } | ${suggestedLevel(space)} | ${space.adjacency.length === 0 ? '—' : space.adjacency.join(', ')} | ${
       space.daylight
-    } |`;
+    } | ${tableCell(space.purpose)} | ${space.notes === null ? '—' : clip(space.notes, 140).replaceAll('|', '/')} |`;
   });
   return `## 需求空间
-| id | 名称 | 建议 kind | 目标面积 | 建议层 | 相邻 | 采光 |
-| --- | --- | --- | --- | --- | --- | --- |
+| id | 名称 | 建议 kind | 目标面积 | 建议层 | 相邻 | 采光 | 用途 | 位置与说明 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
 ${rows.join('\n')}
 - 建议 kind / 层只是需求图的映射；最终 id、level 与 rect 由你按设计确定。
 - adjacency 必须双向，并对应实际共边；目标面积是名义面积，不写 areaM2。`;
@@ -466,6 +469,14 @@ function requirementSection(requirements: RequirementGraph): string {
   if (hard.length > 0) {
     lines.push(...hard.map((entry) => `- 硬约束 [${entry.sourceId}]：${oneLine(entry.text)}`));
   }
+  const requests = requirements.requirements.filter(
+    (item) =>
+      item.priority !== 'must' && item.status !== 'rejected' && (item.source === 'user' || item.status === 'confirmed'),
+  );
+  if (requests.length > 0) {
+    lines.push('### 其他明确需求（should 优先考虑，could 可选，不提升为必须项）');
+    lines.push(...requests.map((item) => `- ${item.priority} [${item.id}]：${clip(item.text, 240)}`));
+  }
   if (preferences.length > 0) {
     lines.push(...preferences.map((item) => `- 偏好 [${item.id}]：${oneLine(item.text)}（${item.strength}）`));
   }
@@ -510,23 +521,20 @@ export function compactRequirementsForIntent(
 ): string {
   const voices: string[] = [];
   for (const requirement of requirements.requirements) {
-    if (requirement.quote === null || requirement.quote.trim() === '') continue;
+    if (requirement.status === 'rejected' || requirement.quote === null || requirement.quote.trim() === '') continue;
     const line = `用户原话 [${requirement.id}]：「${clip(requirement.quote, 200)}」`;
     if (!voices.includes(line)) voices.push(line);
     if (voices.length >= 3) break;
   }
-  if (voices.length < 3) {
-    for (const exchange of answers) {
-      const line = `确认回答：问「${clip(exchange.question, 100)}」答「${clip(exchange.answer, 200)}」`;
-      if (!voices.includes(line)) voices.push(line);
-      if (voices.length >= 3) break;
-    }
-  }
   if (voices.length === 0) voices.push(`需求摘要：${clip(requirements.summary, 300)}`);
+  const clarified = answers.map(
+    (exchange) => `- 问「${clip(exchange.question, 120)}」答「${clip(exchange.answer, 400)}」`,
+  );
   const classification = classificationCorrection(requirements);
 
   return `## 用户声音（1–3 句）
 ${voices.map((voice) => `- ${voice}`).join('\n')}
+${clarified.length === 0 ? '' : `\n## 已有澄清回答\n${clarified.join('\n')}\n`}
 
 ${requirementSection(requirements)}
 
@@ -566,17 +574,20 @@ export const INTENT_SYSTEM = `你是主持小型建筑方案的专业建筑师�
 - 空间分类只看围护：有墙、有顶、可封闭的室内空间才写 program.rooms；无墙或无顶的檐下平台、檐廊、露台、庭院、入口铺装一律写 site.outdoorZones。平台即使位于建筑轮廓内、上方有檐、与室内共边或被同一屋面覆盖，也仍然是 outdoorZone；不要以“建筑构件 / 灰空间 / 过渡区 / 在轮廓内”为理由写进 rooms。
 - 需求 spaces 里的平台 / 露台 / 檐廊条目必须迁移到 site.outdoorZones，不能照抄成 room；platform 面积从 rooms 中排除，site.bounds 同时包含两者，分区 rect 不扣墙厚且不得与任何房间 rect 重叠。不要给平台写 envelope.walls、openings 或 roof；室内通向平台的门窗仍写在相邻室内房间上。
 - 家具可以放在室外平台：roomId 指向对应 outdoorZone id；outdoorZone 没有墙，anchor 只能用 center 或 corner，不要用 wall；需求明确要平台停留 / 看景座位时，平台家具就放在 zone，不要因为平台没有墙而塞回室内房间。室内房间仍按原规则放必要固定家具和灯具。
-- 房间尺度：外包短边至少 3 格；有门的墙净长至少门宽 + 2 格（两侧各留墙厚）。主入口门宽 2，因此入口房间至少 4×3 格外包；10 座主厅至少 6×5 格。小于 3×3 的服务 / 储物 / 入口空间不要单列房间，合并到主空间的柜体或固定家具。
-- 面积口径：面积是净使用面积，外包尺寸扣墙厚后仍要满足目标面积；不要把 12×10 场地尺寸直接当成建筑尺寸。
-- 楼层：height 3–4；elevation 通常省略，首层从 1 开始、逐层累加。当交付范围是 exterior+interior 且为多层时，每对相邻楼层写一部直跑楼梯；楼梯 start 在所属房间内，梯段放得下；单层 stairs=[]。
-- adjacency：只引用同层真实房间，必须双向，且两房间有正长度共边。
+- 房间尺度：外包短边至少 3 格，门洞两侧各留墙厚。人数按实际可用坐席规划，长凳每席约 0.8 格，玄关凳和室外座位不计入室内用餐位。先排桌凳、腿部空间与过道，再加墙厚。小于 3×3 的服务 / 储物 / 入口空间不要单列房间，合并到主空间的柜体或固定家具。
+- 面积口径：房间表的名义面积含墙，已给外包尺寸时按外包尺寸布置。用户明确要求净使用面积时，扣墙后仍须满足该面积。场地尺寸不等于建筑尺寸。
+- 楼层：height 按明确要求取值，未指定时建议 3–4；elevation 通常省略，首层从 1 开始、逐层累加。齐平地面铺装在站立面下一格，门外两格净高内不得加台基。当交付范围是 exterior+interior 且为多层时，每对相邻楼层写一部直跑楼梯；楼梯 start 在所属房间内，梯段放得下；单层 stairs=[]。
+- adjacency：只引用同层真实房间，必须双向，且两房间有正长度共边。共边只生成共享墙，不能代替门。沿入口逐间核对动线，连通房间的共享墙只写一次落地内门，门内外各留一格，楼梯上下层的梯段投影内不放硬家具。
 - 墙：优先写 walls: []，由宿主按房间拓扑判断外墙 / 共享墙；只有需要覆盖时才写 roomId + side + kind。共享边不要写 exterior（写 auto 或 interior），exterior 只用于真正无相邻房间的外墙，不确定时写 auto；不写墙段、墙对象或 3D bounds。
-- 洞口：恰有一个 role=entrance，且 side 与 site.entrance.side 一致。offset 从该侧起点量到近边（N/S 取 min x，E/W 取 min z）；0 ≤ offset 且 offset+width ≤ 该边长；门/院门 sill=0；sill+height ≤ 层高；同一墙段的洞口不重叠。
+- 洞口：恰有一个 role=entrance，选外墙上落地的 door、gate 或 opening，且 side 与 site.entrance.side 一致。offset 从该侧起点量到近边（N/S 取 min x，E/W 取 min z）；0 ≤ offset 且 offset+width ≤ 该边长；门/院门 sill=0；sill+height ≤ 层高；同一墙段的洞口不重叠。
 - furniture：roomId 可指房间或室外分区；anchor = {"kind":"center"} / {"kind":"wall","side":...,"offset":...} / {"kind":"corner","corner":"nw"|"ne"|"sw"|"se"}；wall 只对房间有效，室外分区只能用 center / corner。footprint 是全局 x/z 占地、正整数、不旋转；房间内家具必须放得进扣墙后的内矩形，室外分区不扣墙。交付范围为 exterior+interior 时，每个房间/服务空间放必要的固定家具和灯具；保持小体量，不堆装饰。
+- 家具位置：wall 的 offset 从房间外包起点量到家具中心。柜台后留可进入的服务通道，储物架避开墙体和窗洞。灯具写明支承位置，桌凳用不同高度和材质，保留坐姿视线。窗墙比无明确要求时填 null，按实际开窗派生。
 - materials：所有 materialId、frameMaterial、floorMaterialId 都必须能在 materials 中找到；block 用 MC 1.20.1 方块 id，楼梯/台阶/栏杆等形状方块写完整状态，如 oak_stairs[facing=east,half=bottom]；color 用 #rrggbb 或 null。
 - roof：flat 的 pitchDegrees 省略或 0；gable/hip/shed 的 pitchDegrees 5..60；overhang 0..50；ridgeAxis 省略时用长轴。
-- 尺度：一格约 1 m；1–3 层，占地约 8–30 m，最高点 ≤15 m；层高 3–4；主入口门宽 2 格，室内门 1 格，窗台 1 格，檐口挑出 1–2 格。优先比例、开间、檐口与材质层次，不用尖塔或堆装饰放大体量。
+- 尺度：一格约 1 m；1–3 层，占地约 8–30 m，最高点 ≤15 m。用户未明确尺寸时参考下方质量卡，主入口门宽 2 格，室内门 1 格，窗台 1 格，檐口挑出 1–2 格。优先比例、开间、檐口与材质层次，不用尖塔或堆装饰放大体量。
 - decisions.requirementIds 只能引用 brief 给出的 req-* / con-* / cap-*；open 只写真正未决且会影响方案的问题。
+
+${DESIGN_QUALITY_CARD}
 
 ## 不要写宿主字段
 - 不写 meta.id、meta.revision、meta.status、meta.sourceRequirements；不写 budget、forbidden、3D bounds、面积数字、counts、elements、spaces。
@@ -611,10 +622,15 @@ export function intentNarrativePrompt(
       : `人民币预算上限 ${String(options.maxCostCny)} 元。`;
   const brief = compactRequirementsForIntent(requirements, options.answers ?? []);
   const feedback = options.feedback?.trim() ?? '';
-  const revision =
-    options.previousIntent === undefined && feedback === ''
+  const previousSelfCheck = options.previousSelfCheck?.trim() ?? '';
+  const selfCheckBlock =
+    previousSelfCheck === ''
       ? ''
-      : `\n\n## 修订语境\n${feedback === '' ? '沿用上一版，只按新 brief 补齐缺项。' : `用户反馈：${feedback}`}\n只说明本次要改的部位与连带影响，不要重新发散。`;
+      : `\n上一版方案事实自检（只报数字 / 位置，不判合格；据此定位要改的部位）：\n${previousSelfCheck}`;
+  const revision =
+    options.previousIntent === undefined && feedback === '' && previousSelfCheck === ''
+      ? ''
+      : `\n\n## 修订语境\n${feedback === '' ? '沿用上一版，只按新 brief 补齐缺项。' : `用户反馈：${feedback}`}${selfCheckBlock}\n只说明本次要改的部位与连带影响，不要重新发散。`;
   return {
     system: INTENT_NARRATIVE_SYSTEM,
     user: `## 本次设计参数
@@ -669,13 +685,22 @@ ${outputRule}`;
 
   const previous = options.previousIntent;
   const feedback = options.feedback?.trim() ?? '';
-  if (previous === undefined && feedback === '') return { system, user };
+  const previousSelfCheck = options.previousSelfCheck?.trim() ?? '';
+  if (previous === undefined && feedback === '' && previousSelfCheck === '') return { system, user };
 
   const previousBlock =
     previous === undefined ? '无。' : ['```json', JSON.stringify(previous, null, 2), '```'].join('\n');
+  const selfCheckBlock =
+    previousSelfCheck === ''
+      ? ''
+      : `\n\n上一版方案事实自检（只报数字 / 位置，不判合格；据此定位需要修正的部位）：\n${previousSelfCheck}`;
+  const selfCheckRule =
+    previousSelfCheck === ''
+      ? ''
+      : '\n- 对照上一版自检事实：若存在空房 / 无家具、窗台 / 窗顶未对齐、体量 / 檐口比例或未决冲突，结合用户反馈定点修正相关部位；不要因此重写未点名区域。';
   const revisionSection = `## 修订任务（定向修改，不是重新设计）
 上一版 DesignIntent：
-${previousBlock}
+${previousBlock}${selfCheckBlock}
 
 用户反馈：${feedback === '' ? '无明确文字反馈；沿用上一版，只按 brief 补齐缺项。' : feedback}
 
@@ -683,7 +708,7 @@ ${previousBlock}
 - 保留上一版未点名区域的房间矩形、墙 / 洞口意图、家具 anchor 与 footprint、材质、结构与决策；不要重新发散。
 - 只修改用户点名或直接受影响的部位；局部 id 保持稳定，不删除未点名的房间、洞口、家具或需求引用。
 - 反馈若与 brief 或已确认决定冲突，写入 open 或决策说明，不要静默忽略。
-- 除定向修改及其直接连带影响外，沿用上一版。`;
+- 除定向修改及其直接连带影响外，沿用上一版。${selfCheckRule}`;
 
   return { system, user: `${user}\n\n${revisionSection}` };
 }

@@ -27,6 +27,7 @@ interface PgCameraSpec {
   readonly top: number;
   readonly bottom: number;
   readonly near: number;
+  readonly fov?: number;
   readonly far: number;
   /** cutaway 等诊断视角的全局裁剪面；缺省或空数组表示不裁剪。 */
   readonly clippingPlanes?: readonly PgClipPlane[];
@@ -62,6 +63,8 @@ function pgInit(width: number, height: number): { webglRenderer: string; three: 
     antialias: true,
     preserveDrawingBuffer: true,
   });
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.setPixelRatio(1);
   renderer.setSize(width, height, false);
   renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
@@ -88,7 +91,10 @@ function pgView(spec: PgCameraSpec): string {
   if (renderer === undefined || scene === undefined || canvas === undefined) {
     throw new Error('pgView 必须在 pgInit / pgLoad 之后调用');
   }
-  const camera = new THREE.OrthographicCamera(spec.left, spec.right, spec.top, spec.bottom, spec.near, spec.far);
+  const camera =
+    spec.fov !== undefined
+      ? new THREE.PerspectiveCamera(spec.fov, canvas.width / canvas.height, spec.near, spec.far)
+      : new THREE.OrthographicCamera(spec.left, spec.right, spec.top, spec.bottom, spec.near, spec.far);
   camera.position.set(spec.position[0], spec.position[1], spec.position[2]);
   camera.up.set(spec.up[0], spec.up[1], spec.up[2]);
   camera.lookAt(new THREE.Vector3(spec.target[0], spec.target[1], spec.target[2]));

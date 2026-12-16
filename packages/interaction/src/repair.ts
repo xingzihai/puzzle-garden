@@ -77,6 +77,8 @@ export interface StructuredSubmission<T> {
   readonly allowedFields: readonly string[];
   readonly schema: z.ZodType<T>;
   readonly normalize?: (value: unknown) => NormalizedSubmission;
+  /** 首轮字段错误可能遮住跨字段校验，修补前可补全诊断，不改变最终校验。 */
+  readonly repairError?: (candidate: unknown, error: z.ZodError) => z.ZodError;
   /** 禁止整段替换的 JSON Pointer；修复必须定位到具体子字段。 */
   readonly forbiddenPaths?: readonly string[];
 }
@@ -311,6 +313,23 @@ function issueFeedback(error: z.ZodError): string {
   return hidden > 0 ? `${lines.join('\n')}\n- 另有 ${String(hidden)} 条问题` : lines.join('\n');
 }
 
+function requirementReferenceHint(candidate: unknown): string {
+  if (!isRecord(candidate)) return '';
+  const ids = (key: string): string => {
+    const items = candidate[key];
+    if (!Array.isArray(items)) return '未提供';
+    return JSON.stringify(
+      items.flatMap((item: unknown) => (isRecord(item) && typeof item['id'] === 'string' ? [item['id']] : [])),
+    );
+  };
+  return `
+## 核对引用
+- spaces[].adjacency 只能引用其他室内空间 id，当前空间 id 为 ${ids('spaces')}。仅一间房时整项替换为 []。门窗、家具和室外区域的相邻要求移入空间 notes，保留原意。
+- ambiguities / conflicts / capabilities 的 requirementIds 只能引用 ${ids('requirements')}。请按原意匹配已有 id，不要猜造近义 id。
+- decisions 还可以引用 constraints ${ids('constraints')} 或 capabilities ${ids('capabilities')}。同一数组多处引用错误可整项替换成完整、修正后的引用列表，保留正确条目。
+`;
+}
+
 function repairUserPrompt<T>(spec: StructuredSubmission<T>, candidate: unknown, issues: string): string {
   const json = JSON.stringify(candidate, null, 2);
   const forbidden =
@@ -324,6 +343,7 @@ ${json}
 
 ## 校验问题
 ${issues}
+${spec.label === 'RequirementGraph' ? requirementReferenceHint(candidate) : ''}
 
 ## 允许修改的顶层字段
 ${spec.allowedFields.join(' / ')}
@@ -368,7 +388,12 @@ export function repairRequestFor<T>(
   candidate: unknown,
   error: z.ZodError,
 ): ChatRequest {
-  return repairRequestWithIssues(request, spec, candidate, issueFeedback(error));
+  return repairRequestWithIssues(
+    request,
+    spec,
+    candidate,
+    issueFeedback(spec.repairError?.(candidate, error) ?? error),
+  );
 }
 
 /** 展开失败等非 zod 错误：用 path + message 组装同样的定点修复请求。 */
@@ -430,12 +455,13 @@ export function requirementReferenceIssues(scheme: DesignScheme, requirements: R
 }
 
 export function diagnosticsOf(response: ChatResponse): GenerationDiagnostics {
+  const rawByIndex = new Map(response.rawArguments.map((item) => [item.index, item.text]));
   return {
     finishReason: response.finishReason,
     promptTokens: response.usage.prompt_tokens,
     completionTokens: response.usage.completion_tokens,
     argumentChars: (response.message.tool_calls ?? []).reduce(
-      (total, call) => total + call.function.arguments.length,
+      (total, call, index) => total + (rawByIndex.get(index) ?? call.function.arguments).length,
       0,
     ),
     argumentTruncated: response.finishReason === 'length',

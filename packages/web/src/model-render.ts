@@ -1,13 +1,13 @@
 /**
  * `@pg/web/model-render`：把 ModelDocument 渲染成部件截图（供 agent / CLI 注入截图通道）。
  *
- * 负责：临时启动只读查看器服务（`startMassingServer({ model })`）、用 puppeteer-core 驱动本机 Chrome
+ * 负责：临时启动只读渲染服务（`startModelRenderServer({ model })`）、用 puppeteer-core 驱动本机 Chrome
  * （headless、`pipe: true`）、打开模型页并依次截取整体 / 俯视 / 侧视三张画布图、返回 `{name, png}`；
  * `renderModelContact` 复用同一套起服务 / 就绪 / 截图流程，在第二个页面把三张 data URL 拼成
  * 固定 1536×384（3×512×384）的 contact 合成图（SUBAGENT-LOOP-SPEC §5.1）。
  * 结束时关闭自己启动的浏览器与服务，并清掉临时用户数据目录（不常驻、不残留进程）。
  * 支持 `AbortSignal`：已中止立即拒绝，过程中中止尽快释放 page / browser / server。
- * 不负责：模型代码执行（`@pg/sandbox/modeling`）、页面 DOM 与几何（page/*.ts）、HTTP 路由（server.ts）。
+ * 不负责：模型代码执行（`@pg/sandbox/modeling`）、页面 DOM 与几何（page/*.ts）、HTTP 路由（model-render-server.ts）。
  *
  * 为什么要独立入口：agent 层不能依赖 `@pg/web`（否则把浏览器 / puppeteer 拖进主循环），
  * 由 CLI 在 tools 入口层 import 本模块并注入。
@@ -26,8 +26,8 @@ import type { Browser, LaunchOptions, Page } from 'puppeteer-core';
 import { ModelDocument as ModelDocumentSchema } from '@pg/modeling/schema';
 import type { ModelDocument } from '@pg/modeling/schema';
 
-import { startMassingServer } from './server.ts';
-import type { RunningServer, StartServerOptions } from './server.ts';
+import { startModelRenderServer } from './model-render-server.ts';
+import type { RunningServer, StartServerOptions } from './model-render-server.ts';
 
 /** 与 `@pg/render` 的 FLAGS 同款（web 不声明 @pg/render，故复制一份，避免跨层依赖）。 */
 export const MODEL_RENDER_FLAGS: readonly string[] = [
@@ -241,7 +241,7 @@ interface RenderSession {
 type RenderOutcome<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown };
 
 /**
- * 打开查看器页并等到模型就绪：设定视口、导航、等画布与首帧标记 `pgModelReady`、再等阻尼稳定。
+ * 打开无头渲染页并等到模型就绪：设定视口、导航、等画布与首帧标记 `pgModelReady`、再等阻尼稳定。
  * 三视角与 contact 图共用同一套就绪判据，避免合成图拿到未渲染完的画布。
  */
 async function prepareViewerPage(
@@ -305,7 +305,7 @@ async function runRenderSession<T>(
   const signal = options.signal;
   throwIfAborted(signal);
 
-  const start = options.startServer ?? startMassingServer;
+  const start = options.startServer ?? startModelRenderServer;
   const launch = options.launch ?? ((launchOptions: LaunchOptions) => puppeteer.launch(launchOptions));
   const kill = options.kill ?? killOwnBrowser;
   const chromePath = options.chromePath ?? DEFAULT_CHROME_PATH;

@@ -88,6 +88,19 @@ describe('retainViewImages', () => {
     assert.deepEqual(urls(retainViewImages([repeated('iso-se', ['a1']), repeated('iso-nw', ['b1'])])), ['a1', 'b1']);
   });
 
+  it('四个斜视同轮送达，历史图按两组对角线分别淘汰', () => {
+    const views = ['iso-se', 'iso-nw', 'iso-sw', 'iso-ne'];
+    const messages = [
+      repeated('iso-ne', ['old-a', 'old-b']),
+      repeated('iso-se', ['old-c']),
+      user(...views.flatMap((view) => [label(view), image(view)])),
+    ];
+    assert.deepEqual(urls(retainViewImages(messages)), views);
+    assert.deepEqual(urls(retainViewImages(messages, 1)), ['iso-nw', 'iso-ne']);
+    assert.equal(facadeOfLabel('iso-sw.png'), null);
+    assert.equal(facadeOfLabel('iso-ne（东北斜上 30°）'), facadeOfLabel('iso-sw（西南斜上 30°）'));
+  });
+
   it('maxPerFacade 可改成 1 或 0', () => {
     const messages = [repeated('interior', ['i1', 'i2', 'i3']), repeated('cutaway', ['c1', 'c2', 'c3'])];
     assert.deepEqual(urls(retainViewImages(messages, 1)), ['i3', 'c3']);
@@ -134,6 +147,17 @@ describe('retainViewImages', () => {
     assert.deepEqual(kept.slice(4, 6), messages.slice(4, 6));
   });
 
+  it('初始参考图短名（JSON 字符串 "south"）与裸名不参与立面淘汰', () => {
+    const reference = user(text('【参考材料】'), text(JSON.stringify('south')), image('ref-south'));
+    const bare = user(text('south'), image('bare-south'));
+    const messages = [reference, bare, repeated('south', ['s1', 's2', 's3']), repeated('iso-se', ['i1', 'i2', 'i3'])];
+    const kept = retainViewImages(messages);
+    assert.deepEqual(urls(kept), ['ref-south', 'bare-south', 's2', 's3', 'i2', 'i3']);
+    // 明确视角标签仍按立面淘汰：带描述或显式前缀。
+    assert.equal(facadeOfLabel('south（南立面）'), 'south');
+    assert.equal(facadeOfLabel('模型视图 south'), 'south');
+  });
+
   it('不修改入参；返回新的 messages 数组', () => {
     const messages = [system(), repeated('south', ['s1', 's2', 's3'])];
     const before = JSON.stringify(messages);
@@ -156,5 +180,24 @@ describe('retainViewImages', () => {
     assert.equal(facadeOfLabel('top.png'), null);
     assert.equal(facadeOfLabel('south.jpg'), null);
     assert.equal(facadeOfLabel('一张参考图'), null);
+  });
+
+  it('草模标签“模型视图 X”与 overall/top/side 映射到与体素一致的立面桶', () => {
+    assert.equal(facadeOfLabel('模型视图 overall'), 'iso');
+    assert.equal(facadeOfLabel('模型视图 top'), 'top');
+    assert.equal(facadeOfLabel('模型视图 side'), 'south');
+    assert.equal(facadeOfLabel('模型视图 iso'), 'iso');
+    assert.equal(facadeOfLabel('模型视图 top.png'), null);
+
+    const messages = [
+      user(text('模型视图 overall'), image('o1'), text('模型视图 top'), image('t1')),
+      user(text('模型视图 side'), image('s1')),
+      user(text('模型视图 overall'), image('o2'), text('模型视图 top'), image('t2')),
+      user(text('模型视图 side'), image('s2')),
+      user(text('模型视图 overall'), image('o3'), text('模型视图 top'), image('t3')),
+      user(text('模型视图 side'), image('s3')),
+    ];
+    const kept = retainViewImages(messages);
+    assert.deepEqual(urls(kept), ['o2', 't2', 's2', 'o3', 't3', 's3']);
   });
 });

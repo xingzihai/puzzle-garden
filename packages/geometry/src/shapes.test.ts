@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadRegistry } from '@pg/blocks/load';
 import { parseState } from '@pg/core/block-state';
-import { bounds, boxWrites, wallWrites, openingWrites } from './shapes.ts';
+import { bounds, boxWrites, expand, wallWrites, openingWrites } from './shapes.ts';
 import { parse, openingSchema, rect } from './schema.ts';
 
 const table = loadRegistry().table;
@@ -17,6 +17,19 @@ test('矩形墙只写边缘，厚墙保留内部；非法范围拒绝', () => {
   assert.throws(() => boxWrites([2, 1, 0], [1, 1, 0], stone, 'structure'), /from/);
   assert.throws(() => wallWrites(r, 1, 2, 4, stone), /占地/);
   assert.throws(() => bounds(r, 2047, 2), /越界/);
+});
+
+test('expand 内缩过量时给出尺寸报错，不交给 rect 变成顺序提示或另一个矩形', () => {
+  const r = rect(-26, -18, -24, 18);
+  assert.throws(
+    () => expand(r, -2),
+    (error: unknown) =>
+      error instanceof Error &&
+      /占地内缩 2 格过大.*最多可内缩 1 格/.test(error.message) &&
+      !error.message.includes('参数顺序'),
+  );
+  assert.deepEqual(expand(r, 1), { minX: -27, minZ: -19, maxX: -23, maxZ: 19 });
+  assert.deepEqual(expand(r, -1), { minX: -25, minZ: -17, maxX: -25, maxZ: 17 });
 });
 
 test('四个朝向的开洞贯穿两格墙厚，门框不铺门槛，窗框四边围合', () => {

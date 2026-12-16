@@ -296,6 +296,39 @@ describe('must-clause evidence：run-9 v2 hard fail 归因', () => {
 });
 
 describe('must-clause evidence：actual acid', () => {
+  it('题面要求平台时保留平台探测但不凭空禁止，显式 must 和新旧禁令仍阻断', () => {
+    const spec = cloneRun7({
+      musts: [{ id: 'req-view', source: 'requirement', text: '在南侧设置檐下平台。' }],
+      forbidden: [],
+      forbiddenRules: [],
+    });
+    const grid = buildRun7PerfectGrid(spec);
+    for (let x = 5; x <= 9; x += 1) grid.set(x, 0, 10, parseState(REGISTRY.table, 'stone_bricks'), 0, 0);
+    const checks = evaluateCoverage(spec, extractAsBuiltObjects(grid, REGISTRY), grid, REGISTRY).checks;
+    const platform = 'check:absence:eave-platform';
+    assert.equal(checks.find((check) => check.id === platform)?.status, 'fail');
+    const permitted = evaluate(spec, grid);
+    assert.deepEqual(permitted.unattributedHardFails, []);
+    assert.equal(groupStatus(permitted, 'req-view'), 'unverified');
+    const text = '禁止设置檐下平台';
+    const explicit = evaluate(
+      cloneRun7({ ...spec, musts: [{ id: 'req-eave-only', source: 'requirement', text }] }),
+      grid,
+    );
+    assert.equal(groupStatus(explicit, 'req-eave-only'), 'not-met');
+    const forbidden = evaluate(
+      cloneRun7({ ...spec, forbidden: [text], forbiddenRules: [{ id: 'no-platform', source: 'scheme', text }] }),
+      grid,
+    );
+    assert.equal(forbidden.summary.forbidden?.[0]?.status, 'violated');
+    assert.ok(forbidden.unattributedHardFails.some((id) => id.startsWith(platform)));
+    const legacy = evaluate(BuildSpec.parse({ ...spec, forbidden: [text], forbiddenRules: undefined }), grid);
+    assert.ok(legacy.unattributedHardFails.some((id) => id.startsWith(platform)));
+    for (let x = 2; x <= 11; x += 1) grid.set(x, 4, 2, parseState(REGISTRY.table, 'stone_bricks'), 0, 0);
+    for (let x = 2; x <= 11; x += 1) grid.set(x, 3, 2, parseState(REGISTRY.table, 'stone_bricks'), 0, 0);
+    assert.ok(evaluate(spec, grid).unattributedHardFails.some((id) => id.startsWith('check:material:wall')));
+  });
+
   it('删掉一条楼板 x 行：slab report leaf 与 stone-base 父 must 都 not-met', () => {
     const grid = buildRun7PerfectGrid(RUN7_SPEC);
     const slab = RUN7_SPEC.elements.find((element) => element.kind === 'slab');
@@ -575,5 +608,121 @@ describe('must-clause evidence：3m table numeric target', () => {
     assert.equal(length.status, 'not-met');
     assert.match(length.reason ?? '', /actual 3/);
     assert.equal(leaf(evaluation, 'req-long-table#table-depth').status, 'met');
+  });
+});
+
+describe('must-clause evidence：禁项追踪', () => {
+  it('新 spec 的 forbiddenRules 写入 summary.forbidden：检查未失败保持 unverified，失败时 violated', () => {
+    const spec = BuildSpec.parse({
+      ...RUN7_SPEC,
+      forbiddenRules: [
+        { id: 'constraint-con-no-partition', text: '禁止任何隔间、隔墙。', source: 'constraint' },
+        { id: 'constraint-con-no-sign-ticket-frame', text: '禁止招牌、售票窗口与装饰性构架。', source: 'constraint' },
+      ],
+      forbidden: ['禁止任何隔间、隔墙。', '禁止招牌、售票窗口与装饰性构架。'],
+    });
+    const perfect = evaluate(spec, buildRun7PerfectGrid(spec));
+    assert.deepEqual(
+      perfect.summary.forbidden?.map((entry) => [entry.id, entry.status, entry.checkIds]),
+      [
+        ['constraint-con-no-partition', 'unverified', ['check:absence:partition']],
+        ['constraint-con-no-sign-ticket-frame', 'unverified', []],
+      ],
+    );
+
+    const grid = buildRun7PerfectGrid(spec);
+    const glass = parseState(REGISTRY.table, 'glass');
+    for (let y = 1; y <= 3; y += 1) {
+      for (let x = 4; x <= 8; x += 1) grid.set(x, y, 4, glass, 0, 0);
+    }
+    const violated = evaluate(spec, grid);
+    const partition = violated.summary.forbidden?.find((entry) => entry.id === 'constraint-con-no-partition');
+    assert.ok(partition !== undefined);
+    assert.equal(partition.status, 'violated');
+    assert.match(partition.reason, /check:absence:partition/);
+    assert.equal(
+      violated.summary.forbidden?.find((entry) => entry.id === 'constraint-con-no-sign-ticket-frame')?.status,
+      'unverified',
+    );
+  });
+
+  it('禁项映射只绑定强匹配检查：台阶 / 坡道不借 check:flush，夹层不借已知误报检查', () => {
+    const spec = BuildSpec.parse({
+      ...RUN7_SPEC,
+      forbiddenRules: [
+        { id: 'rule-steps', text: '禁止台阶、坡道。', source: 'constraint' },
+        {
+          id: 'rule-platform',
+          text: '禁止檐下平台、露台、台阶、坡道及任何室外分区；屋面只做出檐。',
+          source: 'constraint',
+        },
+        { id: 'rule-mezzanine', text: '禁止夹层。', source: 'constraint' },
+      ],
+      forbidden: ['禁止台阶、坡道。', '禁止檐下平台、露台、台阶、坡道及任何室外分区；屋面只做出檐。', '禁止夹层。'],
+    });
+    const perfect = evaluate(spec, buildRun7PerfectGrid(spec));
+    assert.deepEqual(
+      perfect.summary.forbidden?.map((entry) => [entry.id, entry.status, entry.checkIds]),
+      [
+        ['rule-steps', 'unverified', []],
+        ['rule-platform', 'unverified', ['check:absence:base-platform', 'check:absence:eave-platform']],
+        ['rule-mezzanine', 'unverified', []],
+      ],
+    );
+  });
+
+  it('conformance-evidence 透传 clauseSummary.forbidden，且永不把禁项写成 met', () => {
+    withTempDir((dir) => {
+      const specPath = join(dir, 'build-spec.json');
+      const archivePath = join(dir, 'building.pgar');
+      const outDir = join(dir, 'out');
+      writeFileSync(specPath, `${JSON.stringify(RUN7_SPEC, null, 2)}\n`, 'utf8');
+      writeFileSync(archivePath, writeArchive(buildRun7PerfectGrid(RUN7_SPEC), API_VERSION));
+      const result = computeShadowConformance({ specPath, archivePath, outDir });
+      assert.equal(result.error, null);
+      const forbidden = result.evidence?.clauseSummary.forbidden;
+      assert.ok(forbidden !== undefined);
+      assert.equal(forbidden.length, RUN7_SPEC.forbidden.length);
+      // schema 只允许 unverified / violated；完美网格没有失败检查，全部保持 unverified。
+      assert.equal(
+        forbidden.some((entry) => entry.status === 'unverified'),
+        true,
+      );
+    });
+  });
+});
+
+describe('must-clause evidence：detail-* must', () => {
+  it('保留关联对象引用并保持 unverified，不伪装 met 也不消失', () => {
+    const wall = RUN7_SPEC.elements.find((element) => element.kind === 'wall');
+    assert.ok(wall !== undefined);
+    const detail = {
+      id: 'd-check',
+      name: '外墙收边细部',
+      where: '外墙顶',
+      elementIds: [wall.id],
+      count: null,
+      description: '外墙顶部做两层收边，需人工核对细部做法。',
+      priority: 'must' as const,
+      requirementIds: [],
+      linkScope: 'declared' as const,
+    };
+    const detailMust = { id: 'detail-d-check', text: detail.description, source: 'detail' as const };
+    const spec = BuildSpec.parse({
+      ...RUN7_SPEC,
+      details: [...RUN7_SPEC.details, detail],
+      musts: [...RUN7_SPEC.musts, detailMust],
+    });
+    const evaluation = evaluate(spec, buildRun7PerfectGrid(spec));
+    const group = evaluation.groups.find((candidate) => candidate.mustId === 'detail-d-check');
+    assert.ok(group !== undefined);
+    assert.equal(group.status, 'unverified');
+    const clauseLeaf = group.leaves[0];
+    assert.ok(clauseLeaf);
+    assert.equal(clauseLeaf.kind, 'qualitative');
+    assert.deepEqual(clauseLeaf.check.objectRefs, [`wall:${wall.level}`]);
+    assert.equal(clauseLeaf.check.params['detailId'], 'd-check');
+    assert.equal(clauseLeaf.status, 'unverified');
+    assert.match(clauseLeaf.reason ?? '', /detail d-check/);
   });
 });

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createPrechecker } from '@pg/sandbox/precheck';
 
+import { BUILD_PLAYBOOK_SECTION } from './build-playbook.ts';
 import { CRAFT_SMALL_EXAMPLES } from './craft-small.ts';
 
 const declaration = readFileSync(fileURLToPath(import.meta.resolve('@pg/geometry/world.d.ts')), 'utf8');
@@ -37,6 +38,19 @@ export default function build(w: World): void {
   const prechecker = createPrechecker(declaration);
   try {
     assert.deepEqual(await prechecker.check(code), { kind: 'ok' });
+  } finally {
+    await prechecker.close();
+  }
+});
+
+test('固定交接中的建筑骨架示例在真实 World 声明下可直接预检', async () => {
+  const blocks = fencedCodeBlocks(BUILD_PLAYBOOK_SECTION);
+  assert.equal(blocks.length, 1);
+  const prechecker = createPrechecker(declaration);
+  try {
+    assert.deepEqual(await prechecker.check(`export default function build(w: World): void {\n${blocks[0] ?? ''}\n}`), {
+      kind: 'ok',
+    });
   } finally {
     await prechecker.close();
   }

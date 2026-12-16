@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- clause 求值、度量绑定与 hard-fail 归因共享同一份度量口径；拆文件会让 fallback 漂移。 */
+/* clause 求值、度量绑定与 hard-fail 归因共享同一份度量口径；拆文件会让 fallback 漂移。 */
 /**
  * Must Clause Evidence：把 compiler 产出的 clause 与实际几何 / 报告 / 覆盖证据逐条比较。
  *
@@ -11,6 +11,7 @@ import type { AsBuiltObjectGraph, OpeningObject, WallObject } from '@pg/analysis
 import type { DiffItem } from '@pg/analysis/object-diff';
 import type { BlockRegistry } from '@pg/blocks/registry';
 import type { Grid } from '@pg/core/grid';
+import { forbiddenCheckIdsForText, specForbiddenRules } from '@pg/interaction/schema';
 import type { BuildSpec } from '@pg/interaction/schema';
 
 import type {
@@ -20,6 +21,7 @@ import type {
   MustClauseEvaluation,
   MustClauseEvidence,
   MustClauseEvidenceRef,
+  MustClauseForbiddenEvidence,
   MustClauseGroupEvidence,
   MustClauseHardFailAttribution,
   MustClausePlan,
@@ -1026,7 +1028,20 @@ function evaluateLeaf(input: MustClauseEvaluationInput, plan: MustClausePlan): L
   };
 }
 
-function hardFails(input: MustClauseEvaluationInput): readonly HardFail[] {
+/**
+ * 以下是题面可选的禁止项。保留全部原始探测，只有叶子或禁令引用时才形成约束。
+ * 楼板 / 夹层、材质、尺寸、开口位置等仍属结构核对，不因缺失 must 而免检。
+ */
+const CONDITIONAL_ABSENCE = new Set([
+  'check:absence:base-platform',
+  'check:absence:eave-platform',
+  'check:absence:counter-service',
+  'check:absence:glass-door',
+  'check:absence:partition',
+  'check:absence:stairs-basement',
+]);
+
+function hardFails(input: MustClauseEvaluationInput, results: readonly LeafResult[]): readonly HardFail[] {
   const out: HardFail[] = [];
   for (const item of input.report.items) {
     if (item.expectedId === null || item.severity !== 'hard') continue;
@@ -1048,9 +1063,17 @@ function hardFails(input: MustClauseEvaluationInput): readonly HardFail[] {
       source: 'furniture',
     });
   }
-  // 覆盖检查的 hard fail 也是报告事实；没有 must leaf 时进入未归因列表。
+  const forbiddenChecks = new Set(
+    specForbiddenRules(input.spec).flatMap((rule) => forbiddenCheckIdsForText(input.spec, rule.text)),
+  );
   for (const check of input.coverage.checks) {
     if (check.status !== 'fail') continue;
+    if (
+      CONDITIONAL_ABSENCE.has(check.id) &&
+      !forbiddenChecks.has(check.id) &&
+      !results.some((result) => attributable(result, check.id))
+    )
+      continue;
     out.push({
       expectedId: check.id,
       evidence: checkRef(check.id, check.reason ?? `coverage failed: ${check.id}`),
@@ -1112,7 +1135,7 @@ function applyHardFailAttribution(
   const attributed: MustClauseHardFailAttribution[] = [];
   const byClause = new Map<string, LeafResult>();
   for (const result of results) byClause.set(result.plan.clauseId, result);
-  for (const failure of hardFails(input)) {
+  for (const failure of hardFails(input, results)) {
     const matched = results.filter((result) => attributable(result, failure.expectedId));
     const targets = matched.length === 0 ? hardFailTargets(failure.expectedId, results) : [];
     if (matched.length === 0 && targets.length === 0) {
@@ -1238,6 +1261,63 @@ function toEvidence(result: LeafResult): MustClauseEvidence {
   };
 }
 
+function failedCheckIdsForForbidden(input: MustClauseEvaluationInput): ReadonlySet<string> {
+  const failed = new Set<string>();
+  const add = (raw: string | null | undefined): void => {
+    if (raw === null || raw === undefined) return;
+    let normalized = raw.trim().replace(/:+$/u, '');
+    const index = normalized.indexOf('check:');
+    if (index > 0) normalized = normalized.slice(index);
+    while (normalized.startsWith('check:check:')) normalized = normalized.slice('check:'.length);
+    if (normalized.startsWith('check:')) failed.add(normalized);
+  };
+  for (const item of input.report.items) {
+    if (item.expectedId === null || item.severity !== 'hard') continue;
+    if (item.status !== 'fail' && item.status !== 'missing') continue;
+    add(item.expectedId);
+  }
+  for (const item of input.coverage.furnitureItems) {
+    if (item.expectedId === null || item.severity !== 'hard') continue;
+    if (item.status !== 'fail' && item.status !== 'missing') continue;
+    add(item.expectedId);
+  }
+  for (const check of input.coverage.checks) {
+    if (check.status === 'fail') add(check.id);
+  }
+  return failed;
+}
+
+/**
+ * 禁项证据只在 spec 带结构化 forbiddenRules 时写入 summary（旧证明无该字段保持原样），
+ * 用已有覆盖检查的失败反证 violation；没有检查或检查通过都只保持 unverified，不假充 met。
+ */
+function evaluateForbiddenEvidence(
+  input: MustClauseEvaluationInput,
+): readonly MustClauseForbiddenEvidence[] | undefined {
+  if (input.spec.forbiddenRules === undefined) return undefined;
+  const rules = specForbiddenRules(input.spec);
+  if (rules.length === 0) return [];
+  const failed = failedCheckIdsForForbidden(input);
+  return rules.map((rule) => {
+    const checkIds = forbiddenCheckIdsForText(input.spec, rule.text);
+    const matched = checkIds.filter((checkId) => failed.has(checkId));
+    const reason =
+      matched.length > 0
+        ? clip(`forbidden check failed: ${matched.join(', ')}`, MAX_REASON)
+        : checkIds.length > 0
+          ? 'no matching failed check; forbidden absence still unverified'
+          : 'no dedicated checker; manual confirmation required';
+    return {
+      id: rule.id,
+      text: rule.text,
+      source: rule.source,
+      status: matched.length > 0 ? ('violated' as const) : ('unverified' as const),
+      checkIds: [...checkIds],
+      reason,
+    };
+  });
+}
+
 /** 逐 leaf 比较实际值；hard fail 归因后重算 group / summary。 */
 export function evaluateMustClauses(input: MustClauseEvaluationInput): MustClauseEvaluation {
   const plan = input.plan ?? compileMustClauses(input.spec);
@@ -1260,6 +1340,7 @@ export function evaluateMustClauses(input: MustClauseEvaluationInput): MustClaus
   const count = (status: MustClauseStatus): number => groups.filter((group) => group.status === status).length;
   const leaves = groups.reduce((sum, group) => sum + group.leaves.length, 0);
   const conflicts = attributed.results.filter((result) => result.plan.conflict !== null).length;
+  const forbidden = evaluateForbiddenEvidence(input);
   return MustClauseEvaluationSchema.parse({
     schemaVersion: MUST_CLAUSE_EVALUATION_SCHEMA_VERSION,
     tool: MUST_CLAUSE_EVALUATION_TOOL,
@@ -1276,6 +1357,7 @@ export function evaluateMustClauses(input: MustClauseEvaluationInput): MustClaus
       unattributedHardFails: attributed.unattributed,
       globalBlockers: attributed.globalBlockers,
       attributedHardFails: [...attributed.attributed],
+      ...(forbidden === undefined ? {} : { forbidden: [...forbidden] }),
     },
     unattributedHardFails: attributed.unattributed,
     globalBlockers: attributed.globalBlockers,

@@ -50,6 +50,8 @@ export interface WebSummary {
   readonly musts: readonly string[];
   readonly open: readonly string[];
   readonly decisions: readonly string[];
+  /** 设计自检事实摘要（最多 4 行，只报事实不判合格）；旧快照 / 缓存可能缺省。 */
+  readonly selfCheck?: string;
 }
 
 export interface WebBriefStats {

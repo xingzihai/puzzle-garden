@@ -19,19 +19,35 @@ export type Point = z.infer<typeof pointSchema>;
  * `pgOpaque` 是给 `tools/generate-world.ts` 的元数据：生成模型声明时把这个 schema 折叠成同名的不透明类型，
  * 不展开内部字段（polygon / apse / storeyHeight / corner），模型只能从当前世界的返回值拿到它。
  */
-export const footprintSchema = z
-  .strictObject({
-    minX: horizontal,
-    minZ: horizontal,
-    maxX: horizontal,
-    maxZ: horizontal,
-    polygon: polygonPointsSchema.optional(),
-    apse: z.literal(true).optional(),
-  })
-  .refine((r) => r.minX <= r.maxX && r.minZ <= r.maxZ, '占地最小坐标必须不大于最大坐标')
+const footprintShape = z.strictObject({
+  minX: horizontal,
+  minZ: horizontal,
+  maxX: horizontal,
+  maxZ: horizontal,
+  polygon: polygonPointsSchema.optional(),
+  apse: z.literal(true).optional(),
+});
+// 外部/模型输入（构件参数里的 footprint / outline / region）常把 min / max 写反；
+// 仅在 schema 输入解析层逐轴自动排序（几何字段仍严格校验整数与范围），不新增硬失败。
+// 边界：底层 rect() 走下面的 rectSchema，不经过这条 .overwrite；rect(min>max) 会明确报错，
+// 避免静默归一化掩盖内部调用方 bug。
+export const footprintSchema = footprintShape
+  .overwrite((r) =>
+    r.minX <= r.maxX && r.minZ <= r.maxZ
+      ? r
+      : {
+          ...r,
+          minX: Math.min(r.minX, r.maxX),
+          minZ: Math.min(r.minZ, r.maxZ),
+          maxX: Math.max(r.minX, r.maxX),
+          maxZ: Math.max(r.minZ, r.maxZ),
+        },
+  )
   .readonly()
   .meta({ pgOpaque: 'Footprint' });
 export type Footprint = z.infer<typeof footprintSchema>;
+/** rect() 专用：与 footprintSchema 同字段同校验，但不自动排序 min/max。 */
+const rectSchema = footprintShape.readonly().meta({ pgOpaque: 'Footprint' });
 export const surfaceSchema = z
   .strictObject({ footprint: footprintSchema, y: vertical })
   .readonly()
@@ -505,8 +521,11 @@ function formatParseError(schema: z.ZodType, value: unknown, error: z.ZodError):
   return `构件参数不合法：${z.prettifyError(error)}`;
 }
 
+/** 中文 locale 的 error map 是常量；避免每次 parse 重新构造（writer 逐格校验时热点）。 */
+const ZH_CN_LOCALE_ERROR = z.locales.zhCN().localeError;
+
 export function parse<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
-  const result = schema.safeParse(value, { error: z.locales.zhCN().localeError });
+  const result = schema.safeParse(value, { error: ZH_CN_LOCALE_ERROR });
   if (!result.success) {
     throw new Error(formatParseError(schema, value, result.error));
   }
@@ -514,5 +533,15 @@ export function parse<S extends z.ZodType>(schema: S, value: unknown): z.output<
 }
 
 export function rect(minX: number, minZ: number, maxX: number, maxZ: number): Footprint {
-  return parse(footprintSchema, { minX, minZ, maxX, maxZ });
+  // 先按与 footprintSchema 相同的字段规则校验整数与范围；失败时保留原错误，不追加顺序提示。
+  const footprint = parse(rectSchema, { minX, minZ, maxX, maxZ });
+  if (footprint.minX <= footprint.maxX && footprint.minZ <= footprint.maxZ) return footprint;
+  const fixedMinX = Math.min(footprint.minX, footprint.maxX);
+  const fixedMinZ = Math.min(footprint.minZ, footprint.maxZ);
+  const fixedMaxX = Math.max(footprint.minX, footprint.maxX);
+  const fixedMaxZ = Math.max(footprint.minZ, footprint.maxZ);
+  throw new Error(
+    `rect 参数顺序颠倒：收到 rect(${String(minX)}, ${String(minZ)}, ${String(maxX)}, ${String(maxZ)})；` +
+      `正确顺序是 rect(minX, minZ, maxX, maxZ)，应写成 rect(${String(fixedMinX)}, ${String(fixedMinZ)}, ${String(fixedMaxX)}, ${String(fixedMaxZ)})`,
+  );
 }

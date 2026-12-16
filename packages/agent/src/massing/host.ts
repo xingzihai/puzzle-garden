@@ -135,7 +135,7 @@ function writeSubrunResult(
 }
 
 /**
- * 把 contact PNG 作为图片块附加并计入父图片预算（§5.4）。没有图或累计图片超过软上限时返回空数组；
+ * 把 contact PNG 作为图片块附加并计入父图片预算（§5.4）。没有图或当前保留图片超过软上限时返回空数组；
  * 调用方据返回是否为空在文本里注明。
  */
 function attachContact(id: string, png: Uint8Array | null, state: ToolState): ViewContentPart[] {

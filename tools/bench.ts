@@ -1,7 +1,7 @@
 /**
  * 性能基准入口：`npm run bench`。
  *
- * 规则（docs/STANDARDS.md §8）：单元测试里不写计时断言；性能只在这里测。
+ * 规则（docs/DEVELOPMENT.md §3.4）：单元测试里不写计时断言；性能只在这里测。
  * 每个包可以提供 `src/**\/*.bench.ts`，默认导出 `Bench[]`（类型见 @pg/core/bench）。结果带机器信息与负载，
  * 写到 .work/bench/<时间>.json，便于前后对照。基准不进 `npm run check`。
  *
@@ -98,7 +98,7 @@ async function main(): Promise<void> {
     cpu: cpus()[0]?.model ?? 'unknown',
     cores: cpus().length,
     memGb: Math.round(totalmem() / 1024 ** 3),
-    // 计时结果变差时先看负载，再下"性能回归"结论（v02:docs/LESSONS.md §11.8）
+    // 计时结果变差时先看负载，再下"性能回归"结论
     loadavg: loadavg(),
   };
   const outDir = join(root, '.work/bench');

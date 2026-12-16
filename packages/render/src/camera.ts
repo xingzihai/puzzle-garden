@@ -1,17 +1,32 @@
 /**
  * 视角 → 正交相机参数与取景（RENDER-SPEC §5）。
  *
- * 负责：9 个固定视角的相机位置 / 朝向 / 正交半宽高、pixelsPerCell、可见包围盒的像素框与 frameFill。
+ * 负责：11 个固定视角的相机位置 / 朝向 / 正交半宽高、pixelsPerCell、可见包围盒的像素框与 frameFill。
  * 不负责：three 相机对象（page/main.ts 照抄这里的数值）、渲染。
  * 纯函数：同输入同输出，不依赖时间或随机数（STANDARDS §5）。
  *
  * 新增的两个诊断视角（Phase 3C）：
- * - `interior`：相机在室内站立高度，沿主空间长轴横看，用来检查家具与净空。
+ * - `interior`：相机在室内站立高度朝向空间中心，用来检查家具与净空。
  * - `cutaway`：东南斜上的剖视，水平面切掉屋面上部、并切掉南 / 东近侧墙，让室内可见。
  *   裁剪面随相机参数传给页面（`CameraSpec.clippingPlanes`），由 page/main.ts 照抄给 three。
  */
 
-export const VIEW_NAMES = ['south', 'east', 'north', 'west', 'top', 'iso-se', 'iso-nw', 'interior', 'cutaway'] as const;
+import { XZ_MAX, XZ_MIN, Y_MAX } from '@pg/core/coord';
+import { z } from 'zod';
+
+export const VIEW_NAMES = [
+  'south',
+  'east',
+  'north',
+  'west',
+  'top',
+  'iso-se',
+  'iso-nw',
+  'iso-sw',
+  'iso-ne',
+  'interior',
+  'cutaway',
+] as const;
 
 export type ViewName = (typeof VIEW_NAMES)[number];
 
@@ -27,6 +42,43 @@ export interface BBox {
   readonly max: readonly [number, number, number];
 }
 
+/** 局部取景采用 probe 同款半开盒 [min, max)，上界允许位于世界最后一格之外。 */
+export interface ViewFocus {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
+}
+
+// 保持工具 JSON Schema 与 probe 一致，使用长度为 3 的整数数组，以兼容不支持 prefixItems 的客户端。
+function focusPoint(end: 0 | 1) {
+  return z
+    .array(z.int())
+    .length(3)
+    .refine(
+      (p): p is [number, number, number] =>
+        p.length === 3 &&
+        p.every((n, axis) => (axis === 1 ? n >= end && n <= Y_MAX + end : n >= XZ_MIN + end && n <= XZ_MAX + end)),
+      { error: 'focus 坐标超出可见世界范围，y 从 0 起' },
+    );
+}
+
+/** Agent 与渲染入口共用约束，避免模型参数在启动渲染后才被拒绝。 */
+export const ViewFocusSchema = z.strictObject({ min: focusPoint(0), max: focusPoint(1) }).superRefine((box, ctx) => {
+  for (const axis of [0, 1, 2] as const) {
+    const span = box.max[axis] - box.min[axis];
+    if (span < 1 || span > 65535)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['max', axis],
+        message: 'focus 半开盒须满足 min < max，单轴跨度 1–65535 格',
+      });
+  }
+});
+
+/** 诊断相机会自行定位房间或切墙，不叠加局部裁剪。 */
+export function supportsFocus(views: readonly ViewName[]): boolean {
+  return views.every((view) => view !== 'interior' && view !== 'cutaway');
+}
+
 export interface CameraSpec {
   readonly position: readonly [number, number, number];
   readonly target: readonly [number, number, number];
@@ -36,6 +88,8 @@ export interface CameraSpec {
   readonly top: number;
   readonly bottom: number;
   readonly near: number;
+  /** 室内透视的垂直视场角，其他视角正交。 */
+  readonly fov?: number;
   readonly far: number;
   /** 诊断视角的全局裁剪面；缺省不裁剪，页面按顺序设给 three。 */
   readonly clippingPlanes?: readonly ClipPlane[];
@@ -50,6 +104,12 @@ export interface ViewFrame {
 }
 
 type Vec = readonly [number, number, number];
+
+/** 无语义墙组时实测的脚下支撑格和水平观察方向。 */
+export interface InteriorPose {
+  readonly floor: Vec;
+  readonly facing: readonly [number, number];
+}
 
 function add(a: Vec, b: Vec): Vec {
   return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
@@ -83,25 +143,21 @@ function viewBasis(view: ViewName): { d: Vec; up: Vec } {
       return { d: [-1, 0, 0], up: [0, 1, 0] };
     case 'top':
       return { d: [0, 1, 0], up: [0, 0, -1] };
-    case 'iso-se': {
-      const ce = Math.cos(30 * DEG);
-      const se = Math.sin(30 * DEG);
-      return { d: [ce * Math.SQRT1_2, se, ce * Math.SQRT1_2], up: [0, 1, 0] };
-    }
-    case 'iso-nw': {
-      const ce = Math.cos(30 * DEG);
-      const se = Math.sin(30 * DEG);
-      return { d: [-ce * Math.SQRT1_2, se, -ce * Math.SQRT1_2], up: [0, 1, 0] };
+    case 'iso-se':
+    case 'iso-nw':
+    case 'iso-sw':
+    case 'iso-ne': {
+      const diagonal = Math.cos(30 * DEG) * Math.SQRT1_2;
+      const x = view === 'iso-se' || view === 'iso-ne' ? diagonal : -diagonal;
+      const z = view === 'iso-se' || view === 'iso-sw' ? diagonal : -diagonal;
+      return { d: [x, Math.sin(30 * DEG), z], up: [0, 1, 0] };
     }
     case 'interior':
       // 实际机位在 interiorFrame 里按长轴算；这里只提供默认值。
       return { d: [1, 0, 0], up: [0, 1, 0] };
     case 'cutaway':
       // 与 iso-se 同一方位，靠 clippingPlanes 去掉屋面与近侧墙。
-      return {
-        d: [Math.cos(30 * DEG) * Math.SQRT1_2, Math.sin(30 * DEG), Math.cos(30 * DEG) * Math.SQRT1_2],
-        up: [0, 1, 0],
-      };
+      return viewBasis('iso-se');
   }
 }
 
@@ -218,17 +274,76 @@ function framed(view: ViewName, lo: Vec, hi: Vec, width: number, height: number)
   };
 }
 
-/** 室内人眼视角：站在长轴一端、眼高 1.6，水平望向主空间中心。 */
-function interiorFrame(lo: Vec, hi: Vec, width: number, height: number): ViewFrame {
+type Occupied = (x: number, y: number, z: number) => boolean;
+
+/** 靠墙常有通高书架，长轴中心也可能是桌面。按实际落格选取能看向室内的站位。
+ * 只查有限候选与近处视线，不随巨大场地面积或对角线长度增长。 */
+function interiorPosition(lo: Vec, hi: Vec, target: Vec, fallback: Vec, occupied: Occupied): Vec {
+  const eye = Math.floor(target[1]);
+  let best = fallback;
+  let score = -1;
+  const offsets = (size: number): number[] =>
+    [
+      ...new Set([1, size - 2, 2, size - 3, Math.floor(size / 2), Math.floor(size / 3), Math.floor((2 * size) / 3)]),
+    ].filter((n) => n > 0 && n < size - 1);
+  const xs = offsets(hi[0] - lo[0]);
+  const zs = offsets(hi[2] - lo[2]);
+  for (const i of xs) {
+    for (const j of zs) {
+      const x = lo[0] + i;
+      const z = lo[2] + j;
+      if (occupied(x, lo[1], z) || occupied(x, eye, z)) continue;
+      const dx = target[0] - (x + 0.5);
+      const dz = target[2] - (z + 0.5);
+      const distance = Math.hypot(dx, dz);
+      if (distance < 0.5) continue;
+      // 中央视线和两侧各一条，两侧的柜体不应占满近景。
+      let visible = 0;
+      for (const side of [0, -0.9, 0.9]) {
+        for (let d = 0.25; d <= Math.min(distance, 6); d += 0.25) {
+          const u = Math.floor(x + 0.5 + (d * (dx - dz * side)) / distance);
+          const v = Math.floor(z + 0.5 + (d * (dz + dx * side)) / distance);
+          if (u < lo[0] || u >= hi[0] || v < lo[2] || v >= hi[2] || occupied(u, eye, v)) break;
+          visible += side === 0 ? 2 : 1;
+        }
+      }
+      const value = visible + Math.min(distance, 20) / 20;
+      if (value > score) {
+        score = value;
+        best = [x + 0.5, target[1], z + 0.5];
+      }
+    }
+  }
+  return best;
+}
+
+/** 室内人眼视角，眼高 1.6，水平望向主空间中心。 */
+function interiorFrame(
+  lo: Vec,
+  hi: Vec,
+  width: number,
+  height: number,
+  occupied?: Occupied,
+  pose?: InteriorPose,
+): ViewFrame {
   const size: Vec = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
   const c: Vec = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
   const alongX = size[0] >= size[2];
   const length = alongX ? size[0] : size[2];
   const across = alongX ? size[2] : size[0];
-  const inset = Math.min(1, length / 4);
+  const inset = Math.min(1.85, length / 3);
   const eyeY = Math.max(lo[1] + 0.1, Math.min(lo[1] + INTERIOR_EYE_HEIGHT, hi[1] - 0.1));
-  const target: Vec = [c[0], eyeY, c[2]];
-  const position: Vec = alongX ? [lo[0] + inset, eyeY, c[2]] : [c[0], eyeY, lo[2] + inset];
+  let target: Vec;
+  let position: Vec;
+  if (pose) {
+    const [x, y, z] = pose.floor;
+    position = [x + 0.5, y + 1 + INTERIOR_EYE_HEIGHT, z + 0.5];
+    target = add(position, [2 * pose.facing[0], 0, 2 * pose.facing[1]]);
+  } else {
+    target = [c[0], eyeY, c[2]];
+    const fallback: Vec = alongX ? [lo[0] + inset, eyeY, c[2]] : [c[0], eyeY, lo[2] + inset];
+    position = occupied ? interiorPosition(lo, hi, target, fallback, occupied) : fallback;
+  }
 
   const zAxis = normalize([position[0] - target[0], 0, position[2] - target[2]]);
   const up: Vec = [0, 1, 0];
@@ -288,20 +403,38 @@ function cutawayHeight(lo: Vec, hi: Vec): number {
 }
 
 /** 算一个视角的相机与取景（RENDER-SPEC §5.3）。 */
-export function viewFrame(view: ViewName, bbox: BBox, width: number, height: number): ViewFrame {
+export function viewFrame(
+  view: ViewName,
+  bounds: BBox,
+  width: number,
+  height: number,
+  room?: BBox,
+  occupied?: Occupied,
+  pose?: InteriorPose,
+): ViewFrame {
+  const diagnostic = view === 'interior' || view === 'cutaway';
+  const bbox = diagnostic && room !== undefined ? room : bounds;
   const lo: Vec = [bbox.min[0], bbox.min[1], bbox.min[2]];
   const hi: Vec = [bbox.max[0] + 1, bbox.max[1] + 1, bbox.max[2] + 1];
 
-  if (view === 'interior') return interiorFrame(lo, hi, width, height);
+  if (view === 'interior') {
+    const frame =
+      room === undefined
+        ? interiorFrame(lo, hi, width, height, undefined, pose)
+        : interiorFrame(lo, hi, width, height, occupied);
+    return room === undefined && pose === undefined ? frame : { ...frame, camera: { ...frame.camera, fov: 72 } };
+  }
   if (view === 'cutaway') {
-    const cutY = cutawayHeight(lo, hi);
+    // 避开恰与墙内表面重合的裁剪面，双面材质即使只剩背面也会挡住室内。
+    const margin = room === undefined ? 0 : 0.01;
+    const cutY = cutawayHeight(lo, hi) - margin;
     // 取景用被裁剪后的可见体积：水平面以上不再算入画幅。
     const visibleHi: Vec = [hi[0], cutY, hi[2]];
     const frame = framed('cutaway', lo, visibleHi, width, height);
     const clippingPlanes: ClipPlane[] = [{ normal: [0, -1, 0], constant: cutY }];
     // 东南斜视的近侧两面墙是主要遮挡：房间够深时一并切掉，露出家具。
-    if (hi[0] - lo[0] >= 3) clippingPlanes.push({ normal: [-1, 0, 0], constant: hi[0] - 1 });
-    if (hi[2] - lo[2] >= 3) clippingPlanes.push({ normal: [0, 0, -1], constant: hi[2] - 1 });
+    if (hi[0] - lo[0] >= 3) clippingPlanes.push({ normal: [-1, 0, 0], constant: hi[0] - 1 - margin });
+    if (hi[2] - lo[2] >= 3) clippingPlanes.push({ normal: [0, 0, -1], constant: hi[2] - 1 - margin });
     return { ...frame, camera: { ...frame.camera, clippingPlanes } };
   }
   return framed(view, lo, hi, width, height);

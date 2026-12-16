@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- run-9 负例、合成正例与误报回归共用同一套离线 fixture。 */
+/* run-9 负例、合成正例与误报回归共用同一套离线 fixture。 */
 /**
  * design-conformance 的离线回归：run-9 负例、合成 gable / flat 正例、run provenance fail-closed、参数 / 缺文件错误。
  * 只读本地 fixture 与临时文件；不联网、不启动 Chrome、不调用模型。
@@ -345,6 +345,37 @@ function rewriteEvents(runDir: string, transform: (event: EventLine) => EventLin
   }
   writeFileSync(path, `${out.join('\n')}\n`, 'utf8');
 }
+
+test('偶数跨薄壳双坡允许两列脊，拒绝宽顶、偏脊、断坡与脊下填实的台阶', () => {
+  const registry = loadRegistry();
+  const state = parseState(registry.table, 'deepslate_tiles');
+  const spec = syntheticSpec({ form: 'gable', pitchDegrees: 30, eaveHeight: 5, ridgeHeight: 8 });
+  const shape = (heights: number[], options: { rotate?: boolean; solid?: boolean; hole?: boolean } = {}) => {
+    const grid = createGrid(registry.table);
+    const call = grid.defineCall('set', 23, {});
+    for (const [i, top] of heights.entries()) {
+      for (let j = 0; j < 14; j += 1) {
+        if (options.hole && j === 3 && i === 5) continue;
+        const [x, z] = options.rotate ? [i, j] : [j, i];
+        for (let y = options.solid ? 5 : top; y <= top; y += 1) grid.set(x, y, z, state, 0, call);
+      }
+    }
+    return evaluateRoof(spec, grid);
+  };
+  const slopes = [5, 5, 5, 6, 7, 8, 8, 7, 6, 5, 5, 5];
+  for (const rotate of [false, true]) {
+    const result = shape(slopes, { rotate });
+    assert.equal(result.actual.form, 'gable');
+    assert.equal(result.actual.ridgeWidth, 2);
+    assert.equal(result.actual.pitchDegrees, 31);
+    assert.ok(result.checks.every((check) => check.status === 'pass'));
+  }
+  assert.equal(shape(slopes, { solid: true }).actual.form, 'stepped');
+  assert.equal(shape(slopes, { hole: true }).actual.form, 'stepped');
+  assert.equal(shape([5, 6, 7, 8, 8, 8, 8, 7, 6, 5]).actual.form, 'stepped');
+  assert.equal(shape([5, 6, 7, 8, 8, 7, 6, 5, 5, 5]).actual.form, 'stepped');
+  assert.equal(shape([5, 6, 7, 8, 7, 7, 8, 7, 6, 5]).actual.form, 'stepped');
+});
 
 test('run-9 纯函数：stepped / 45° / 脊线 10，四类屋面检查全部 hard fail', () => {
   const evaluation = evaluateRoof(run9Spec(), run9Grid());

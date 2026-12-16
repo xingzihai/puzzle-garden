@@ -105,7 +105,7 @@ export const MASSING_NO_HOST =
 export const MASSING_ABORTED = '草模子运行已中止并清理，随父 run 取消。';
 export const MASSING_REJECTED_WALL = '未启动；剩余墙钟或窗口不允许。';
 export const MASSING_REPLAY_MISSING = '回放模式下没有该 callId 的 subrun 记录，未执行。';
-export const MASSING_IMAGE_SKIPPED = '累计图片已超过上限，未附合成图（引用仍有效）。';
+export const MASSING_IMAGE_SKIPPED = '当前保留图片已超过上限，未附合成图（引用仍有效）。';
 
 export interface MassingSuccessFacts {
   readonly id: string;

@@ -8,7 +8,7 @@
  */
 
 /** 与 packages/modeling/model.d.ts 逐字符相同的声明文本（含末尾换行）。 */
-export const MODEL_DECLARATION = `// 模型可见声明（docs/MODELING-SPEC.md §3）：与 src/declaration.ts 的 MODEL_DECLARATION 同源，由 declaration.test.ts 校验。
+export const MODEL_DECLARATION = `// 模型可见声明（docs/GEOMETRY-RENDERING.md §4.1）：与 src/declaration.ts 的 MODEL_DECLARATION 同源，由 declaration.test.ts 校验。
 // 模型代码入口：export default function build(model: Model): void；无 import、无异步、不返回结果。
 // 数值约定：坐标与顶点允许有限浮点，绝对值 ≤ 100000；色值为小写 #rrggbb；变换为 Euler XYZ 弧度，缩放各轴 > 0。
 

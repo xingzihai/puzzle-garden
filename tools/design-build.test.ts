@@ -15,10 +15,13 @@ import { loadRegistry } from '@pg/blocks/load';
 import type { Config } from '@pg/config';
 import { writeArchive } from '@pg/core/archive';
 import { API_VERSION, createWorld } from '@pg/geometry';
+import { exampleRequirements, exampleScheme } from '@pg/interaction/example';
+import { DesignScheme } from '@pg/interaction/schema';
 import { DEFAULT_SESSION_ROOT } from '@pg/interaction/store';
 import type { ChatClient } from '@pg/llm/client';
 
 import { runDesignAgent } from './design-agent.ts';
+import { buildSeedCode } from './build-seed.ts';
 import type { DesignBuildStartInfo } from './design-build-runner.ts';
 import { startDesignBuild } from './design-build-runner.ts';
 import {
@@ -121,6 +124,7 @@ test('--dry-run 读取 design / task / gates，装配 fixed authority，且不�
     assert.match(text, /buildSheet conflicts: \d+ \[/);
     assert.match(text, /build-sheet\.json: .*build-sheet\.json/);
     assert.match(text, /build-sheet\.md: .*build-sheet\.md/);
+    assert.match(text, /seed code: [1-9]\d* 字符/);
 
     const session = readDesignSession(dir);
     const raw = await readFile(join(dir, 'build-task.md'), 'utf8');
@@ -200,6 +204,169 @@ test('--dry-run 读取 design / task / gates，装配 fixed authority，且不�
     assert.equal(input.mode, 'live');
     assert.equal(input.seed, 0);
     assert.deepEqual(input.limits, { maxCostCny: 3.5, maxTurns: null, wallMs: 2_400_000, submitWindow: 3 });
+
+    // BuildSheet → 施工骨架作为 initialDraft 注入；同一合同确定性生成。
+    const seedCode = buildSeedCode(session.buildSheet, session.spec);
+    assert.ok(seedCode !== null);
+    assert.deepEqual(input.initialDraft, { code: seedCode });
+    assert.match(input.initialDraft.code, /export default function build\(w: World\): void/);
+    assert.match(input.initialDraft.code, /w\.floorPlate\(/);
+    assert.match(input.initialDraft.code, /w\.walls\(/);
+    assert.match(input.initialDraft.code, /w\.opening\(/);
+    // 示例方案是 gable 屋面：BuildSheet 无 ridge 字段，种子按内部矩形 12×10 推导 ridge x。
+    assert.match(input.initialDraft.code, /w\.roof\(/);
+    assert.match(input.initialDraft.code, /kind: 'gable',\n {4}ridge: 'x',/);
+    assert.match(input.initialDraft.code, /由内部矩形 12×10 按 design-expand width>=depth 规则推导/);
+    assert.doesNotMatch(input.initialDraft.code, /屋面方向不确定/);
+
+    // 没有可用结构对象时不塞空骨架，设计→构建仍可走原路径。
+    const emptyInput = designRunnerInput(
+      { ...session, buildSheet: { ...session.buildSheet, objects: [] } },
+      { seed: options.seed, limits: designRunLimits(options), config: null },
+    );
+    assert.equal(emptyInput.initialDraft, undefined);
+  });
+});
+
+test('readDesignSession 从 session.json 解析匹配 spec 的 confirmed scheme，seed 恢复墙厚并传入 runner input', async () => {
+  await withTempDir(async (root) => {
+    const dir = await exampleSession(root, 'ses-confirmed-scheme');
+    const base = exampleScheme();
+    const scheme = DesignScheme.parse({
+      ...base,
+      meta: { ...base.meta, status: 'confirmed' },
+      // 只改变墙厚，墙顶保持在檐口 y=5，不能扩到屋脊 y=8。
+      elements: base.elements.map((element) => (element.kind === 'wall' ? { ...element, thickness: 2 } : element)),
+    });
+    await writeFile(
+      join(dir, 'session.json'),
+      `${JSON.stringify({ confirmedDesignRevision: 1, designs: [scheme] })}\n`,
+      'utf8',
+    );
+    const session = readDesignSession(dir);
+    assert.ok(session.confirmedScheme !== undefined && session.confirmedScheme !== null);
+    assert.equal(session.confirmedScheme.meta.id, session.spec.schemeId);
+    assert.equal(session.confirmedScheme.meta.revision, session.spec.schemeRevision);
+
+    const code = buildSeedCode(session.buildSheet, session.spec, session.confirmedScheme);
+    assert.ok(code !== null);
+    assert.match(code, /thickness 2（来自 scheme）/);
+    assert.match(code, /thickness: 2,/);
+    assert.match(code, /height: 4,\n {4}thickness: 2,/);
+    const options = parseDesignBuildArgs(['--dry-run', '--session-dir', dir]);
+    const assembly = { seed: options.seed, limits: designRunLimits(options), config: null };
+    const input = designRunnerInput(session, assembly);
+    assert.deepEqual(input.initialDraft, { code });
+
+    // 手工构造的旧 DesignSession 可以没有 confirmedScheme 字段：按无 scheme 回退 thickness 1。
+    const legacySession = { ...session, confirmedScheme: undefined };
+    const legacyInput = designRunnerInput(legacySession, assembly);
+    assert.ok(legacyInput.initialDraft !== undefined);
+    assert.match(legacyInput.initialDraft.code, /thickness 1（BuildSheet 未给墙厚）/);
+
+    // confirmed revision 不匹配 / 非 confirmed / 坏 session.json：返回 null，不抛错。
+    await writeFile(
+      join(dir, 'session.json'),
+      `${JSON.stringify({
+        confirmedDesignRevision: 2,
+        designs: [scheme, { ...scheme, meta: { ...scheme.meta, revision: 2 } }],
+      })}\n`,
+      'utf8',
+    );
+    assert.equal(readDesignSession(dir).confirmedScheme, null);
+    await writeFile(
+      join(dir, 'session.json'),
+      `${JSON.stringify({
+        confirmedDesignRevision: 1,
+        designs: [{ ...scheme, meta: { ...scheme.meta, status: 'review' } }],
+      })}\n`,
+      'utf8',
+    );
+    assert.equal(readDesignSession(dir).confirmedScheme, null);
+    await writeFile(join(dir, 'session.json'), '{not json\n', 'utf8');
+    assert.equal(readDesignSession(dir).confirmedScheme, null);
+  });
+});
+
+test('confirmedDesignRevision 严格校验：坏类型 / 不存在 revision 不回退 designs.at(-1)，也不污染 verified mapping；缺失字段兼容回退 spec revision', async () => {
+  await withTempDir(async (root) => {
+    const dir = await exampleSession(root, 'ses-confirmed-revision');
+    const base = exampleScheme();
+    const scheme = DesignScheme.parse({
+      ...base,
+      meta: { ...base.meta, status: 'confirmed' },
+    });
+    const writeSession = async (payload: Record<string, unknown>): Promise<void> => {
+      await writeFile(join(dir, 'session.json'), `${JSON.stringify(payload)}\n`, 'utf8');
+    };
+
+    // 缺 confirmedDesignRevision 字段：按既有 contract 回退 spec.schemeRevision，并要求 status=confirmed。
+    await writeSession({ designs: [scheme] });
+    const fallback = readDesignSession(dir);
+    assert.ok(fallback.confirmedScheme !== undefined && fallback.confirmedScheme !== null);
+    assert.equal(fallback.confirmedScheme.meta.revision, fallback.spec.schemeRevision);
+
+    // 显式 null 视为未确认：不得回退 spec revision，也不得污染 verified mapping。
+    await writeSession({ confirmedDesignRevision: null, designs: [scheme] });
+    assert.equal(readDesignSession(dir).confirmedScheme, null);
+    await writeSession({
+      confirmedDesignRevision: null,
+      requirements: exampleRequirements(),
+      designs: [scheme],
+    });
+    const unconfirmed = readDesignSession(dir);
+    assert.equal(unconfirmed.confirmedScheme, null);
+    assert.deepEqual(unconfirmed.verifiedMapping.schemes, {});
+    const options = parseDesignBuildArgs(['--dry-run', '--session-dir', dir]);
+    const unconfirmedInput = designRunnerInput(unconfirmed, {
+      seed: options.seed,
+      limits: designRunLimits(options),
+      config: null,
+    });
+    assert.ok(unconfirmedInput.initialDraft !== undefined);
+    assert.match(unconfirmedInput.initialDraft.code, /thickness 1（BuildSheet 未给墙厚）/);
+
+    // 坏类型 / 非正整数：不得忽略后回退 spec revision。
+    for (const bad of ['1', 1.5, 0, -1, true, { revision: 1 }] as const) {
+      await writeSession({ confirmedDesignRevision: bad, designs: [scheme] });
+      assert.equal(readDesignSession(dir).confirmedScheme, null, JSON.stringify(bad));
+    }
+
+    // 指向不存在的 revision：designs.at(-1) 恰好是 spec 版本的 confirmed scheme，也必须 fail closed。
+    await writeSession({ confirmedDesignRevision: 2, designs: [scheme] });
+    const missingRevision = readDesignSession(dir);
+    assert.equal(missingRevision.confirmedScheme, null);
+
+    // 同一坏场景下带 requirements 时 trustedVerifiedObjects 也不能采用末尾 design。
+    await writeSession({
+      confirmedDesignRevision: 2,
+      requirements: exampleRequirements(),
+      designs: [scheme],
+    });
+    const polluted = readDesignSession(dir);
+    assert.equal(polluted.confirmedScheme, null);
+    assert.deepEqual(polluted.verifiedMapping.schemes, {});
+
+    // 有效 revision 时 planner 仍正常产出 verified mapping（证明上一条不是因缺少 requirements 恒空）。
+    await writeSession({
+      confirmedDesignRevision: 1,
+      requirements: exampleRequirements(),
+      designs: [scheme],
+    });
+    const trusted = readDesignSession(dir);
+    assert.ok(trusted.confirmedScheme !== undefined && trusted.confirmedScheme !== null);
+    assert.deepEqual(trusted.verifiedMapping.schemes['scheme-tea']?.['detail-d-eave'], ['roof']);
+
+    // 命中 revision 但 schemeId 与 spec 不一致：不得采用。
+    await writeSession({
+      confirmedDesignRevision: 1,
+      designs: [{ ...scheme, meta: { ...scheme.meta, status: 'confirmed', id: 'scheme-other' } }],
+    });
+    assert.equal(readDesignSession(dir).confirmedScheme, null);
+
+    // 同 revision 出现多条设计：歧义 fail closed，不猜第一条/最后一条。
+    await writeSession({ confirmedDesignRevision: 1, designs: [scheme, scheme] });
+    assert.equal(readDesignSession(dir).confirmedScheme, null);
   });
 });
 
@@ -237,6 +404,39 @@ test('缺文件 / 非法 gates / 非法 session / 缺节题面都返回 2', asyn
     await writeFile(join(noSections, 'build-task.md'), '# 缺节\n\n## 一、只有一节\n', 'utf8');
     assert.equal(await runDesignBuild(['--dry-run', '--session-dir', noSections], { io: brokenTask.io }), 2);
     assert.ok(brokenTask.err.some((line) => line.includes('无法截取一至四节')));
+  });
+});
+
+async function confirmedSession(root: string, id: string): Promise<string> {
+  const code = await runDesignAgent(
+    ['--mock', 'tools/fixtures/design-agent-mock.json', '--out', root, '--session', id, '--answers', '["yes"]'],
+    { io: silent },
+  );
+  assert.equal(code, 0);
+  return join(root, id);
+}
+
+test('真实构建不会把待确认的草案或与已确认版本混装的简报交给模型', async () => {
+  await withTempDir(async (root) => {
+    const draft = await exampleSession(root, 'ses-draft');
+    const dir = await confirmedSession(root, 'ses-confirmed');
+    const captured = capture();
+    let calls = 0;
+    const deps: DesignBuildDeps = {
+      io: captured.io,
+      loadConfig: () => liveConfig({ liveConfirm: true }),
+      createLiveClient: () => {
+        calls += 1;
+        throw new Error('不应创建 client');
+      },
+    };
+    const run = (path: string) => runDesignBuild(['--live', '--session-dir', path], deps);
+    assert.equal(await run(draft), 2);
+    assert.match(captured.err.at(-1) ?? '', /尚未确认/);
+    await writeFile(join(dir, 'gates.json'), '{}');
+    assert.equal(await run(dir), 2);
+    assert.match(captured.err.at(-1) ?? '', /简报不一致/);
+    assert.equal(calls, 0);
   });
 });
 
@@ -306,15 +506,17 @@ test('参数：模式二选一、session 来源互斥、上限校验与 help', a
 
 test('startDesignBuild 包装 RunWriter 转发事件，并返回 runDir / delivery / 渲染图', async () => {
   await withTempDir(async (root) => {
-    const dir = await exampleSession(root, 'ses-runner');
+    const dir = await confirmedSession(root, 'ses-runner');
     const out = join(root, 'runs');
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     const seen: string[] = [];
     const started: { value: DesignBuildStartInfo | null } = { value: null };
     let seenBuildSheet: string | undefined;
+    let seenInitialDraft: { readonly code: string } | undefined;
     let seenExpectedObjects = 0;
     const fakeRun: NonNullable<DesignBuildDeps['runRun']> = (input, deps) => {
       seenBuildSheet = input.initialBuildSheet;
+      seenInitialDraft = input.initialDraft;
       seenExpectedObjects = deps.check.expectedObjects?.length ?? 0;
       const archive = writeArchive(createWorld(loadRegistry().table).compose().grid, API_VERSION);
       deps.check.onCheckArchive?.(archive);
@@ -388,6 +590,13 @@ test('startDesignBuild 包装 RunWriter 转发事件，并返回 runDir / delive
     assert.ok(existsSync(join(result.runDir, 'conformance-evidence.json')));
     const session = readDesignSession(dir);
     assert.equal(seenBuildSheet, session.buildSheet.markdown);
+    const seedCode = buildSeedCode(session.buildSheet, session.spec, session.confirmedScheme);
+    assert.ok(seedCode !== null);
+    assert.deepEqual(seenInitialDraft, { code: seedCode });
+    assert.match(seenInitialDraft.code, /w\.walls\(/);
+    assert.match(seenInitialDraft.code, /w\.opening\(/);
+    assert.match(seenInitialDraft.code, /w\.roof\(/);
+    assert.match(seenInitialDraft.code, /kind: 'gable',\n {4}ridge: 'x',/);
     assert.equal(seenExpectedObjects, session.buildSheet.expectedObjects.length);
     const artifact = JSON.parse(await readFile(join(dir, 'build-sheet.json'), 'utf8')) as {
       readonly tool?: unknown;

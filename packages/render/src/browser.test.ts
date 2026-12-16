@@ -80,6 +80,9 @@ class FakeBrowser {
   readonly #version: string;
   readonly #pid: number | null;
   closed = false;
+  get connected(): boolean {
+    return !this.closed;
+  }
   constructor(options: { version?: string; pid?: number | null; page: FakePage }) {
     this.#version = options.version ?? 'Chrome/154.0.8037.97';
     this.#pid = options.pid === undefined ? 4242 : options.pid;
@@ -195,6 +198,22 @@ test('拿不到主进程 pid → crashed', async () => {
     () => host.version(Date.now() + 5000),
     (e: unknown) => e instanceof BrowserFailure && e.kind === 'crashed',
   );
+});
+
+test('页面初始化失败按清理前的连接状态区分崩溃和普通页面错误', async () => {
+  for (const disconnected of [false, true]) {
+    const browser = new FakeBrowser({ page: new FakePage({}) });
+    browser.newPage = async () => {
+      browser.closed = disconnected;
+      throw new Error('Requesting main frame too early!');
+    };
+    const host = hostWith(async () => browser as unknown as Browser);
+    await assert.rejects(
+      () => host.renderViews(new Uint8Array(0), [], 256, 256, Date.now() + 5000),
+      (e: unknown) => e instanceof BrowserFailure && e.kind === (disconnected ? 'crashed' : 'page-error'),
+    );
+    assert.equal(browser.closed, true);
+  }
 });
 
 test('WebGL 渲染器不含 SwiftShader → unsupported', async () => {

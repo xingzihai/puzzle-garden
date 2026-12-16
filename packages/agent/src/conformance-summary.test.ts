@@ -160,6 +160,48 @@ const extraRoof = item({
 });
 
 describe('formatConformanceSummary', () => {
+  it('存档实测洞口显示门窗尺寸和遮挡坐标，不展开大型差异 JSON，也不挤掉后续对象', () => {
+    const blockedWindow: DiffItem = {
+      ...unverifiedOpening,
+      status: 'fail',
+      actual: {
+        measurement: { actual: { planeAxis: 'z', plane: 8, glass: { width: 2, height: 2, sillY: 1, headY: 3 } } },
+        checks: [
+          { status: 'pass', severity: 'hard', detail: '窗高正确' },
+          { status: 'fail', severity: 'hard', detail: '外侧 1 格壳有遮挡 (1,2,9)=stone。\n' + '😀'.repeat(1000) },
+        ],
+      },
+      delta: { occlusion: { expected: '无遮挡', actual: { occluders: ['stone'.repeat(900)] }, delta: null } },
+    };
+    const narrowDoor: DiffItem = {
+      ...unverifiedOpening,
+      expectedId: 'opening:door',
+      status: 'fail',
+      actual: {
+        measurement: { actual: { planeAxis: 'x', plane: 6, aperture: { width: 1, height: 2, bottom: 1, top: 2 } } },
+        checks: [{ status: 'fail', severity: 'hard', detail: '门洞净宽少 1 格。' }],
+      },
+      delta: { width: { expected: 2, actual: 1, delta: -1 } },
+    };
+    const text = formatConformanceSummary(reportOf([blockedWindow, narrowDoor, failWall]));
+    assert.match(text, /实际 z=8 width=2 height=2 sillY=1 headY=3.*\(1,2,9\)=stone/);
+    assert.match(text, /实际 x=6 width=1 height=2 sillY=1 headY=3.*门洞净宽少 1 格.*Δ -1（width）/);
+    assert.match(text, /- FAIL wall:f1/);
+    assert.doesNotMatch(text, /无法读取|occluders|窗高正确/);
+    assert.equal(text.split('\n').length, 4);
+    assert.equal(text.isWellFormed(), true);
+    assert.ok(text.length <= 2500);
+  });
+
+  it('无法测量的洞口保留原因及阻断标志，不编造实际值', () => {
+    const actual = {
+      measurement: { actual: null },
+      checks: [{ status: 'unverified', severity: 'hard', detail: '找不到宿主墙。' }],
+    };
+    const text = formatConformanceSummary(reportOf([{ ...unverifiedOpening, actual }]));
+    assert.match(text, /实际 未取得洞口实测.*找不到宿主墙。.*（blocking）/);
+  });
+
   it('header 计数、非 pass 在前、pass 在后，并保留中文期望/实际/Δ 标签', () => {
     const text = formatConformanceSummary(reportOf([passSlab, failWall, failRoof, unverifiedOpening, extraRoof]));
     const lines = text.split('\n');
@@ -197,5 +239,26 @@ describe('formatConformanceSummary', () => {
     assert.ok(text.length <= 260, `length ${String(text.length)} > 260`);
     assert.ok(text.endsWith('…（已截断）'));
     assert.match(text, /^一致性（仅报告，不拦截）：blocking 3/);
+  });
+
+  it('pass 项很多时优先展开失败项，其余 PASS 压成一行 id 摘要', () => {
+    const passes = Array.from({ length: 8 }, (_, i) =>
+      item({
+        id: `expected:slab:${String(i)}`,
+        kind: 'slab',
+        expectedId: `slab:${String(i)}`,
+        actualId: `slab:${String(i)}-actual`,
+        status: 'pass',
+        expected: { bounds: { min: [0, 0, 0], max: [1, 1, 1] } },
+        actual: { bounds: { min: [0, 0, 0], max: [1, 1, 1] } },
+      }),
+    );
+    const text = formatConformanceSummary(reportOf([failWall, ...passes]));
+    const lines = text.split('\n');
+    assert.match(lines[0] ?? '', /blocking 1 \/ expected 9｜pass 8、fail 1/);
+    assert.match(lines[1] ?? '', /^- FAIL wall:f1 /);
+    assert.ok(lines.filter((line) => line.startsWith('- PASS slab:')).length <= 5);
+    assert.match(text, /- PASS 其余 3 项（未展开）：slab:5、slab:6、slab:7/);
+    assert.ok(!text.includes('PASS slab:5 期望'));
   });
 });

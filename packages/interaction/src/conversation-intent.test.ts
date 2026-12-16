@@ -252,4 +252,7 @@ test('intent 修订：revision+1、旧版本保留、未点名区域不变', asy
   assert.match(revisionText, /上一版 DesignIntent/);
   assert.match(revisionText, /南侧屋檐再深一点/);
   assert.match(revisionText, /未点名区域/);
+  assert.match(revisionText, /上一版方案事实自检/);
+  assert.match(revisionText, /体量：/);
+  assert.match(revisionText, /室内：/);
 });

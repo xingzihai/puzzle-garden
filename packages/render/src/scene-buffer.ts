@@ -9,7 +9,7 @@
 import type { BlockRegistry } from '@pg/blocks/registry';
 import type { Grid } from '@pg/core/grid';
 
-import type { BBox } from './camera.ts';
+import type { BBox, ViewFocus } from './camera.ts';
 import { isConnectionAware, MASK_EAST, MASK_NORTH, MASK_SOUTH, MASK_WEST, resolveModelId } from './mc-catalog.ts';
 import type { McAssetCatalog } from './mc-catalog.ts';
 import {
@@ -43,6 +43,7 @@ export type SceneBuild =
       readonly buffer: Uint8Array;
       readonly stats: SceneStatsCore;
       readonly bbox: BBox;
+      readonly room?: BBox;
       readonly paletteCount: number;
     }
   | { readonly kind: 'empty'; readonly belowGround: number }
@@ -67,8 +68,20 @@ const MAGIC_BYTES = new TextEncoder().encode(MAGIC);
 /** 与 mesh.ts 的连接集合一致：这些形态会画连接臂。 */
 const CONNECT_SHAPES: ReadonlySet<string> = new Set(['cube', 'glass', 'fence', 'wall', 'pane']);
 
-function connectionMask(grid: Grid, registry: BlockRegistry, x: number, y: number, z: number): number {
+function contains(box: ViewFocus, x: number, y: number, z: number): boolean {
+  return x >= box.min[0] && x < box.max[0] && y >= box.min[1] && y < box.max[1] && z >= box.min[2] && z < box.max[2];
+}
+
+function connectionMask(
+  grid: Grid,
+  registry: BlockRegistry,
+  x: number,
+  y: number,
+  z: number,
+  focus?: ViewFocus,
+): number {
   const isConnector = (dx: number, dz: number): boolean => {
+    if (focus !== undefined && !contains(focus, x + dx, y, z + dz)) return false;
     const cell = grid.get(x + dx, y, z + dz);
     if (cell === undefined) return false;
     return CONNECT_SHAPES.has(registry.info(cell.state).shape);
@@ -87,19 +100,31 @@ export function buildScene(
   registry: BlockRegistry,
   maxCells: number,
   catalog?: McAssetCatalog,
+  showSurface = true,
+  focus?: ViewFocus,
 ): SceneBuild {
   const accepted: Accepted[] = [];
   const fallback = new Set<string>();
   const simplified = new Map<string, number>();
   let belowGround = 0;
+  let hasBuilding = false;
+  const wallCalls = new Set(
+    grid
+      .calls()
+      .filter((call) => call.api === 'walls')
+      .map((call) => call.id),
+  );
+  const walls = new Map<number, { min: [number, number, number]; max: [number, number, number] }>();
   let skipped = 0;
   let officialCells = 0;
 
   for (const cell of grid.cells()) {
+    // 裁掉的格不参与几何、遮挡、资源统计和稠密格表的跨度/体积计算。
+    if (focus !== undefined && !contains(focus, cell.x, cell.y, cell.z)) continue;
     const info = registry.info(cell.state);
     const connected =
       catalog !== undefined && isConnectionAware(catalog, info.id)
-        ? connectionMask(grid, registry, cell.x, cell.y, cell.z)
+        ? connectionMask(grid, registry, cell.x, cell.y, cell.z, focus)
         : 0;
     const model = catalog === undefined ? 0 : resolveModelId(catalog, cell.state, connected);
     const item = paletteItem(cell.state, info, model);
@@ -107,18 +132,51 @@ export function buildScene(
       skipped += 1;
       continue;
     }
+    // y=0 的顶面与行走面齐平。地下、封闭基础和纯地面存档仍不单独出图。
+    if (cell.y <= 0) {
+      const above =
+        cell.y === 0 && showSurface && (focus === undefined || focus.max[1] > 1)
+          ? grid.get(cell.x, 1, cell.z)
+          : undefined;
+      if (cell.y < 0 || !showSurface || (above !== undefined && registry.info(above.state).shape === 'cube')) {
+        belowGround += 1;
+        continue;
+      }
+    } else {
+      hasBuilding = true;
+      if (wallCalls.has(cell.call)) {
+        const point: [number, number, number] = [cell.x, cell.y, cell.z];
+        const box = walls.get(cell.call);
+        if (box === undefined) walls.set(cell.call, { min: [...point], max: point });
+        else
+          for (const i of [0, 1, 2] as const) {
+            box.min[i] = Math.min(box.min[i], point[i]);
+            box.max[i] = Math.max(box.max[i], point[i]);
+          }
+      }
+    }
     if (item.fallback) fallback.add(info.id);
     if (item.paint === PAINT.small && item.model === 0)
       simplified.set(info.shape, (simplified.get(info.shape) ?? 0) + 1);
     if (item.model > 0) officialCells += 1;
-    if (cell.y <= 0) {
-      belowGround += 1;
-      continue;
-    }
     accepted.push({ x: cell.x, y: cell.y, z: cell.z, item });
   }
 
-  if (accepted.length === 0) return { kind: 'empty', belowGround };
+  // 全景仍要求地上建筑；局部允许只取 y=0 的地表铺装。
+  if (!hasBuilding && (focus === undefined || accepted.length === 0))
+    return { kind: 'empty', belowGround: belowGround + accepted.length };
+  // 以首层面积最大的完整围护为诊断视角参照，防止挑檐、步道、树将镜头推到屋外。
+  let room: BBox | undefined;
+  let area = 0;
+  for (const box of walls.values()) {
+    const w = box.max[0] - box.min[0] + 1;
+    const d = box.max[2] - box.min[2] + 1;
+    if (w < 4 || d < 4 || box.max[1] - box.min[1] < 1) continue;
+    if (room === undefined || box.min[1] < room.min[1] || (box.min[1] === room.min[1] && w * d > area)) {
+      room = box;
+      area = w * d;
+    }
+  }
   if (accepted.length > maxCells) return { kind: 'too-large', what: 'cells', value: accepted.length, limit: maxCells };
 
   let minX = Infinity;
@@ -153,7 +211,7 @@ export function buildScene(
   const paletteIndex = new Map<string, number>();
   for (const a of accepted) {
     const [r, g, b] = a.item.rgb;
-    const key = `${String(a.item.paint)},${a.item.params.join(',')},${String(r)},${String(g)},${String(b)},${String(a.item.model)}`;
+    const key = `${String(a.item.paint)},${a.item.params.join(',')},${String(r)},${String(g)},${String(b)},${String(a.item.model)},${String(a.item.surface)}`;
     if (!paletteIndex.has(key)) {
       paletteIndex.set(key, palette.length);
       palette.push(a.item);
@@ -189,7 +247,7 @@ export function buildScene(
     // 第 8 字节：params[3]（门 / 活板门 / 栅栏门的 open 等）；v2 再追加模型 id。
     buffer[offset + 7] = p.params[3];
     view.setUint16(offset + 8, p.model, true);
-    buffer[offset + 10] = 0;
+    buffer[offset + 10] = p.surface;
     buffer[offset + 11] = 0;
     offset += PALETTE_ITEM_BYTES_V2;
   }
@@ -198,7 +256,7 @@ export function buildScene(
     view.setUint16(offset + 2, a.y - minY, true);
     view.setUint16(offset + 4, a.z - minZ, true);
     const [r, g, b] = a.item.rgb;
-    const key = `${String(a.item.paint)},${a.item.params.join(',')},${String(r)},${String(g)},${String(b)},${String(a.item.model)}`;
+    const key = `${String(a.item.paint)},${a.item.params.join(',')},${String(r)},${String(g)},${String(b)},${String(a.item.model)},${String(a.item.surface)}`;
     view.setUint16(offset + 6, paletteIndex.get(key) ?? 0, true);
     offset += CELL_BYTES;
   }
@@ -221,5 +279,6 @@ export function buildScene(
     },
     bbox: { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
     paletteCount: palette.length,
+    ...(room === undefined ? {} : { room }),
   };
 }

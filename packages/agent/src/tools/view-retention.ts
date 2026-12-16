@@ -9,8 +9,18 @@
 
 import type { ImagePart, Message, TextPart } from '@pg/llm/schema';
 
-/** 同一立面合并计数：iso-se / iso-nw 共享 `iso`。 */
-export const VIEW_FACADES = ['south', 'east', 'north', 'west', 'top', 'iso', 'interior', 'cutaway'] as const;
+/** 相对的斜视共享额度，每个对角线保留两张，同轮查看四个方位时四张都能送达。 */
+export const VIEW_FACADES = [
+  'south',
+  'east',
+  'north',
+  'west',
+  'top',
+  'iso',
+  'iso-sw-ne',
+  'interior',
+  'cutaway',
+] as const;
 export type ViewFacade = (typeof VIEW_FACADES)[number];
 
 const TOKEN_TO_FACADE: Readonly<Record<string, ViewFacade>> = {
@@ -22,16 +32,25 @@ const TOKEN_TO_FACADE: Readonly<Record<string, ViewFacade>> = {
   iso: 'iso',
   'iso-se': 'iso',
   'iso-nw': 'iso',
+  'iso-sw': 'iso-sw-ne',
+  'iso-ne': 'iso-sw-ne',
   interior: 'interior',
   cutaway: 'cutaway',
+  // 草模视图名（overall / top / side）映射到与体素同一套立面桶，避免草模图永远不淘汰。
+  overall: 'iso',
+  side: 'south',
 };
 
 /**
- * 视角说明的宽松解析：允许 `south`、`south（南立面…）`、`"iso-se"` 等写法；
+ * 视角说明的宽松解析：允许 `south`、`south（南立面…）`、`"iso-se"`、`模型视图 overall` 等写法；
  * 排除 `top.png` / `south.jpg` 这类初始上下文里的文件名。
  */
 const VIEW_TOKEN =
-  /^\s*(?:[【[("'“]\s*)?(?:(?:view(?:_building)?|视角)\s*[:：]\s*)?(iso-se|iso-nw|iso|interior|cutaway|south|east|north|west|top)(?![a-z0-9_-])(?!\.(?:png|jpe?g|webp|gif)\b)/i;
+  /^\s*(?:[【[("'“]\s*)?(?:(?:(?:view(?:_building)?|视角)\s*[:：]\s*)|(?:模型视图\s*[:：]?\s*))?(iso(?:-[ns][ew])?|overall|side|interior|cutaway|south|east|north|west|top)(?![a-z0-9_-])(?!\.(?:png|jpe?g|webp|gif)\b)/i;
+
+const EXPLICIT_VIEW_PREFIX = /^\s*(?:(?:(?:view(?:_building)?|视角)\s*[:：]\s*)|(?:模型视图\s*[:：]?\s*))/i;
+const VIEW_WITH_DESCRIPTION =
+  /^\s*(?:[【[("'“]\s*)?(iso(?:-[ns][ew])?|overall|side|interior|cutaway|south|east|north|west|top)(?:\s*[】\])"'”]?\s*[（(]|\s+view\b)/i;
 
 /** 交付消息标记：中文“交付”或英文 delivery；命中后整条 user 消息里的图片都不裁。 */
 function isDeliveryText(text: string): boolean {
@@ -43,6 +62,18 @@ export function facadeOfLabel(text: string): ViewFacade | null {
   const match = VIEW_TOKEN.exec(text);
   if (match === null) return null;
   return TOKEN_TO_FACADE[(match[1] ?? '').toLowerCase()] ?? null;
+}
+
+/**
+ * 淘汰阶段只认明确视角标签：带 view:/视角:/模型视图 前缀，或视角名后跟说明（如 `south（南立面…）`）。
+ * initialContextMessage 用 JSON.stringify(name) 做无扩展名图片短名（如 `"south"`），裸名/图片短名不参与淘汰。
+ */
+function retentionFacadeOfLabel(text: string): ViewFacade | null {
+  if (text.trim().startsWith('"')) return null;
+  const facade = facadeOfLabel(text);
+  if (facade === null) return null;
+  if (EXPLICIT_VIEW_PREFIX.test(text)) return facade;
+  return VIEW_WITH_DESCRIPTION.test(text) ? facade : null;
 }
 
 type ContentPart = TextPart | ImagePart;
@@ -73,7 +104,7 @@ export function retainViewImages(messages: readonly Message[], maxPerFacade = 2)
     let currentFacade: ViewFacade | null = null;
     for (const [partIndex, part] of parts.entries()) {
       if (part.type === 'text') {
-        currentFacade = isDeliveryText(part.text) ? null : facadeOfLabel(part.text);
+        currentFacade = isDeliveryText(part.text) ? null : retentionFacadeOfLabel(part.text);
       } else if (!delivery) {
         // 连续多张图沿用最近一条视角说明；没有说明的图（初始参考图 / 草模合成图）facade=null，保留。
         refs.push({ message: messageIndex, part: partIndex, facade: currentFacade });

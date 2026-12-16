@@ -360,7 +360,7 @@ test('buildMeshScene 默认包含全部部件与灯光，setClipPlanes 可加可
   disposeMeshScene(meshScene);
 });
 
-test('clip 重导出与 scene.ts 同口径：范围取包围盒，none 给占位', () => {
+test('clipValueRange / clipPlaneFor：范围取包围盒，none 给占位', () => {
   const bounds = { min: [0, 0, 0] as const, max: [4, 6, 8] as const };
   assert.deepEqual(clipValueRange(bounds, 'x'), [0, 4]);
   assert.deepEqual(clipValueRange(bounds, 'none'), [0, 1]);

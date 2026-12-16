@@ -218,7 +218,12 @@ export async function runConversationMode(
   client: ChatClient,
   input: ConversationCliInput,
 ): Promise<DesignConversationResult> {
-  const resumeState = input.resume ? await loadSession(input.sessionId, { root: input.outDir }) : null;
+  const resumeState = await loadSession(input.sessionId, { root: input.outDir });
+  if (!input.resume && resumeState !== null) {
+    throw new ConversationCliError(
+      `会话 ${input.sessionId} 已存在，请用 --session ${input.sessionId} --resume 继续，或指定新会话名。`,
+    );
+  }
   if (input.resume && resumeState === null) {
     throw new ConversationCliError(`无法恢复：会话 ${input.sessionId} 在 ${input.outDir} 下不存在。`);
   }

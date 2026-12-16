@@ -8,7 +8,7 @@ import { test } from 'node:test';
 
 import * as THREE from 'three';
 
-import type { Bounds } from '@pg/design/schema';
+import type { Bounds } from '@pg/modeling/schema';
 
 import { applyPose, framingDistance, overallPose, resizeView, sidePose, topPose, VIEW_FOV_DEG } from './controls.ts';
 import type { OrbitLike, ResizableRenderer, ViewPose } from './controls.ts';

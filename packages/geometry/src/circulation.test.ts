@@ -368,6 +368,92 @@ test('R11 楼梯放不下给出合法 at 范围；端点可放、端点外 1 格
   );
 });
 
+test('stair 区分无共同占地和仅重叠一格，诊断不展示倒置区间或无效的改朝提示', () => {
+  const options = parse(stairSchema, {
+    kind: 'straight',
+    facing: 'north',
+    width: 3,
+    at: [-11, -6],
+    material,
+    from: { footprint: rect(-16, -8, 0, 2), y: 1 },
+    to: { footprint: rect(-16, -30, 0, -11), y: 13 },
+  });
+  const failure = (minZ: number) => {
+    let message = '';
+    assert.throws(
+      () => stairPlan(registry.table, { ...options, from: { footprint: rect(-16, minZ, 0, 2), y: 1 } }),
+      (error: Error) => {
+        message = error.message;
+        return true;
+      },
+    );
+    for (const match of message.matchAll(/∈\[(-?\d+), (-?\d+)\]/g))
+      assert.ok(Number(match[1]) <= Number(match[2]), message);
+    assert.doesNotMatch(message, /at 可取|可改为 facing|改用 spiral/);
+    return message;
+  };
+  const separate = failure(-8);
+  assert.match(separate, /需要 3×14 格.*z 轴无重叠，共同占地为空/);
+  assert.match(separate, /移动或扩展.*x∈\[-12, -10\]、z∈\[-18, -5\]/);
+  const narrow = failure(-11);
+  assert.match(narrow, /共同占地.*17×1 格.*z 还缺 13 格.*所有朝向都放不下/);
+  const adjusted = { footprint: rect(-12, -18, -10, -5) };
+  assert.doesNotThrow(() =>
+    stairPlan(registry.table, { ...options, from: { ...adjusted, y: 1 }, to: { ...adjusted, y: 13 } }),
+  );
+});
+
+test('stair 当且仅当其它朝向放得下时给出可执行的改向与起点区间', () => {
+  const common = rect(-3, -2, 6, 0);
+  const p = parse(stairSchema, {
+    kind: 'straight',
+    facing: 'north',
+    width: 3,
+    at: [0, 0],
+    material,
+    from: { footprint: common, y: 1 },
+    to: { footprint: common, y: 7 },
+  });
+  assert.throws(
+    () => stairPlan(registry.table, p),
+    /10×3 格.*z 还缺 5 格.*facing=east.*at 可取 x∈\[-2, 0\]、z∈\[-1, -1\].*可行朝向：east、west/,
+  );
+  for (const x of [-2, -1, 0])
+    assert.doesNotThrow(() => stairPlan(registry.table, { ...p, facing: 'east', at: [x, -1] }));
+});
+
+test('stair 螺旋入口按位置切换时不漏报可用中心，异形轮廓不把外包矩形当作合法范围', () => {
+  const common = rect(10, 10, 14, 14);
+  const spiral = parse(stairSchema, {
+    kind: 'spiral',
+    facing: 'east',
+    radius: 2,
+    at: [13, 12],
+    material,
+    from: { footprint: common, y: 1 },
+    to: { footprint: common, y: 17 },
+  });
+  assert.throws(() => stairPlan(registry.table, spiral), /at 可取 x∈\[12, 12\]、z∈\[12, 12\]/);
+  assert.doesNotThrow(() => stairPlan(registry.table, { ...spiral, at: [12, 12] }));
+  const curved = parse(stairSchema, {
+    kind: 'straight',
+    facing: 'east',
+    width: 1,
+    at: [11, 10],
+    material,
+    from: { footprint: { ...common, apse: true }, y: 1 },
+    to: { footprint: common, y: 3 },
+  });
+  assert.throws(
+    () => stairPlan(registry.table, curved),
+    (error: Error) => {
+      assert.match(error.message, /异形占地.*实际轮廓/);
+      assert.doesNotMatch(error.message, /at 可取|可行朝向/);
+      return true;
+    },
+  );
+});
+
 test('steps 不写 y ≤ 0 的格：门洞底 y=3 从地表仍可达门内', () => {
   const host = createWorld(registry.table);
   const w = host.world;

@@ -1,9 +1,9 @@
-/* eslint-disable max-lines -- 逐 must 视觉 / waiver / 截断回归共用同一组 fixture，集中在一个生成器测试文件里便于横向对照。 */
+/* 逐 must 视觉 / waiver / 截断回归共用同一组 fixture，集中在一个生成器测试文件里便于横向对照。 */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { compileBuildBrief } from './brief.ts';
-import type { BuildSpec } from './build.ts';
+import { BuildSpec } from './build.ts';
 import { exampleRequirements, exampleScheme } from './example.ts';
 import { ReviewReport } from './review.ts';
 import type { ReviewMeasurement, VisualReview } from './review.ts';
@@ -1325,4 +1325,286 @@ test('stale 设计版本的证据：provenance 必须 none，全量 waiver 也�
   assert.equal(report.provenance?.evidence, 'none');
   assert.notEqual(report.verdict.status, 'satisfied');
   assert.notEqual(report.nextAction.kind, 'accept');
+});
+
+test('clause not-met：生成含 expected / actual / location / evidence 的可定位缺陷，并填 nextAction 影响对象', () => {
+  const spec: BuildSpec = {
+    ...exampleSpec,
+    musts: [{ id: 'must-door-clear', text: '入口门洞净宽至少 1m。', source: 'detail' }],
+  };
+  const leaf = clauseLeaf('must-door-clear', 'c-door-clear', 'not-met', {
+    check: {
+      kind: 'opening',
+      id: 'check:door-clear:op-door',
+      objectRefs: ['opening:op-door'],
+      params: { expectedId: 'op-door', metric: 'clear' },
+    },
+    target: { metric: 'clear', value: 1, unit: 'm', relation: '>=' },
+    actual: 0.5,
+    reason: 'door-clear blocked',
+  });
+  const evidence = clauseEvidenceFor(spec, [{ mustId: 'must-door-clear', leaves: [leaf] }]);
+  const report = buildReviewReport({ spec, run: runFacts(spec), visual: PASS_VISUAL, evidence });
+
+  const mustDefect = report.defects.find((entry) => entry.id.startsWith('def-clause-'));
+  assert.ok(mustDefect);
+  assert.deepEqual(mustDefect.requirementIds, ['must-door-clear']);
+  assert.equal(mustDefect.severity, 'major');
+  assert.match(mustDefect.description, /c-door-clear/);
+  assert.match(mustDefect.description, /期望 clear >= 1 m/);
+  assert.match(mustDefect.description, /实测 0\.5/);
+  assert.match(mustDefect.evidence, /reason=door-clear blocked/);
+  assert.match(mustDefect.evidence, /位置：空间 sp-entry；构件 el-wall-north、op-door/);
+  assert.match(mustDefect.suggestedAction, /c-door-clear/);
+
+  assert.equal(report.nextAction.kind, 'targeted-revision');
+  assert.deepEqual(report.nextAction.affectedSpaceIds, ['sp-entry']);
+  assert.deepEqual(report.nextAction.affectedElementIds, ['el-wall-north', 'op-door']);
+
+  const again = buildReviewReport({ spec, run: runFacts(spec), visual: PASS_VISUAL, evidence });
+  assert.deepEqual(again.defects, report.defects);
+  assert.deepEqual(again.nextAction, report.nextAction);
+});
+
+test('must 级 not-met（无 clause）也生成可定位缺陷，不丢弃对象和证据摘要', () => {
+  const spec: BuildSpec = {
+    ...exampleSpec,
+    musts: [{ id: 'must-legacy', text: '入口门需保持通行。', source: 'detail' }],
+  };
+  const evidence = evidenceFor(spec, { status: () => 'not-met' });
+  const report = buildReviewReport({ spec, run: runFacts(spec), visual: PASS_VISUAL, evidence });
+  const found = report.defects.find((entry) => entry.id.startsWith('def-must-'));
+  assert.ok(found);
+  assert.deepEqual(found.requirementIds, ['must-legacy']);
+  assert.match(found.description, /必须项 must-legacy 未满足/);
+  assert.match(found.evidence, /must=must-legacy/);
+  assert.match(found.evidence, /object-must-legacy/);
+});
+
+test('unverified 建议具体到 probe / 看图 / 人工确认，并填入影响空间与家具', () => {
+  const spec: BuildSpec = {
+    ...exampleSpec,
+    musts: [{ id: 'must-qual', text: '木桌纹理需与方案协调。', source: 'detail' }],
+  };
+  const leaf = clauseLeaf('must-qual', 'must-qual#qual', 'unverified', {
+    kind: 'qualitative',
+    target: null,
+    actual: null,
+    check: {
+      kind: 'qualitative',
+      id: 'check:qualitative:must-qual:qual',
+      objectRefs: ['furniture:fu-table'],
+      params: {},
+    },
+    reason: '木纹需要看图确认',
+  });
+  const evidence = clauseEvidenceFor(spec, [{ mustId: 'must-qual', leaves: [leaf] }]);
+  const report = buildReviewReport({ spec, run: runFacts(spec), visual: PASS_VISUAL, evidence });
+
+  assert.equal(report.verdict.musts[0]?.status, 'unverified');
+  assert.equal(report.nextAction.kind, 'ask-user');
+  assert.match(report.nextAction.instructions, /必须项仍需看图 \/ 人工确认/);
+  assert.match(report.nextAction.instructions, /定性 \/ 无专用检查器/);
+  assert.match(report.nextAction.instructions, /木纹需要看图确认/);
+  assert.match(report.nextAction.instructions, /不要批量豁免/);
+  assert.deepEqual(report.nextAction.affectedSpaceIds, ['sp-tea']);
+  assert.deepEqual(report.nextAction.affectedElementIds, ['fu-table']);
+});
+
+test('禁项违反证据阻断 accept，生成可定位缺陷；用户豁免必须项不能覆盖禁项违反', () => {
+  const spec: BuildSpec = {
+    ...exampleSpec,
+    musts: [exampleSpec.musts[0]!],
+  };
+  const base = evidenceFor(spec, { status: () => 'unverified' });
+  const evidence = parseReviewEvidenceFile({
+    ...base,
+    forbidden: [{ ruleId: 'constraint-reqc-forbid', status: 'violated', reason: '检测到售票窗口' }],
+  });
+  const report = buildReviewReport({ spec, run: runFacts(spec), visual: PASS_VISUAL, evidence });
+
+  assert.equal(report.verdict.status, 'not-satisfied');
+  assert.equal(report.nextAction.kind, 'targeted-revision');
+  assert.match(report.nextAction.instructions, /禁项违反证据/);
+  assert.match(report.nextAction.instructions, /constraint-reqc-forbid/);
+  const provenance = report.provenance;
+  assert.ok(provenance !== undefined);
+  assert.equal(provenance.forbiddenRuleIds?.includes('constraint-reqc-forbid'), true);
+  assert.equal(provenance.forbiddenViolations?.length, 1);
+  const forbiddenDefect = report.defects.find((entry) => entry.id.startsWith('def-forbidden-'));
+  assert.ok(forbiddenDefect);
+  assert.match(forbiddenDefect.description, /禁项 constraint-reqc-forbid 被违反/);
+  assert.match(forbiddenDefect.evidence, /检测到售票窗口/);
+
+  const waived = applyReviewWaivers(report, [
+    {
+      mustId: spec.musts[0]!.id,
+      designRevision: spec.schemeRevision,
+      by: 'user',
+      choice: '豁免该必须项',
+      conflictId: null,
+      note: null,
+    },
+  ]);
+  assert.equal(waived.verdict.musts[0]?.status, 'waived');
+  assert.equal(waived.verdict.status, 'not-satisfied');
+  assert.equal(waived.nextAction.kind, 'targeted-revision');
+  assert.match(waived.nextAction.instructions, /禁项违反证据/);
+  assert.equal(
+    waived.defects.some((entry) => entry.id.startsWith('def-forbidden-')),
+    true,
+  );
+});
+
+test('禁项可从证据里的 not-met 检查反查违反（旧证据无显式 forbidden 字段也生效）', () => {
+  const rule = { id: 'constraint-con-no-partition', text: '禁止任何隔间、隔墙。', source: 'constraint' as const };
+  const spec: BuildSpec = {
+    ...exampleSpec,
+    forbidden: [...exampleSpec.forbidden, rule.text],
+    forbiddenRules: [...(exampleSpec.forbiddenRules ?? []), rule],
+    musts: [{ id: 'must-partition', text: '室内不做隔间。', source: 'detail' }],
+  };
+  const leaf = clauseLeaf('must-partition', 'c-partition', 'not-met', {
+    check: {
+      kind: 'coverage',
+      id: 'check:absence:partition',
+      objectRefs: [],
+      params: { checkId: 'check:absence:partition' },
+    },
+    actual: { partitions: [{ cells: 2 }] },
+    reason: 'undesigned interior partition exists',
+  });
+  const evidence = clauseEvidenceFor(spec, [{ mustId: 'must-partition', leaves: [leaf] }]);
+  const report = buildReviewReport({ spec, run: runFacts(spec), visual: PASS_VISUAL, evidence });
+
+  assert.equal(report.verdict.status, 'not-satisfied');
+  const forbiddenViolations = report.provenance?.forbiddenViolations ?? [];
+  assert.equal(forbiddenViolations.length, 1);
+  assert.match(forbiddenViolations.join('；'), /check:absence:partition/);
+  const forbiddenDefect = report.defects.find((entry) => entry.id.startsWith('def-forbidden-'));
+  assert.ok(forbiddenDefect);
+  assert.match(forbiddenDefect.evidence, /check:absence:partition/);
+  assert.equal(report.nextAction.affectedSpaceIds.includes('sp-tea'), true);
+});
+
+test('禁项反查只认实际失败检查：pass / unverified 检查与 flush 不触发 violation', () => {
+  const rule = {
+    id: 'constraint-con-no-outdoor-zone',
+    text: '禁止檐下平台、露台、台阶、坡道及任何室外分区；屋面只做出檐。',
+    source: 'constraint' as const,
+  };
+  const spec = BuildSpec.parse({
+    ...exampleSpec,
+    forbidden: [rule.text],
+    forbiddenRules: [rule],
+    musts: [{ id: 'must-stone', text: '石基座按方案。', source: 'detail' }],
+  });
+  const leaf = clauseLeaf('must-stone', 'must-stone#report', 'not-met', {
+    check: {
+      kind: 'report',
+      id: 'report:slab:f1',
+      objectRefs: ['slab:f1'],
+      params: { metric: 'hardFail' },
+    },
+    reason: 'report-hard-fail: slab mismatch: bounds',
+  });
+  const base = clauseEvidenceFor(spec, [{ mustId: 'must-stone', leaves: [leaf] }]);
+  const withObjects = (
+    objects: readonly { readonly expectedId: string; readonly status: string; readonly summary: string }[],
+  ): ReviewEvidenceFile =>
+    parseReviewEvidenceFile({
+      ...base,
+      musts: base.musts.map((must) => ({
+        ...must,
+        status: 'not-met' as const,
+        objects: objects.map((object) => ({
+          expectedId: object.expectedId,
+          actualId: null,
+          status: object.status,
+          severity: 'hard',
+        })),
+        evidence: objects.map((object) => ({
+          kind: 'geometry',
+          ref: object.expectedId,
+          summary: object.summary,
+        })),
+      })),
+    });
+
+  const unverifiedOnly = withObjects([
+    { expectedId: 'check:absence:eave-platform', status: 'pass', summary: 'pass' },
+    {
+      expectedId: 'check:flush:op-entry-north',
+      status: 'unverified',
+      summary: 'no adjacent outdoor ground surface measured at the entrance; threshold cannot be measured',
+    },
+  ]);
+  const clean = buildReviewReport({
+    spec,
+    run: runFacts(spec),
+    visual: PASS_VISUAL,
+    evidence: unverifiedOnly,
+  });
+  assert.deepEqual(clean.provenance?.forbiddenViolations ?? [], []);
+  assert.equal(
+    clean.defects.some((entry) => entry.id.startsWith('def-forbidden-')),
+    false,
+  );
+
+  const basePlatformFailed = withObjects([
+    {
+      expectedId: 'check:absence:base-platform',
+      status: 'fail',
+      summary: 'base extends outside the building as a platform',
+    },
+    { expectedId: 'check:absence:eave-platform', status: 'pass', summary: 'pass' },
+    {
+      expectedId: 'check:flush:op-entry-north',
+      status: 'unverified',
+      summary: 'no adjacent outdoor ground surface measured at the entrance; threshold cannot be measured',
+    },
+  ]);
+  const violated = buildReviewReport({
+    spec,
+    run: runFacts(spec),
+    visual: PASS_VISUAL,
+    evidence: basePlatformFailed,
+  });
+  const violations = violated.provenance?.forbiddenViolations ?? [];
+  assert.equal(violations.length, 1);
+  assert.match(violations.join('；'), /check:absence:base-platform/);
+  assert.equal(violations.join('；').includes('check:absence:eave-platform'), false);
+  assert.equal(violations.join('；').includes('check:flush:'), false);
+});
+
+test('detail-* must 的 clause 证据与关联对象保留到评审，不再从证据和 nextAction 消失', () => {
+  const leaf = clauseLeaf('detail-d-eave', 'detail-d-eave#detail', 'unverified', {
+    kind: 'qualitative',
+    target: null,
+    actual: null,
+    check: {
+      kind: 'qualitative',
+      id: 'check:qualitative:detail-d-eave:detail',
+      objectRefs: ['roof'],
+      params: { detailId: 'd-eave', linkScope: 'verified', metric: 'detail' },
+    },
+    reason: 'detail d-eave 需要按细部说明人工 / 看图核对',
+  });
+  const evidence = clauseEvidenceFor(exampleSpec, [{ mustId: 'detail-d-eave', leaves: [leaf] }]);
+  const report = buildReviewReport({
+    spec: exampleSpec,
+    run: runFacts(exampleSpec),
+    visual: PASS_VISUAL,
+    evidence,
+  });
+  const detailMust = report.verdict.musts.find((must) => must.requirementId === 'detail-d-eave');
+  assert.ok(detailMust);
+  assert.equal(detailMust.status, 'unverified');
+  const clause = detailMust.clauses[0];
+  assert.ok(clause !== undefined);
+  assert.equal(clause.clauseId, 'detail-d-eave#detail');
+  assert.deepEqual(clause.check.objectRefs, ['roof']);
+  assert.equal(report.nextAction.kind, 'ask-user');
+  assert.match(report.nextAction.instructions, /detail d-eave/);
+  assert.equal(report.nextAction.affectedElementIds.includes('el-roof'), true);
 });

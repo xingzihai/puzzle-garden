@@ -6,11 +6,12 @@
  * 不负责：事件的业务语义（agent 的 runner）、请求编码（request-codec.ts）、trace 派生（derive.ts）。
  */
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 
 import type { z } from 'zod';
 
+import { atomicWriteFileSync } from './atomic-write.ts';
 import { createBlobStore } from './blobs.ts';
 import {
   clampEventBody,
@@ -122,7 +123,7 @@ export function createRunDir(root: string, runId: string): RunWriter {
         const rel = relative(base, target);
         if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`delivery 路径越出目录：${file.path}`);
         mkdirSync(dirname(target), { recursive: true });
-        writeFileSync(target, file.bytes);
+        atomicWriteFileSync(target, file.bytes);
       }
     },
     close(): void {

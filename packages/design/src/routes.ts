@@ -110,7 +110,7 @@ interface Cell {
   readonly z: number;
 }
 
-/** id 的显式排序：不用 localeCompare（docs/STANDARDS.md §5）。 */
+/** id 的显式排序：不用 localeCompare（docs/DEVELOPMENT.md §4.3）。 */
 function compareIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }

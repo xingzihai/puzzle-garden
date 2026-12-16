@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -268,6 +268,20 @@ describe('run-dir 请求还原与交付', () => {
     assert.throws(() => {
       writer.writeDelivery([{ path: 'a//b', bytes: new Uint8Array() }]);
     }, /非法路径片段/);
+    writer.close();
+  });
+
+  it('交付文件原子覆盖：重复写同一路径更新内容且不留下临时文件', () => {
+    const writer = createRunDir(root, 'run-delivery-atomic');
+    writer.writeDelivery([{ path: 'render/north.png', bytes: Uint8Array.from([1, 2]) }]);
+    writer.writeDelivery([{ path: 'render/north.png', bytes: Uint8Array.from([3, 4, 5]) }]);
+    assert.deepEqual([...readFileSync(join(writer.dir, 'delivery', 'render', 'north.png'))], [3, 4, 5]);
+    const renderDir = readdirSync(join(writer.dir, 'delivery', 'render'));
+    assert.deepEqual(renderDir, ['north.png']);
+    assert.equal(
+      renderDir.some((name) => name.endsWith('.tmp')),
+      false,
+    );
     writer.close();
   });
 });

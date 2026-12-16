@@ -5,13 +5,11 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
 
 import { writeArchive } from '@pg/core/archive';
 import { API_VERSION } from '@pg/geometry';
@@ -32,7 +30,7 @@ import type { ConformanceDiffReport } from './conformance-diff.ts';
 import { buildFixture } from './conformance-matrix-fixtures.ts';
 import { buildConformanceEvidence, computeShadowConformance, MAX_EVIDENCE_LINKS } from './conformance-shadow.ts';
 import type { VerifiedMustMapping } from './conformance-shadow.ts';
-import { defaultWebReviewBuilder, readRunReviewEvidence } from './interaction-server-build.ts';
+import { buildRunReview, defaultWebReviewBuilder, readRunReviewEvidence } from './interaction-server-build.ts';
 
 const RUN9_DIR = fileURLToPath(new URL('./fixtures/conformance-run9/', import.meta.url));
 const RUN9_V2_DIR = fileURLToPath(new URL('./fixtures/conformance-run9-v2/', import.meta.url));
@@ -351,64 +349,6 @@ test('H1–H4 手写 linkScope verified 不再产生 verified；证据读取与�
   }
 });
 
-function webReviewAcceptPredicate(): (report: unknown) => boolean {
-  const source = readFileSync(new URL('./interaction-web/app.js', import.meta.url), 'utf8');
-  const start = source.indexOf('function reviewAcceptEligible');
-  const end = source.indexOf('\nfunction syncReviewControls', start);
-  assert.ok(start >= 0 && end > start, 'app.js 缺 reviewAcceptEligible');
-  const sandbox = {
-    isRecord: (value: unknown): value is Record<string, unknown> =>
-      typeof value === 'object' && value !== null && !Array.isArray(value),
-    reviewText: (value: unknown): string => (typeof value === 'string' ? value : ''),
-    reviewReport: () => null,
-  };
-  return runInNewContext(`${source.slice(start, end)}\nreviewAcceptEligible;`, sandbox) as (report: unknown) => boolean;
-}
-
-test('Web 评审接受谓词与 server 门槛一致：partial / ask-user / 截断 / 无效豁免都不能接受', () => {
-  const accept = webReviewAcceptPredicate();
-  const met = { requirementId: 'must-a', status: 'met', waiver: null };
-  const waived = {
-    requirementId: 'must-b',
-    status: 'waived',
-    waiver: { mustId: 'must-b', designRevision: 2, by: 'user', choice: '接受', conflictId: null, note: null },
-  };
-  const base = {
-    designVersion: { schemeId: 'scheme-test', revision: 2 },
-    verdict: { status: 'satisfied', musts: [met, waived], mustsTruncated: false },
-    nextAction: { kind: 'accept' },
-  };
-  assert.equal(accept(base), true);
-  assert.equal(
-    accept({ ...base, verdict: { ...base.verdict, status: 'partial' }, nextAction: { kind: 'ask-user' } }),
-    false,
-  );
-  assert.equal(accept({ ...base, nextAction: { kind: 'ask-user' } }), false);
-  assert.equal(accept({ ...base, verdict: { ...base.verdict, mustsTruncated: true } }), false);
-  assert.equal(
-    accept({
-      ...base,
-      verdict: {
-        ...base.verdict,
-        musts: [{ requirementId: 'must-a', status: 'unverified', waiver: null }],
-      },
-    }),
-    false,
-  );
-  assert.equal(
-    accept({
-      ...base,
-      verdict: {
-        ...base.verdict,
-        musts: [{ ...waived, waiver: { ...waived.waiver, designRevision: 1 } }],
-      },
-    }),
-    false,
-  );
-  assert.equal(accept({ ...base, verdict: { ...base.verdict, musts: [{ ...waived, waiver: null }] } }), false);
-  assert.equal(accept({ ...base, verdict: { ...base.verdict, musts: [] } }), true);
-});
-
 test('readRunReviewEvidence：正确 spec / archive 哈希放行，任一不符或缺少哈希都 fail closed', async () => {
   await withTempDir(async (dir) => {
     const fixture = buildFixture('H1', 'good');
@@ -595,4 +535,67 @@ test('缺 conformance-evidence.json：调用方回退，全部 must unverified',
     );
     assert.equal(review.nextAction.kind, 'ask-user');
   });
+});
+
+test('run-review checkPassed：新事件按 status 判定，旧事件缺 status 回退 run.kind', async () => {
+  const fixture = buildFixture('H1', 'good');
+  const okRun = {
+    kind: 'ok' as const,
+    hash: 'check-hash',
+    cells: 10,
+    bounds: [0, 0, 0, 1, 1, 1] as [number, number, number, number, number, number],
+    calls: 1,
+    overlaps: { sameLayer: 0, crossLayer: 0 },
+    console: 0,
+    wallMs: 10,
+  };
+  const cases = [
+    ['legacy-missing-status', undefined, 'pass'],
+    ['ok', 'ok', 'pass'],
+    ['measurement-error', 'measurement-error', 'fail'],
+    ['gates-error', 'gates-error', 'fail'],
+  ] as const;
+  for (const [label, status, expected] of cases) {
+    await withTempDir(async (dir) => {
+      const runId = `run-check-${label}`;
+      const runDir = join(dir, runId);
+      await mkdir(runDir, { recursive: true });
+      const specPath = join(runDir, 'build-spec.json');
+      await writeFile(specPath, `${JSON.stringify(fixture.spec, null, 2)}\n`, 'utf8');
+      const event = {
+        v: 1,
+        seq: 0,
+        ts: '2026-10-03T00:00:00.000Z',
+        runId,
+        turn: 1,
+        type: 'check.result',
+        body: {
+          codeVersion: 1,
+          codeSha: 'a'.repeat(64),
+          seed: 0,
+          precheck: { kind: 'ok' as const },
+          run: okRun,
+          ...(status === undefined ? {} : { status }),
+        },
+      };
+      await writeFile(join(runDir, 'events.jsonl'), `${JSON.stringify(event)}\n`, 'utf8');
+      const checkOf = (review: ReviewReport): string | undefined =>
+        review.objective.measurements.find((entry) => entry.name === '构建检查')?.status;
+      const rebuilt = await buildRunReview({ spec: fixture.spec, specPath, runDir });
+      assert.equal(checkOf(rebuilt), expected, `${label}: buildRunReview`);
+      const delivery = { codeVersion: 1, hash: 'fixture-hash' };
+      const web = await defaultWebReviewBuilder({
+        spec: fixture.spec,
+        specPath,
+        result: {
+          outcome: { runId, dir: runDir, stopReason: null, delivery, costCny: 0, turns: 1 },
+          runDir,
+          delivery,
+          renders: ['render.png'],
+          shadow: { summary: 'fixture', diffPath: null, evidencePath: null, error: null },
+        },
+      });
+      assert.equal(checkOf(web), expected, `${label}: defaultWebReviewBuilder`);
+    });
+  }
 });

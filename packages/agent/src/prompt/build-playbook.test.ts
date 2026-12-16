@@ -20,34 +20,37 @@ const PHASES = [
 ] as const;
 
 describe('BUILD_PLAYBOOK_SECTION', () => {
-  it('六阶段齐全，每阶段都有验证点与 assert returned bounds', () => {
+  it('六阶段各有验证点，保留已有骨架并避免无效断言', () => {
     for (const phase of PHASES) assert.ok(BUILD_PLAYBOOK_SECTION.includes(phase), `缺少：${phase}`);
     assert.equal((BUILD_PLAYBOOK_SECTION.match(/验证点：/g) ?? []).length, 6);
-    assert.ok((BUILD_PLAYBOOK_SECTION.match(/assert returned bounds/g) ?? []).length >= 6);
+    assert.match(BUILD_PLAYBOOK_SECTION, /保留已有骨架/);
+    assert.doesNotMatch(BUILD_PLAYBOOK_SECTION, /actual: Bounds|北门外只放|本任务合法挑檐|不做任何隔断/);
   });
 
   it('构件配方覆盖楼板、洞口、家具、材质与屋面，且位于六阶段与 API 地图之间', () => {
     for (const text of [
-      '### 构件配方（照做，不临场发挥）',
-      '石基座与室内地面必须是同一个 y0 层',
-      '把 y 厚度量成 2',
+      '### 构件配方（按本项目施工图取值）',
+      '楼板在站立面下一格',
+      '不能在上方再铺一层',
       '不要写进洞口',
       '半开',
       '窗玻璃正好占满窗 bounds',
-      '用且只用该条 `materialId` 填满该体积',
-      'bench 4×1×1 → 5 个座位',
-      '至少 90%',
+      '位置、外包尺寸、主材和座位',
+      '勿用实心大块代替空腔',
+      '每块墙面的材质分区',
       '主坡只调 `roof({ peakY })`',
       '`家具核对` 行',
-      '`probe({ box: bounds })`',
-      '不做任何隔断',
+      '`probe`',
+      '按方案做固定家具',
       '不设踏步',
       '除 `opening` 自己写入的玻璃填充外',
       '窗台 slab',
-      '不要用 stairs',
+      '主坡不得用 stairs',
       '落地玻璃',
-      '墙格至少 90%',
-      '四角铺装会被判成外挑基座',
+      '装饰层在墙内会被结构层盖掉',
+      '按方案做出平台、步道和种植分区',
+      "w.get(x, 0, z) === 'air'",
+      '铺装反馈中的坐标和行号',
     ]) {
       assert.ok(BUILD_PLAYBOOK_SECTION.includes(text), `缺少：${text}`);
     }
@@ -75,7 +78,7 @@ describe('BUILD_PLAYBOOK_SECTION', () => {
       "roof({ on: walls | colonnade, kind: 'gable'",
       'pitch 是每内缩一格升高几格：0.5 ≈ 25°，1 = 45°，它不是角度',
       '按 0 格容差对照 BuildSheet / 设计值',
-      '本任务合法挑檐 1 格',
+      '示例合法挑檐 1 格',
       'box / set 只做装饰、家具',
       'probe({ points | box | section })',
     ]) {

@@ -38,7 +38,7 @@ test('skip 四类：air、barrier、light、structure_void', () => {
   assert.equal(item('structure_void').paint, PAINT.skip);
 });
 
-test('light 名单每项存在且形态为 light；名单外归 small', () => {
+test('light 名单每项存在且形态为 light；未专用化的火把归 small', () => {
   for (const id of LIGHT_FULL_IDS) {
     const info = registry.get(id);
     assert.ok(info !== undefined, `缺少 ${id}`);
@@ -50,6 +50,24 @@ test('light 名单每项存在且形态为 light；名单外归 small', () => {
   assert.ok(torch !== undefined);
   assert.equal(torch.shape, 'light');
   assert.equal(item('torch').paint, PAINT.small);
+});
+
+test('简化灯具、草丛和花瓣有独立画法，官方模型仍沿用材质包', () => {
+  assert.equal(item('lantern').paint, PAINT.lantern);
+  assert.equal(item('lantern').params[0], 0);
+  assert.equal(item('lantern', 'lantern[hanging=true]').params[0], 1);
+  assert.equal(item('grass').params[1], 1);
+  assert.equal(item('poppy').params[1], 2);
+  assert.equal(item('oak_sapling').params[1], 0);
+  for (const id of ['poppy', 'lantern', 'grass']) {
+    const info = registry.get(id);
+    assert.ok(info);
+    const official = paletteItem(parseState(table, id), info, 11);
+    assert.equal(official.model, 11);
+    assert.equal(official.surface, 0);
+    assert.equal(official.params[1], 0);
+    assert.notEqual(official.paint, PAINT.lantern);
+  }
 });
 
 test('slab[type=double] 归 cube，bottom/top 参数正确', () => {

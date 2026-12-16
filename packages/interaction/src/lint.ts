@@ -11,6 +11,7 @@ import { MAX_DESIGN_CHARS, MAX_TASK_CHARS } from './build.ts';
 import type { BuildBrief, BuildSpec } from './build.ts';
 import { boundsWithin } from './primitives.ts';
 import type { RequirementGraph } from './requirements.ts';
+import { openingWidth } from './scheme.ts';
 
 export type BriefIssueCode =
   | 'section-format'
@@ -165,10 +166,13 @@ export function lintBrief(brief: BuildBrief, requirements?: RequirementGraph): B
     if (!levelIds.has(opening.level)) add('level-reference', `洞口 ${opening.id} 引用了不存在的楼层 ${opening.level}`);
     if (!elementIds.has(opening.host))
       add('opening-reference', `洞口 ${opening.id} 引用了不存在的宿主 ${opening.host}`);
-    const width = opening.bounds.max[0] - opening.bounds.min[0];
+    const width = openingWidth(opening);
     const height = opening.bounds.max[1] - opening.bounds.min[1];
     if (width !== opening.width || height !== opening.height) {
-      add('opening-size', `洞口 ${opening.id} 的宽高与 bounds 不一致`);
+      add(
+        'opening-size',
+        `洞口 ${opening.id}（${opening.side}）宽高为 ${String(opening.width)}×${String(opening.height)}，按 bounds 沿立面应为 ${String(width)}×${String(height)}`,
+      );
     }
     const elevation = levelElevation.get(opening.level);
     if (elevation !== undefined) {

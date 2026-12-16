@@ -20,7 +20,7 @@ test('关键剖面穿过最大房间，含标高、楼板、屋面、空间与�
   assert.match(svg, /檐口 \+5\.00/);
   assert.match(svg, /屋脊 \+8\.00/);
   assert.match(svg, /喝茶区/);
-  assert.match(svg, /中央长桌 2\.0m/);
+  assert.match(svg, /中央长桌 1\.0m/);
   assert.match(svg, /示意剖面/);
   assert.match(svg, /示意比例尺/);
   assert.doesNotMatch(svg, BAD);

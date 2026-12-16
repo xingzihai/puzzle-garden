@@ -1,4 +1,3 @@
-/* eslint-disable max-lines */
 /**
  * 网页 demo 的会话域：内存会话、ConversationIO / ConversationStorage 适配、方案摘要与 SVG 预览落盘。
  *
@@ -143,6 +142,8 @@ export interface SessionManagerOptions {
   readonly sessionWriter?: typeof saveSession;
   /** 测试注入：artifacts 写入；缺省 writeArtifacts。 */
   readonly artifactWriter?: typeof writeArtifacts;
+  /** 测试注入：预览写出；缺省 writePreviewBundle。 */
+  readonly previewWriter?: typeof writePreviewBundle;
 }
 
 interface PendingAnswer {
@@ -180,6 +181,14 @@ interface SessionRecord {
   readonly build: BuildTracker;
   readonly progress: SessionProgress;
   previewsRevision: number | null;
+}
+
+/** save 时可与 state / 派生快照字段同批提交的记录更新；任一 await 失败都不会污染旧状态。 */
+interface SavePatch {
+  readonly artifacts?: { readonly paths: ArtifactPaths; readonly revision: number };
+  readonly status?: WebStatus;
+  readonly error?: string | null;
+  readonly reviewError?: string | null;
 }
 
 const PREVIEW_NAME = /^[a-z0-9_-]+\.svg$/;
@@ -475,14 +484,13 @@ async function restorePostReviewSession(
     // 若 run 目录已有 review.json，按同一 run 恢复，避免重启后 404。
     if (
       !hadStoredReview &&
-      state !== null &&
-      state.stage === 'post-review' &&
+      state?.stage === 'post-review' &&
       state.review === null &&
       state.build?.status === 'succeeded' &&
       buildRunRoot !== undefined
     ) {
       const persisted = await readPersistedRunReview(join(buildRunRoot, state.build.runId));
-      if (persisted !== null && persisted.buildRunId === state.build.runId) {
+      if (persisted?.buildRunId === state.build.runId) {
         try {
           const recovered = reduceSession(state, {
             kind: 'adoptBuildReview',
@@ -560,6 +568,7 @@ export class SessionManager {
   private readonly buildLog: (line: string) => void;
   private readonly sessionWriter: typeof saveSession;
   private readonly artifactWriter: typeof writeArtifacts;
+  private readonly previewWriter: typeof writePreviewBundle;
   /** 每个会话串行落盘；后入队的 save 一定在前一个完成后才开始写。 */
   private readonly saveQueues = new Map<string, Promise<void>>();
 
@@ -593,6 +602,7 @@ export class SessionManager {
       });
     this.sessionWriter = options.sessionWriter ?? saveSession;
     this.artifactWriter = options.artifactWriter ?? writeArtifacts;
+    this.previewWriter = options.previewWriter ?? writePreviewBundle;
   }
 
   /** 启动时恢复磁盘上已确认的会话；未确认 / 会话损坏一律跳过，避免重启后假装能继续对话。 */
@@ -756,12 +766,7 @@ export class SessionManager {
     const pending = record.pendingDecision;
     // 评审后重新生成的 revision 没有 pendingDecision，但同样停在 review 等确认。
     const revisionState =
-      pending === null &&
-      record.state !== null &&
-      record.state.stage === 'review' &&
-      record.state.check?.passed === true
-        ? record.state
-        : null;
+      pending === null && record.state?.stage === 'review' && record.state.check?.passed === true ? record.state : null;
     if (pending === null && revisionState === null) {
       throw new HttpError(409, '当前会话不在等待确认。');
     }
@@ -1287,18 +1292,18 @@ export class SessionManager {
       const brief = compileBuildBrief(scheme, requirements);
       next = reduceSession(next, { kind: 'compileBrief', brief });
       const intent = next.intents?.length === next.designs.length ? next.intents[next.intents.length - 1] : undefined;
-      // 先清掉旧 revision 的 artifacts / 构建结果，再写新 artifacts；期间 startBuild 会看到
-      // artifacts=null 而拒绝，不会拿上一版 artifacts 启动构建。
-      record.artifacts = null;
-      record.artifactsRevision = null;
-      record.briefStats = null;
+      // artifacts 只先写文件，不提前写进 record；等 compile 状态落盘时与 state / summary / briefStats
+      // 同批发布，GET 不会看到旧 state + 新 artifacts 或新 state + 旧 artifacts。
       record.build.reset();
-      record.reviewError = null;
-      await this.writeArtifactsFor(record, brief, intent);
+      const written = await this.writeArtifactsFiles(record, brief, intent);
       // artifacts 写完后一次性落盘 compile 状态；startBuild 再按 revision 双重校验。
-      await this.save(record, next);
-      record.status = 'done';
-      record.error = null;
+      await this.save(record, next, {
+        artifacts: { paths: written.paths, revision: brief.spec.schemeRevision },
+        status: 'done',
+        error: null,
+        reviewError: null,
+      });
+      this.emitArtifactsDone(record, written.files);
       append(record, 'assistant', '方案已确认，artifacts 已写入。');
       record.progress.emit({
         kind: 'stage',
@@ -1378,17 +1383,14 @@ export class SessionManager {
         state = checked.state;
 
         if (checked.issues.length === 0) {
-          // 新 revision 取代旧方案：旧 artifacts / 构建结果 / 确认状态都不能继续冒充当前结果。
-          record.artifacts = null;
-          record.artifactsRevision = null;
-          record.briefStats = null;
+          // 新 revision 取代旧方案：旧 artifacts / 构建结果随新状态同批失效；新 revision 尚未确认，
+          // briefStats 在 persist 中保持为空，不与旧 revision 的摘要 / 预览混用。
           record.build.reset();
-          record.reviewError = null;
-          record.status = 'waiting_decision';
-          record.error = null;
-          await this.save(record, state);
-          // save 会按最新方案重算 briefStats；新 revision 尚未确认，快照里必须保持为空。
-          record.briefStats = null;
+          await this.save(record, state, {
+            status: 'waiting_decision',
+            error: null,
+            reviewError: null,
+          });
           return;
         }
 
@@ -1425,17 +1427,15 @@ export class SessionManager {
     }
   }
 
-  private async writeArtifactsFor(
+  /** 只写 artifacts 文件并返回路径，不改 record 字段；由调用方决定与 state 同批发布的时机。 */
+  private async writeArtifactsFiles(
     record: SessionRecord,
     brief: BuildBrief,
     intent?: DesignIntent,
-  ): Promise<ArtifactPaths> {
+  ): Promise<{ readonly paths: ArtifactPaths; readonly files: readonly string[] }> {
     record.progress.emit({ kind: 'stage', stage: 'artifacts', status: 'start' });
     try {
       const paths = await this.artifactWriter(sessionDir(record.id, { root: this.root }), brief, intent);
-      record.artifacts = paths;
-      record.artifactsRevision = brief.spec.schemeRevision;
-      record.briefStats = briefStats(brief);
       const files = [
         paths.design,
         paths.task,
@@ -1444,21 +1444,7 @@ export class SessionManager {
         paths.promptMeta,
         ...(paths.designIntent === undefined ? [] : [paths.designIntent]),
       ];
-      for (const path of files) {
-        record.progress.emit({
-          kind: 'file',
-          stage: 'artifacts',
-          status: 'done',
-          path: basename(path),
-        });
-      }
-      record.progress.emit({
-        kind: 'stage',
-        stage: 'artifacts',
-        status: 'done',
-        detail: `${String(files.length)} 个文件`,
-      });
-      return paths;
+      return { paths, files };
     } catch (error) {
       record.progress.emit({
         kind: 'stage',
@@ -1468,6 +1454,36 @@ export class SessionManager {
       });
       throw error;
     }
+  }
+
+  private emitArtifactsDone(record: SessionRecord, files: readonly string[]): void {
+    for (const path of files) {
+      record.progress.emit({
+        kind: 'file',
+        stage: 'artifacts',
+        status: 'done',
+        path: basename(path),
+      });
+    }
+    record.progress.emit({
+      kind: 'stage',
+      stage: 'artifacts',
+      status: 'done',
+      detail: `${String(files.length)} 个文件`,
+    });
+  }
+
+  private async writeArtifactsFor(
+    record: SessionRecord,
+    brief: BuildBrief,
+    intent?: DesignIntent,
+  ): Promise<ArtifactPaths> {
+    const written = await this.writeArtifactsFiles(record, brief, intent);
+    record.artifacts = written.paths;
+    record.artifactsRevision = brief.spec.schemeRevision;
+    record.briefStats = briefStats(brief);
+    this.emitArtifactsDone(record, written.files);
+    return written.paths;
   }
 
   private require(id: string): SessionRecord {
@@ -1568,16 +1584,19 @@ export class SessionManager {
   ): Promise<void> {
     const state = base ?? record.state ?? createSession(record.id);
     try {
-      await this.save(record, markSessionFailed(state, failure));
+      await this.save(record, markSessionFailed(state, failure), {
+        status: 'error',
+        error: failure.message,
+      });
     } catch (error) {
       this.buildLog(`[session] ${record.id} 保存失败状态失败：${messageOf(error)}`);
     }
   }
 
   /** 串行保存：按调用顺序写 session.json，后入队的 save 不会先 rename。 */
-  private save(record: SessionRecord, state: SessionState): Promise<void> {
+  private save(record: SessionRecord, state: SessionState, patch: SavePatch = {}): Promise<void> {
     const previous = this.saveQueues.get(record.id) ?? Promise.resolve();
-    const task = previous.catch(() => undefined).then(() => this.persist(record, state));
+    const task = previous.catch(() => undefined).then(() => this.persist(record, state, patch));
     // 队列只跟踪“已收尾”，单个 save 的失败仍返回给调用方。
     const tail = task.catch(() => undefined);
     this.saveQueues.set(record.id, tail);
@@ -1597,16 +1616,19 @@ export class SessionManager {
     }
   }
 
-  private async persist(record: SessionRecord, state: SessionState): Promise<void> {
-    // 先落盘再更新内存状态：页面看到的 review / stage 一定已经写进 session.json。
+  private async persist(record: SessionRecord, state: SessionState, patch: SavePatch = {}): Promise<void> {
+    // 先落盘；预览 / 摘要等异步准备全部完成后，再同步一次性发布到 record，
+    // 保证 GET / SSE 不会读到新 state + 旧 summary/previews/artifacts，也不会反向错配。
     await this.sessionWriter(state, { root: this.root });
-    record.state = state;
+
     const scheme = state.designs[state.designs.length - 1];
+    let previews = record.previews;
+    let previewsRevision = record.previewsRevision;
     if (scheme !== undefined) {
       const revision = scheme.meta.revision;
-      if (record.previewsRevision !== revision) {
-        record.previews = [
-          ...(await writePreviewBundle({
+      if (previewsRevision !== revision) {
+        previews = [
+          ...(await this.previewWriter({
             id: record.id,
             root: this.root,
             scheme,
@@ -1623,18 +1645,49 @@ export class SessionManager {
             },
           })),
         ];
-        record.previewsRevision = revision;
-      }
-      record.summary = sectionSummary(state, scheme);
-      if (state.requirements !== null) {
-        record.briefStats = briefStats(compileBuildBrief(scheme, state.requirements));
+        previewsRevision = revision;
       }
     }
-    if (state.stage === 'clarify') {
-      record.status = 'waiting_answers';
-    } else if (record.status !== 'waiting_decision' && record.status !== 'done' && record.status !== 'error') {
-      record.status = 'thinking';
+
+    const summary = scheme === undefined ? record.summary : sectionSummary(state, scheme);
+    let artifacts = patch.artifacts === undefined ? record.artifacts : patch.artifacts.paths;
+    let artifactsRevision = patch.artifacts === undefined ? record.artifactsRevision : patch.artifacts.revision;
+    // artifacts 必须绑定当前 revision；发布新 revision 时旧 artifacts 同批清空，不能继续冒充当前结果。
+    if (artifacts === null || artifactsRevision === null || state.currentDesignRevision !== artifactsRevision) {
+      artifacts = null;
+      artifactsRevision = null;
     }
+    let stats = record.briefStats;
+    if (scheme !== undefined) {
+      if (
+        state.requirements === null ||
+        (state.confirmedDesignRevision !== null && state.confirmedDesignRevision !== scheme.meta.revision)
+      ) {
+        stats = null;
+      } else {
+        stats = briefStats(compileBuildBrief(scheme, state.requirements));
+      }
+    }
+    let status = patch.status ?? record.status;
+    if (patch.status === undefined) {
+      if (state.stage === 'clarify') {
+        status = 'waiting_answers';
+      } else if (status !== 'waiting_decision' && status !== 'done' && status !== 'error') {
+        status = 'thinking';
+      }
+    }
+
+    // 以下赋值之间没有 await：快照读取只能看到发布前或发布后的整组字段。
+    record.state = state;
+    if (scheme !== undefined) record.summary = summary;
+    record.previews = previews;
+    record.previewsRevision = previewsRevision;
+    record.artifacts = artifacts;
+    record.artifactsRevision = artifactsRevision;
+    record.briefStats = stats;
+    record.status = status;
+    if (patch.error !== undefined) record.error = patch.error;
+    if (patch.reviewError !== undefined) record.reviewError = patch.reviewError;
   }
 
   private waitAnswer(record: SessionRecord, question: ClarificationQuestion): Promise<string> {

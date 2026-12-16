@@ -715,6 +715,28 @@ test('P2 区域铺装与带框落地门：两种顺序 hash 相同，门框与�
   assert.equal(second.world.get(0, 1, 4), 'air');
 });
 
+test('院墙厚度超过轮廓一半时给出明确报错且不留调用', () => {
+  const h = createWorld(registry.table);
+  const w = h.world;
+  assert.throws(
+    () =>
+      w.enclosure({
+        outline: rect(-2, -2, 2, 2),
+        y: 1,
+        height: 3,
+        thickness: 3,
+        material: 'stone',
+        gate: { side: 'north', width: 1, height: 2 },
+      }),
+    (error: unknown) =>
+      error instanceof Error &&
+      /enclosure\.thickness=3 过大.*thickness 最大为 2/.test(error.message) &&
+      !/参数顺序|最小坐标/.test(error.message),
+  );
+  assert.equal(h.compose().grid.calls().length, 0);
+  assert.equal(h.compose().grid.size, 0);
+});
+
 test('P2 路径铺装从带框落地门起铺不报错', () => {
   const h = createWorld(registry.table);
   const w = h.world;

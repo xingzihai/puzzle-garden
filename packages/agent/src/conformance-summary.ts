@@ -16,6 +16,9 @@ const STATUS_LABEL: Readonly<Record<DiffStatus, string>> = {
 };
 
 const TRUNCATED = '…（已截断）';
+/** pass 项超过该数时只展开前 limit-1 项的完整行，其余压成一行 id 列表，把篇幅留给失败对象。 */
+const PASS_DETAIL_LIMIT = 6;
+const PASS_ID_LIMIT = 20;
 
 function isRecord(value: unknown): value is Snapshot {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -108,12 +111,46 @@ function factsFor(item: DiffItem, snapshot: Snapshot | null): string | null {
   return null;
 }
 
-function deltaText(item: DiffItem): string {
+/** 存档逐格检查给出测量与带位置的中文诊断，不提供对象图包围盒。门洞 top 是闭上界。 */
+function measuredOpening(snapshot: Snapshot | null): string | null {
+  const checks = snapshot?.['checks'];
+  if (!Array.isArray(checks)) return null;
+  const measurement = snapshot?.['measurement'];
+  const actual = isRecord(measurement) ? measurement['actual'] : null;
+  const parts: string[] = [];
+  if (isRecord(actual)) {
+    const axis = actual['planeAxis'];
+    const plane = actual['plane'];
+    if ((axis === 'x' || axis === 'z') && typeof plane === 'number') parts.push(`${axis}=${String(plane)}`);
+    const glass = actual['glass'];
+    const aperture = actual['aperture'];
+    let facts = isRecord(glass) ? openingFacts(glass) : null;
+    if (isRecord(aperture)) {
+      const top = aperture['top'];
+      facts = openingFacts({ ...aperture, sillY: aperture['bottom'], headY: typeof top === 'number' ? top + 1 : null });
+    }
+    if (facts !== null) parts.push(facts);
+  }
+  if (parts.length === 0) parts.push('未取得洞口实测');
+  // 遮挡/净空的 delta 可能包含整组方块状态。保留前两条问题定位，硬性检查优先。
+  const issues = checks
+    .filter(isRecord)
+    .filter((c) => c['status'] === 'fail' || c['status'] === 'unverified')
+    .sort((a, b) => Number(b['severity'] === 'hard') - Number(a['severity'] === 'hard'));
+  for (const issue of issues.slice(0, 2)) {
+    const detail = issue['detail'];
+    if (typeof detail === 'string') parts.push(truncate(detail.replace(/\s+/g, ' ').trim(), 160));
+  }
+  if (issues.length > 2) parts.push(`另 ${String(issues.length - 2)} 项未展开`);
+  return parts.join(' ');
+}
+
+function deltaText(item: DiffItem, numericOnly = false): string {
   const keys = Object.keys(item.delta).sort();
   const parts: string[] = [];
   for (const key of keys) {
     const entry = item.delta[key];
-    if (entry === undefined) continue;
+    if (entry === undefined || (numericOnly && typeof entry.delta !== 'number')) continue;
     if (key === 'bounds' && isBoundsTuple(entry.delta)) {
       parts.push(`Δ ${flatTupleText(entry.delta)}（bounds）`);
     } else if (typeof entry.delta === 'number') {
@@ -132,10 +169,11 @@ function itemLine(item: DiffItem): string {
   const parts = [`- ${STATUS_LABEL[item.status]} ${displayId(item)}`, `期望 ${boundsText(item.expected)}`];
   const expectedFacts = factsFor(item, item.expected);
   if (expectedFacts !== null) parts.push(expectedFacts);
-  parts.push(`实际 ${boundsText(item.actual)}`);
-  const actualFacts = factsFor(item, item.actual);
+  const measured = item.kind === 'opening' ? measuredOpening(item.actual) : null;
+  parts.push(`实际 ${measured ?? boundsText(item.actual)}`);
+  const actualFacts = measured === null ? factsFor(item, item.actual) : null;
   if (actualFacts !== null) parts.push(actualFacts);
-  const delta = deltaText(item);
+  const delta = deltaText(item, measured !== null);
   if (delta.length > 0) parts.push(delta);
   if (item.status === 'unverified' && item.severity === 'hard') {
     parts[parts.length - 1] = `${parts[parts.length - 1] ?? ''}（blocking）`;
@@ -170,6 +208,18 @@ export function formatConformanceSummary(report: DiffReport, maxChars = 2500): s
     .map((item, index) => ({ item, index }))
     .sort((a, b) => Number(a.item.status === 'pass') - Number(b.item.status === 'pass') || a.index - b.index)
     .map(({ item }) => item);
-  const lines = [header, ...ordered.map(itemLine)];
+  const failures = ordered.filter((item) => item.status !== 'pass');
+  const passes = ordered.filter((item) => item.status === 'pass');
+  const lines = [header, ...failures.map(itemLine)];
+  if (passes.length <= PASS_DETAIL_LIMIT) {
+    lines.push(...passes.map(itemLine));
+  } else {
+    const detailed = passes.slice(0, PASS_DETAIL_LIMIT - 1);
+    const rest = passes.slice(PASS_DETAIL_LIMIT - 1);
+    lines.push(...detailed.map(itemLine));
+    const ids = rest.slice(0, PASS_ID_LIMIT).map(displayId);
+    const tail = rest.length > PASS_ID_LIMIT ? `…另 ${String(rest.length - PASS_ID_LIMIT)} 项` : '';
+    lines.push(`- PASS 其余 ${String(rest.length)} 项（未展开）：${ids.join('、')}${tail}`);
+  }
   return truncate(lines.join('\n'), maxChars);
 }

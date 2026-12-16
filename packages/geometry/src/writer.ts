@@ -96,6 +96,11 @@ function key(x: number, y: number, z: number): string {
   return `${String(x)},${String(y)},${String(z)}`;
 }
 
+/** 合法写入层的快速判定；非法值仍交给 parse(writeLayerSchema, …) 生成原错误文案。 */
+export function isWriteLayer(value: unknown): value is WriteLayer {
+  return value === 'decoration' || value === 'structure' || value === 'opening';
+}
+
 /**
  * 平屋面顶面轮廓的镜像副本：`roofPlan` 的 `top.footprint` 始终是矩形（`expand` / `rect` 的产物），
  * 直接翻 min/max；反射公式与 `mirrorWrites` 一致（`2·at − 坐标`，at 可为半格）。
@@ -171,6 +176,8 @@ function summarizeOverlaps(overlaps: readonly Overlap[], groups: ReadonlyMap<str
 
 export class Writer {
   readonly #table: BlockTable;
+  /** 状态与属性均不可变。限制缓存条目数和键长，不随不可信输入的不同拼写增长。 */
+  readonly #materials = new Map<string, BlockState>();
   readonly #records: Grid;
   /** 成功登记调用时取源码行号；宿主注入，geometry 自己不读堆栈（GEOMETRY-SPEC §1）。缺省恒为 0。 */
   readonly #callSite: () => number;
@@ -194,7 +201,13 @@ export class Writer {
   }
 
   material(text: string, solid = false): BlockState {
-    const state = parseState(this.#table, text);
+    let state = this.#materials.get(text);
+    if (state === undefined) {
+      state = parseState(this.#table, text);
+      if (this.#materials.size < 128 && typeof text === 'string' && text.length <= 256) {
+        this.#materials.set(text, state);
+      }
+    }
     if (solid && isAir(state)) throw new Error(`material=${text} 不合法：结构材质不能是空气`);
     return state;
   }
@@ -268,7 +281,8 @@ export class Writer {
     // 先校验整次调用，越界时不会留下前半栋建筑。
     for (const w of writes) {
       checkCoord(w.x, w.y, w.z);
-      parse(writeLayerSchema, w.writeLayer);
+      const layer: unknown = w.writeLayer;
+      if (!isWriteLayer(layer)) parse(writeLayerSchema, layer);
     }
     this.#checkMirrorOverlap(api, original);
     // roofTop 是镜像前的坐标，而冲突检查读的是各写入的世界坐标，必须展开成全部反射副本再比对。
@@ -306,12 +320,20 @@ export class Writer {
     // 部件定义放在校验与冲突检查之后：提交失败不留孤儿部件，成功的导入部件按文档序一次定义。
     const partIds = context.parts?.map((name) => this.#records.definePart(name, this.#part));
     const call = this.#records.defineCall(api, line, args);
-    this.#callMeta.set(call, {
-      ...(roofTops === undefined ? {} : { roofTops }),
-      ...(context.stairToY === undefined ? {} : { stairToY: context.stairToY }),
-      ...(context.stepsLength === undefined ? {} : { stepsLength: context.stepsLength }),
-      ...(context.inner === undefined ? {} : { inner: context.inner }),
-    });
+    // 普通 set / box 不需要额外的冲突信息。来源仍由调用表逐次登记。
+    if (
+      roofTops !== undefined ||
+      context.stairToY !== undefined ||
+      context.stepsLength !== undefined ||
+      context.inner !== undefined
+    ) {
+      this.#callMeta.set(call, {
+        ...(roofTops === undefined ? {} : { roofTops }),
+        ...(context.stairToY === undefined ? {} : { stairToY: context.stairToY }),
+        ...(context.stepsLength === undefined ? {} : { stepsLength: context.stepsLength }),
+        ...(context.inner === undefined ? {} : { inner: context.inner }),
+      });
+    }
     for (const w of writes) {
       const layer = this.#layers[w.writeLayer];
       const id = key(w.x, w.y, w.z);
@@ -403,14 +425,15 @@ export class Writer {
 
   compose(): Composition {
     const grid = createGrid(this.#table);
-    grid.restoreTables(this.#records.parts(), this.#records.calls());
+    const calls = this.#records.calls();
+    grid.restoreTables(this.#records.parts(), calls);
     const overlaps = new Map(this.#overlaps);
     const winners = new Map<string, IndexedCell>();
     const groups = new Map<string, OverlapGroup>();
-    const calls = new Map(this.#records.calls().map((c) => [c.id, c]));
     const source = (cell: IndexedCell): OverlapSource => {
-      const call = calls.get(cell.call);
-      if (call === undefined) throw new Error(`覆盖来源调用 ${String(cell.call)} 未登记`);
+      // 私有记录表只由 defineCall 从 1 连续写入，calls() 已按编号升序排列。
+      const call = calls[cell.call - 1];
+      if (call?.id !== cell.call) throw new Error(`覆盖来源调用 ${String(cell.call)} 未登记`);
       return { api: call.api, line: call.line, writeLayer: cell.writeLayer };
     };
     // 手写装饰被盖（决策 #92）：只对 cross-layer 项累计，key 与 count 的 id 相同。

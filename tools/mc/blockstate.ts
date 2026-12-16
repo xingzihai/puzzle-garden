@@ -14,6 +14,7 @@ interface Apply {
   model?: unknown;
   x?: unknown;
   y?: unknown;
+  uvlock?: unknown;
 }
 
 interface BlockstateJson {
@@ -61,8 +62,8 @@ function applyOf(apply: Apply, read: ModelReader): ModelBox[] {
   let boxes = [...model.boxes];
   const x = typeof apply.x === 'number' ? apply.x : 0;
   const y = typeof apply.y === 'number' ? apply.y : 0;
-  if (x !== 0) boxes = rotateModelBoxes(boxes, 'x', x);
-  if (y !== 0) boxes = rotateModelBoxes(boxes, 'y', y);
+  if (x !== 0) boxes = rotateModelBoxes(boxes, 'x', x, apply.uvlock === true);
+  if (y !== 0) boxes = rotateModelBoxes(boxes, 'y', y, apply.uvlock === true);
   return boxes;
 }
 

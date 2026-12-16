@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 通用覆盖检查按同一份 spec / as-built 事实派生；拆分会让共享阈值与 ID 漂移。 */
+/* 通用覆盖检查按同一份 spec / as-built 事实派生；拆分会让共享阈值与 ID 漂移。 */
 /**
  * 通用覆盖证据（Wave 5）：把几何 / 家具 / 材料 / 标高 / 层数这类可测量事项
  * 变成稳定的 check id + pass / fail / unverified 结论，供逐 must 证据聚合。
@@ -7,6 +7,7 @@
  * 所有检查都是纯函数，容差 0 格；无法可靠测量时返回 unverified，而不是假通过。
  */
 
+import { measureFloorRugs } from '@pg/analysis/as-built';
 import type {
   AsBuiltObjectGraph,
   FurnitureObject,
@@ -19,6 +20,7 @@ import type {
 import { diffFurnitureObjects } from '@pg/analysis/object-diff';
 import type { DiffItem, ExpectedFurniture } from '@pg/analysis/object-diff';
 import type { BlockInfo, BlockRegistry } from '@pg/blocks/registry';
+import type { BlockState } from '@pg/core/block-state';
 import type { Grid } from '@pg/core/grid';
 import type { BuildSpec } from '@pg/interaction/schema';
 
@@ -46,6 +48,8 @@ export interface CoverageCheckResult {
 export interface CoverageEvidence {
   readonly checks: readonly CoverageCheckResult[];
   readonly furnitureItems: readonly DiffItem[];
+  /** 墙材失败时的现场定位，不改变检查状态或入档的 actual。 */
+  readonly materialWarnings?: readonly string[];
 }
 
 export interface CoverageProjectionObject {
@@ -101,6 +105,14 @@ function materialBlock(spec: Spec, materialId: string): string | null {
   return spec.materials.find((material) => material.id === materialId)?.block ?? null;
 }
 
+function wallBlockNames(spec: Spec): string[] {
+  const names = spec.elements
+    .filter((element) => element.kind === 'wall')
+    .map((element) => materialBlock(spec, element.material))
+    .filter((block): block is string => block !== null);
+  return [...new Set(names)].sort(compareText);
+}
+
 function totalCells(materials: readonly { readonly block: string; readonly cells: number }[]): number {
   return materials.reduce((sum, material) => sum + material.cells, 0);
 }
@@ -145,12 +157,12 @@ function sideWalls(spec: Spec, walls: readonly WallObject[], side: Side): readon
   });
 }
 
-function expectedThickness(spec: Spec, side: Side): number | null {
+function sideWallElements(spec: Spec, side: Side): Spec['elements'][number][] {
   const minX = spec.bounds.min[0];
   const maxX = spec.bounds.max[0];
   const minZ = spec.bounds.min[2];
   const maxZ = spec.bounds.max[2];
-  const candidates = spec.elements.filter((element) => {
+  return spec.elements.filter((element) => {
     if (element.kind !== 'wall') return false;
     const dx = element.bounds.max[0] - element.bounds.min[0];
     const dz = element.bounds.max[2] - element.bounds.min[2];
@@ -160,6 +172,10 @@ function expectedThickness(spec: Spec, side: Side): number | null {
     if (side === 'west') return element.bounds.min[0] === minX && dz > dx;
     return element.bounds.max[0] === maxX && dz > dx;
   });
+}
+
+function expectedThickness(spec: Spec, side: Side): number | null {
+  const candidates = sideWallElements(spec, side);
   if (candidates.length === 0) return null;
   const values = candidates.map((element) =>
     side === 'north' || side === 'south'
@@ -358,6 +374,38 @@ function entranceOpening(spec: Spec): Spec['openings'][number] | undefined {
   );
 }
 
+type Entrance = Spec['openings'][number];
+
+/** 同一侧、同一水平范围的实测门扇或通道。墙上的窗、部分重叠的洞不能证明入口。 */
+function measuredEntrance(spec: Spec, graph: AsBuiltObjectGraph, door: Entrance): OpeningObject | undefined {
+  return graph.objects.find(
+    (object): object is OpeningObject =>
+      object.kind === 'opening' &&
+      (object.opening.subtype === 'door' || object.opening.subtype === 'passage') &&
+      sideOfOpening(spec, object) === door.side &&
+      object.bounds.min[0] === door.bounds.min[0] &&
+      object.bounds.max[0] === door.bounds.max[0] &&
+      object.bounds.min[2] === door.bounds.min[2] &&
+      object.bounds.max[2] === door.bounds.max[2],
+  );
+}
+
+/** 沿门洞全部净宽取紧邻门内或门外的一排格子。 */
+function entranceBand(door: Entrance, where: 'inside' | 'outside'): AllowedRect {
+  const { min, max } = door.bounds;
+  const positive = (door.side === 'north' || door.side === 'west') === (where === 'inside');
+  if (door.side === 'north' || door.side === 'south') {
+    const z = positive ? max[2] : min[2] - 1;
+    return { minX: min[0], maxX: max[0], minZ: z, maxZ: z + 1 };
+  }
+  const x = positive ? max[0] : min[0] - 1;
+  return { minX: x, maxX: x + 1, minZ: min[2], maxZ: max[2] };
+}
+
+function inBand(band: AllowedRect, x: number, z: number): boolean {
+  return x >= band.minX && x < band.maxX && z >= band.minZ && z < band.maxZ;
+}
+
 function checkStorey(spec: Spec, graph: AsBuiltObjectGraph): CoverageCheckResult {
   const level = firstLevel(spec);
   const standing = level.elevation;
@@ -478,6 +526,166 @@ function checkThickness(spec: Spec, graph: AsBuiltObjectGraph): CoverageCheckRes
     : fail(id, expected.thickness, { ...actualRecord, delta }, 'wall thickness differs from the design');
 }
 
+/** 只认可实测洞口紧邻的一圈、与该洞口设计框材一致的格子。 */
+function onFrame(opening: Entrance, x: number, y: number, z: number): boolean {
+  const { min, max } = opening.bounds;
+  const alongX = opening.side === 'north' || opening.side === 'south';
+  const u = alongX ? x : z;
+  const axis = alongX ? 0 : 2;
+  const normal = alongX ? 2 : 0;
+  const depth = alongX ? z : x;
+  const sill = opening.kind === 'window' ? min[1] - 1 : min[1];
+  return (
+    depth >= min[normal] &&
+    depth < max[normal] &&
+    u >= min[axis] - 1 &&
+    u <= max[axis] &&
+    y >= sill &&
+    y <= max[1] &&
+    (u === min[axis] - 1 || u === max[axis] || y === min[1] - 1 || y === max[1])
+  );
+}
+
+/**
+ * 总材质占比通过后，仍需证明不同饰面落在对应的外墙段。
+ * 只量取实测墙面范围内的实体格。剔除实际洞口与两侧共用的转角，避免按图纸补墙或重复计数。
+ */
+function checkWallSegments(
+  spec: Spec,
+  graph: AsBuiltObjectGraph,
+  grid: Grid | undefined,
+  check: CoverageCheckResult,
+  warnings: string[],
+): CoverageCheckResult {
+  if (check.status === 'unverified') return check;
+  const segments = SIDES.flatMap((side) =>
+    sideWallElements(spec, side).map((wall) => ({
+      side,
+      wall,
+      block: materialBlock(spec, wall.material),
+      cells: 0,
+      matched: 0,
+      frameCells: 0,
+      samples: new Map<number, { point: string; material: string }>(),
+    })),
+  );
+  if (check.status === 'pass' && new Set(segments.map((segment) => segment.block)).size < 2) return check;
+  if (grid === undefined && check.status === 'fail') return check;
+  if (grid === undefined)
+    return unverified(check.id, check.expected, check.actual, 'mixed wall materials require measured cells');
+  const walls = exteriorWalls(
+    spec,
+    graph.objects.filter((object): object is WallObject => object.kind === 'wall'),
+  );
+  const openings = graph.objects.filter((object) => object.kind === 'opening');
+  const frames = spec.openings.filter(
+    (opening) =>
+      opening.frameMaterial !== null &&
+      openings.some(
+        (actual) =>
+          actual.opening.subtype !== 'unknown' &&
+          (actual.opening.subtype === 'window') === (opening.kind === 'window') &&
+          actual.bounds.min.every((value, axis) => value === opening.bounds.min[axis]) &&
+          actual.bounds.max.every((value, axis) => value === opening.bounds.max[axis]),
+      ),
+  );
+  for (const { x, y, z, state, call } of grid.cells()) {
+    const contains = ({ bounds: { min, max } }: { readonly bounds: WallObject['bounds'] }): boolean =>
+      x >= min[0] && x < max[0] && y >= min[1] && y < max[1] && z >= min[2] && z < max[2];
+    if (!walls.some(contains) || openings.some(contains)) continue;
+    const matches = segments.filter((segment) => contains(segment.wall));
+    const [segment] = matches;
+    if (segment === undefined || matches.length !== 1) continue;
+    if (
+      state.name !== segment.block &&
+      frames.some(
+        (opening) =>
+          opening.host === segment.wall.id &&
+          opening.frameMaterial !== null &&
+          materialBlock(spec, opening.frameMaterial) === state.name &&
+          onFrame(opening, x, y, z),
+      )
+    ) {
+      segment.frameCells += 1;
+      continue;
+    }
+    segment.cells += 1;
+    if (state.name === segment.block) segment.matched += 1;
+    else if (segment.samples.size < 4 && !segment.samples.has(call))
+      segment.samples.set(call, { point: `[${[x, y, z].join(', ')}]`, material: state.canonical });
+  }
+  const wrong = segments.filter(({ cells, matched, block }) => block !== null && cells > 0 && matched / cells < 0.9);
+  if (wrong.length !== 0 || check.status === 'fail') {
+    const calls = new Map(grid.calls().map((call) => [call.id, call]));
+    const source = (id: number) => {
+      const call = calls.get(id);
+      return call === undefined
+        ? '调用来源未知'
+        : `调用 #${String(id)} ${call.line > 0 ? `第 ${String(call.line)} 行` : '行号未知'}`;
+    };
+    const labels = { north: '北', south: '南', east: '东', west: '西' };
+    // 每个失败的墙段先报一处。长条写入只报一个实测格，避免四条提示指向同一行。
+    const candidates = wrong.map(({ samples, side, block, wall }) =>
+      [...samples].map(([id, sample]) => {
+        return `${labels[side]}墙 ${wall.id} 材质不符，${sample.point} 期望 ${block ?? '未知'}，实测 ${sample.material}（${source(id)}）。撤回墙内换材，外凸装饰请避开洞外净空。`;
+      }),
+    );
+    for (let i = 0; i < 4 && warnings.length < 4; i += 1) {
+      for (const row of candidates) {
+        const warning = row[i];
+        if (warning !== undefined) warnings.push(warning);
+        if (warnings.length >= 4) break;
+      }
+    }
+    // 贴在墙段两端的饰柱也可能被识别为墙体延长。只引用实测墙对象确实拥有的格子。
+    if (warnings.length === 0) {
+      const expected = wallBlockNames(spec);
+      const seen = new Set<number>();
+      for (const { x, y, z, call } of walls.flatMap((wall) => wall.samples)) {
+        const cell = grid.get(x, y, z);
+        const line = calls.get(call)?.line ?? 0;
+        const key = line > 0 ? line : -call;
+        if (cell?.call !== call || seen.has(key) || expected.includes(cell.state.name)) continue;
+        if (
+          frames.some(
+            (frame) =>
+              frame.frameMaterial !== null &&
+              materialBlock(spec, frame.frameMaterial) === cell.state.name &&
+              onFrame(frame, x, y, z),
+          )
+        )
+          continue;
+        seen.add(key);
+        const count = warnings.push(
+          `外墙统计包含 [${[x, y, z].join(', ')}]，期望 ${expected.join(' 或 ')}，实测 ${cell.state.canonical}（${source(call)}）。检查墙角与墙端相连的饰柱，避免延长墙体。`,
+        );
+        if (count >= 4) break;
+      }
+    }
+  }
+  if (check.status === 'fail') return check;
+  const expected = {
+    ...check.expected,
+    segments: segments.map(({ side, wall, block }) => ({ side, id: wall.id, block })),
+  };
+  const actual = {
+    ...check.actual,
+    segments: segments.map(({ wall, cells, matched, frameCells }) => ({ id: wall.id, cells, matched, frameCells })),
+  };
+  if (wrong.length !== 0) {
+    return fail(
+      check.id,
+      expected,
+      actual,
+      'wall segment material differs from the design: ' + wrong.map(({ wall }) => wall.id).join(', '),
+    );
+  }
+  if (segments.some(({ cells, block }) => cells === 0 || block === null)) {
+    return unverified(check.id, expected, actual, 'a wall segment lacks a material declaration or measurable cells');
+  }
+  return pass(check.id, expected, actual);
+}
+
 function checkMaterial(
   id: string,
   spec: Spec,
@@ -526,14 +734,7 @@ function checkMaterial(
     );
     if (walls.length === 0) return unverified(id, { blocks: [] }, null, 'no exterior wall object');
     const materials = walls.flatMap((wall) => wall.materials);
-    const expectedBlocks = [
-      ...new Set(
-        spec.elements
-          .filter((element) => element.kind === 'wall')
-          .map((element) => materialBlock(spec, element.material))
-          .filter((block): block is string => block !== null),
-      ),
-    ].sort(compareText);
+    const expectedBlocks = wallBlockNames(spec);
     const counts = new Map<string, number>();
     for (const material of materials) counts.set(material.block, (counts.get(material.block) ?? 0) + material.cells);
     const actualBlocks = [...counts.entries()]
@@ -577,7 +778,14 @@ function checkMaterial(
     standing,
   );
   if (slab === null) return unverified(id, {}, null, 'no ground slab / base object');
-  const expectedBlock = materialBlock(spec, spec.materials.find((material) => material.role === 'floor')?.id ?? '');
+  const groundElements = spec.elements.filter(
+    (element) => element.kind === 'slab' && element.bounds.max[1] === standing,
+  );
+  const groundMaterial = groundElements.length === 1 ? groundElements[0]?.material : undefined;
+  const expectedBlock = materialBlock(
+    spec,
+    groundMaterial ?? spec.materials.find((material) => material.role === 'floor')?.id ?? '',
+  );
   if (expectedBlock === null) return unverified(id, {}, { blocks: slab.materials }, 'base material is not declared');
   const total = totalCells(slab.materials);
   if (total === 0) return unverified(id, { block: expectedBlock }, { blocks: [] }, 'base materials are empty');
@@ -631,9 +839,9 @@ interface DesignedCellRule {
 }
 
 function designedCellRules(spec: Spec, grid: Grid): readonly DesignedCellRule[] {
-  const present = new Map<string, string>();
+  const present = new Map<string, BlockState>();
   for (const cell of grid.cells()) {
-    present.set(`${String(cell.x)},${String(cell.y)},${String(cell.z)}`, cell.state.name);
+    present.set(`${String(cell.x)},${String(cell.y)},${String(cell.z)}`, cell.state);
   }
   const furnitureBlocks = new Set(
     spec.materials.filter((material) => material.role === 'furniture').map((material) => material.block),
@@ -654,7 +862,7 @@ function designedCellRules(spec: Spec, grid: Grid): readonly DesignedCellRule[] 
       for (let y = min[1]; y < max[1] && built; y += 1) {
         for (let z = min[2]; z < max[2] && built; z += 1) {
           const state = present.get(`${String(x)},${String(y)},${String(z)}`);
-          if (state === undefined || !blocks.has(state)) built = false;
+          if (state === undefined || (!blocks.has(state.name) && !blocks.has(state.canonical))) built = false;
         }
       }
     }
@@ -674,7 +882,13 @@ function designedCellRules(spec: Spec, grid: Grid): readonly DesignedCellRule[] 
   return rules;
 }
 
-function isDesignedCell(rules: readonly DesignedCellRule[], x: number, y: number, z: number, block: string): boolean {
+function isDesignedCell(
+  rules: readonly DesignedCellRule[],
+  x: number,
+  y: number,
+  z: number,
+  state: BlockState,
+): boolean {
   return rules.some(
     (rule) =>
       x >= rule.min[0] &&
@@ -684,7 +898,7 @@ function isDesignedCell(rules: readonly DesignedCellRule[], x: number, y: number
       z >= rule.min[2] &&
       z < rule.max[2] &&
       rule.built &&
-      rule.blocks.has(block),
+      (rule.blocks.has(state.name) || rule.blocks.has(state.canonical)),
   );
 }
 
@@ -700,19 +914,37 @@ function isBarrierShape(info: BlockInfo): boolean {
  * 才判 pass。任何未归属的实体 / 玻璃 / fence / chest / other，或 unknown 几何，都永不 met：
  * 成组（>=2 格，含对角 / 台阶 / 断口）的实体判 fail；单格或无法分类判 unverified。
  */
-function checkPartitionCells(spec: Spec, grid: Grid, registry: BlockRegistry): CoverageCheckResult | null {
+function checkPartitionCells(
+  spec: Spec,
+  grid: Grid,
+  registry: BlockRegistry,
+  graph: AsBuiltObjectGraph,
+): CoverageCheckResult | null {
   const id = 'check:absence:partition';
   const interior = expectedInterior(spec);
   if (interior === null) return null;
   const standing = standingY(spec);
   const eave = spec.roof.eaveHeight;
   const rules = designedCellRules(spec, grid);
+  const overhead = graph.objects.filter(
+    (object) =>
+      object.kind === 'unknown' &&
+      object.unknown.overheadSpan === true &&
+      object.bounds.min[1] >= standing + 2 &&
+      object.bounds.max[1] === eave,
+  );
   const candidates = [...grid.cells()].filter((cell) => {
     if (cell.x < interior.min[0] || cell.x >= interior.max[0]) return false;
     if (cell.z < interior.min[2] || cell.z >= interior.max[2]) return false;
     if (cell.y < standing || cell.y >= eave) return false;
-    const block = cell.state.name;
-    if (isDesignedCell(rules, cell.x, cell.y, cell.z, block)) return false;
+    if (isDesignedCell(rules, cell.x, cell.y, cell.z, cell.state)) return false;
+    if (
+      overhead.some(
+        ({ bounds: { min, max } }) =>
+          cell.y === min[1] && cell.x >= min[0] && cell.x < max[0] && cell.z >= min[2] && cell.z < max[2],
+      )
+    )
+      return false;
     return true;
   });
 
@@ -724,7 +956,16 @@ function checkPartitionCells(spec: Spec, grid: Grid, registry: BlockRegistry): C
       'wall-shaped designed furniture cannot prove absence of a partition',
     );
   }
-  if (candidates.length === 0) return pass(id, { partitions: 0 }, { partitions: 0 });
+  if (candidates.length === 0) {
+    if (overhead.length > 0)
+      return unverified(
+        id,
+        { partitions: 0 },
+        { overhead: overhead.map((object) => object.id) },
+        'overhead spans are clear below but their structural role is unverified',
+      );
+    return pass(id, { partitions: 0 }, { partitions: 0 });
+  }
   // 设计家具用非声明材料建造时，其体块会进入 candidates；只要这些格子的 XZ 全落在
   // 设计家具足迹内，就不能把“材料替换的桌凳 / 吊灯”误判成隔断。
   const allowedRects = allowedInteriorRects(spec);
@@ -884,7 +1125,8 @@ function checkAbsence(
         );
   }
   if (rule === 'partition') {
-    const gridCheck = grid === undefined || registry === undefined ? null : checkPartitionCells(spec, grid, registry);
+    const gridCheck =
+      grid === undefined || registry === undefined ? null : checkPartitionCells(spec, grid, registry, graph);
     if (gridCheck !== null) return gridCheck;
     const walls = graph.objects.filter((object): object is WallObject => object.kind === 'wall');
     const partitions = interiorWallIds(spec, walls);
@@ -965,15 +1207,11 @@ function checkAbsence(
   const door = entranceOpening(spec);
   const entryApron = (site: SiteObject): boolean => {
     if (door === undefined || siteTop(site) !== standing || site.site.areaCells > door.width) return false;
-    const adjacent =
-      door.side === 'north'
-        ? site.bounds.max[2] === door.bounds.min[2]
-        : door.side === 'south'
-          ? site.bounds.min[2] === door.bounds.max[2]
-          : door.side === 'west'
-            ? site.bounds.max[0] === door.bounds.min[0]
-            : site.bounds.min[0] === door.bounds.max[0];
-    return adjacent;
+    const band = entranceBand(door, 'outside');
+    return (
+      inBand(band, site.bounds.min[0], site.bounds.min[2]) &&
+      inBand(band, site.bounds.max[0] - 1, site.bounds.max[2] - 1)
+    );
   };
   const slabs = graph.objects.filter(
     (object): object is SlabObject =>
@@ -1033,76 +1271,114 @@ function checkSeats(spec: Spec, graph: AsBuiltObjectGraph, expectedSeats: number
     : fail(id, { seats: expectedSeats }, { seats: actual, perBench }, 'measured seat capacity differs from the design');
 }
 
-function checkFlush(spec: Spec, graph: AsBuiltObjectGraph): CoverageCheckResult {
+function checkFlush(spec: Spec, graph: AsBuiltObjectGraph, grid?: Grid, registry?: BlockRegistry): CoverageCheckResult {
   const door = entranceOpening(spec);
   const id = 'check:flush:' + (door?.id ?? 'missing');
   if (door === undefined) return unverified(id, {}, null, 'no entrance door');
   const standing = standingY(spec);
-  const sites = graph.objects.filter((object): object is SiteObject => object.kind === 'site');
-  const adjacent = sites.filter((site) => {
-    const outward =
-      door.side === 'north'
-        ? site.bounds.max[2] === door.bounds.min[2]
-        : door.side === 'south'
-          ? site.bounds.min[2] === door.bounds.max[2]
-          : door.side === 'west'
-            ? site.bounds.max[0] === door.bounds.min[0]
-            : site.bounds.min[0] === door.bounds.max[0];
-    return outward;
-  });
-  const tops = adjacent.map((site) => siteTop(site));
-  const actualTop = tops.length === 0 ? null : Math.max(...tops);
   const expected = { doorSillY: door.bounds.min[1], standingY: standing, flush: true };
-  if (actualTop === null)
+  const opening = measuredEntrance(spec, graph, door);
+  if (opening === undefined) return unverified(id, expected, null, 'no matching entrance opening measured');
+  const doorSillY = opening.opening.sillY;
+  const outside = entranceBand(door, 'outside');
+  let outdoorTopY: number | undefined;
+  if (grid !== undefined && registry !== undefined) {
+    // site 可以绕楼连成带洞的环。用真实格逐列量取门外、门下与门内的表面，不能用包围盒顶代替。
+    const inside = entranceBand(door, 'inside');
+    const minX = Math.min(outside.minX, inside.minX);
+    const maxX = Math.max(outside.maxX, inside.maxX);
+    const minZ = Math.min(outside.minZ, inside.minZ);
+    const maxZ = Math.max(outside.maxZ, inside.maxZ);
+    const tops = new Map<string, number>();
+    for (const cell of grid.cells()) {
+      const { x, y, z, state } = cell;
+      if (x < minX || x >= maxX || z < minZ || z >= maxZ || y > doorSillY) continue;
+      const info = registry.info(state);
+      if (
+        info.shape !== 'cube' &&
+        info.shape !== 'glass' &&
+        info.shape !== 'slab' &&
+        !(info.shape === 'plant' && !info.transparent)
+      )
+        continue;
+      const half = info.shape === 'slab' && (state.props['type'] ?? 'bottom') === 'bottom';
+      const top = y + (half ? 0.5 : 1);
+      const key = String(x) + ',' + String(z);
+      tops.set(key, Math.max(tops.get(key) ?? -Infinity, top));
+      if (inBand(outside, x, z)) outdoorTopY = Math.max(outdoorTopY ?? -Infinity, top);
+    }
+    const mismatches = [...tops].filter(([, top]) => top !== standing).sort(([a], [b]) => compareText(a, b));
+    if (mismatches.length > 0) {
+      return fail(
+        id,
+        expected,
+        { doorSillY, surfaceTopY: Object.fromEntries(mismatches), flush: false },
+        'entrance ground surfaces are not level with the floor',
+      );
+    }
+    if (tops.size !== (maxX - minX) * (maxZ - minZ)) outdoorTopY = undefined;
+  } else {
+    // 仅有对象图时，只接受完整实心矩形且覆盖整个门宽的铺地。
+    for (const site of graph.objects) {
+      if (site.kind !== 'site') continue;
+      const { min, max } = site.bounds;
+      if (min[0] > outside.minX || max[0] < outside.maxX || min[2] > outside.minZ || max[2] < outside.maxZ) continue;
+      if (site.site.areaCells !== (max[0] - min[0]) * (max[2] - min[2])) continue;
+      outdoorTopY = Math.max(outdoorTopY ?? -Infinity, siteTop(site));
+    }
+  }
+  if (outdoorTopY === undefined)
     return unverified(
       id,
       expected,
       null,
       'no adjacent outdoor ground surface measured at the entrance; threshold cannot be measured',
     );
-  const actual = {
-    doorSillY: door.bounds.min[1],
-    outdoorTopY: actualTop,
-    flush: door.bounds.min[1] === standing && actualTop === standing,
-  };
-  if (actual.flush) return pass(id, expected, actual);
-  return fail(
-    id,
-    expected,
-    actual,
-    actualTop < standing ? 'entrance has a one-step rise' : 'entrance has a raised threshold or platform',
-  );
+  const actual = { doorSillY, outdoorTopY, flush: doorSillY === standing && outdoorTopY === standing };
+  return actual.flush
+    ? pass(id, expected, actual)
+    : fail(
+        id,
+        expected,
+        actual,
+        outdoorTopY < standing ? 'entrance has a one-step rise' : 'entrance has a raised threshold or platform',
+      );
 }
 
-function checkDoorClear(spec: Spec, graph: AsBuiltObjectGraph): CoverageCheckResult {
+function checkDoorClear(
+  spec: Spec,
+  graph: AsBuiltObjectGraph,
+  grid?: Grid,
+  registry?: BlockRegistry,
+): CoverageCheckResult {
   const door = entranceOpening(spec);
   const id = 'check:door-clear:' + (door?.id ?? 'missing');
   if (door === undefined) return unverified(id, {}, null, 'no entrance door');
   const furniture = graph.objects.filter((object): object is FurnitureObject => object.kind === 'furniture');
-  if (furniture.length === 0) return unverified(id, { clearBand: true }, null, 'no actual furniture measured');
-  const standing = standingY(spec);
-  const band = {
-    minX: door.bounds.min[0],
-    maxX: door.bounds.max[0],
-    minZ: door.bounds.min[2],
-    maxZ: door.bounds.max[2],
-  };
-  if (door.side === 'north') {
-    band.minZ = door.bounds.max[2];
-    band.maxZ = door.bounds.max[2] + 1;
-  } else if (door.side === 'south') {
-    band.minZ = door.bounds.min[2] - 1;
-    band.maxZ = door.bounds.min[2];
-  } else if (door.side === 'west') {
-    band.minX = door.bounds.max[0];
-    band.maxX = door.bounds.max[0] + 1;
-  } else {
-    band.minX = door.bounds.min[0] - 1;
-    band.maxX = door.bounds.min[0];
+  const opening = measuredEntrance(spec, graph, door);
+  if (opening === undefined) return unverified(id, { clearBand: true }, null, 'no matching entrance opening measured');
+  const standing = opening.opening.sillY;
+  const band = entranceBand(door, 'inside');
+  if (grid !== undefined && registry !== undefined) {
+    const blockers = [...grid.cells()]
+      .filter(
+        (cell) =>
+          cell.y >= standing &&
+          cell.y < standing + 2 &&
+          inBand(band, cell.x, cell.z) &&
+          isBarrierShape(registry.info(cell.state)),
+      )
+      .map((cell) => `${String(cell.x)},${String(cell.y)},${String(cell.z)}=${cell.state.name}`)
+      .sort(compareText);
+    return blockers.length === 0
+      ? pass(id, { clearBand: true, band }, { furniture: furniture.length })
+      : fail(id, { clearBand: true, band }, { blockers }, 'an obstacle occupies the 1m clear band inside the entrance');
   }
+  if (furniture.length === 0) return unverified(id, { clearBand: true }, null, 'no actual furniture measured');
   const intruders = furniture.filter(
     (object) =>
       object.bounds.max[1] > standing &&
+      object.bounds.min[1] < standing + 2 &&
       object.bounds.max[0] > band.minX &&
       object.bounds.min[0] < band.maxX &&
       object.bounds.max[2] > band.minZ &&
@@ -1135,28 +1411,18 @@ function checkDoorPosition(spec: Spec, graph: AsBuiltObjectGraph): CoverageCheck
   const door = entranceOpening(spec);
   const id = 'check:door-position:' + (door?.id ?? 'missing');
   if (door === undefined) return unverified(id, {}, null, 'no entrance door');
-  const openings = graph.objects.filter((object): object is OpeningObject => object.kind === 'opening');
-  const actual = openings.find(
-    (opening) =>
-      opening.bounds.max[0] > door.bounds.min[0] &&
-      opening.bounds.min[0] < door.bounds.max[0] &&
-      opening.bounds.max[2] > door.bounds.min[2] &&
-      opening.bounds.min[2] < door.bounds.max[2],
-  );
-  const midX = (spec.bounds.min[0] + spec.bounds.max[0]) / 2;
-  const expectedCenter = (door.bounds.min[0] + door.bounds.max[0]) / 2;
-  const expected = { side: door.side, westOfCenter: expectedCenter < midX, centerX: expectedCenter };
-  if (actual === undefined) return fail(id, expected, null, 'entrance door object is missing');
-  const actualCenter = (actual.bounds.min[0] + actual.bounds.max[0]) / 2;
-  const actualSide = sideOfOpening(spec, actual);
-  return actualSide === door.side && actualCenter < midX === expected.westOfCenter
-    ? pass(id, expected, { side: actualSide, centerX: actualCenter })
-    : fail(
-        id,
-        expected,
-        { side: actualSide, centerX: actualCenter },
-        'entrance is not on the designed west side of the north wall',
-      );
+  const actual = measuredEntrance(spec, graph, door);
+  const axis = door.side === 'north' || door.side === 'south' ? 0 : 2;
+  const mid = (spec.bounds.min[axis] + spec.bounds.max[axis]) / 2;
+  const center = (door.bounds.min[axis] + door.bounds.max[axis]) / 2;
+  const expected =
+    axis === 0
+      ? { side: door.side, westOfCenter: center < mid, centerX: center }
+      : { side: door.side, northOfCenter: center < mid, centerZ: center };
+  if (actual === undefined) return fail(id, expected, null, 'entrance door object is missing at the designed position');
+  const actualCenter = (actual.bounds.min[axis] + actual.bounds.max[axis]) / 2;
+  const side = sideOfOpening(spec, actual);
+  return pass(id, expected, axis === 0 ? { side, centerX: actualCenter } : { side, centerZ: actualCenter });
 }
 
 /**
@@ -1171,13 +1437,25 @@ export function evaluateCoverage(
 ): CoverageEvidence {
   const furniture = graph.objects.filter((object): object is FurnitureObject => object.kind === 'furniture');
   const expectedFurnitureObjects = expectedFurniture(spec);
-  const furnitureItems = diffFurnitureObjects(expectedFurnitureObjects, furniture);
+  if (
+    grid !== undefined &&
+    registry !== undefined &&
+    expectedFurnitureObjects.some((item) => item.furnitureKind === 'rug')
+  ) {
+    furniture.push(...measureFloorRugs(grid, registry, graph));
+  }
+  const furnitureItems = diffFurnitureObjects(expectedFurnitureObjects, furniture, registry?.table);
+  const wallMaterials = checkMaterial('check:material:wall', spec, graph, 'wall');
+  const materialWarnings: string[] = [];
+  const walls = checkWallSegments(spec, graph, grid, wallMaterials, materialWarnings);
+  const structure = checkMaterial('check:material:structure', spec, graph, 'structure');
   const checks: CoverageCheckResult[] = [
     checkStorey(spec, graph),
     checkClear(spec, graph),
     checkThickness(spec, graph),
-    checkMaterial('check:material:wall', spec, graph, 'wall'),
-    checkMaterial('check:material:structure', spec, graph, 'structure'),
+    walls,
+    // 没有独立柱时，结构校验共享同一组墙段测量。柱子无法实测时仍保留 unverified。
+    structure.status === 'pass' && walls !== wallMaterials ? { ...walls, id: structure.id } : structure,
     checkMaterial('check:material:roof', spec, graph, 'roof'),
     checkMaterial('check:material:base', spec, graph, 'base'),
     checkBudget(spec, graph),
@@ -1190,14 +1468,14 @@ export function evaluateCoverage(
     checkAbsence('check:absence:base-platform', spec, graph, 'base-platform'),
     ...['north', 'east', 'south', 'west'].map((side) => checkSchedule(spec, graph, side as Side)),
     checkDoorPosition(spec, graph),
-    checkDoorClear(spec, graph),
-    checkFlush(spec, graph),
+    checkDoorClear(spec, graph, grid, registry),
+    checkFlush(spec, graph, grid, registry),
   ];
   const seats = seatTarget(spec);
   if (seats !== null) checks.push(checkSeats(spec, graph, seats));
   checks.sort((a, b) => compareText(a.id, b.id));
   furnitureItems.sort((a, b) => compareText(a.id, b.id));
-  return { checks, furnitureItems };
+  return { checks, furnitureItems, ...(materialWarnings.length ? { materialWarnings } : {}) };
 }
 
 function seatTarget(spec: Spec): number | null {

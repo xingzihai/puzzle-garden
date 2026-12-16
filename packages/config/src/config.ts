@@ -1,7 +1,7 @@
 /**
  * 运行配置：v0.3beta 唯一读取环境变量的地方。
  *
- * 规则（见 docs/STANDARDS.md §6）：
+ * 规则（见 docs/ARCHITECTURE.md §2）：
  * - 只认 `PG_` 前缀；其他包一律通过参数拿到 {@link Config}，不直接读 `process.env`。
  * - 非法值响亮报错，并一次列出全部问题；不静默回退到默认值。
  * - 报错信息不回显密钥。
@@ -13,7 +13,7 @@ export const DEFAULTS = {
   model: 'deepseek-flash',
   // v0.2 默认 120s 时真实调用超时，改为 600s 起（v02:PITFALLS.md:184）。
   timeoutMs: 600_000,
-  // v0.2 按全量台账复算：2.5 会拦掉真实交付的 ¥2.94 run，故取 3.5（v02:docs/LESSONS.md §11.13）。
+  // v0.2 按全量台账复算：2.5 会拦掉真实交付的 ¥2.94 run，故取 3.5。
   maxRunCostCny: 3.5,
 } as const;
 

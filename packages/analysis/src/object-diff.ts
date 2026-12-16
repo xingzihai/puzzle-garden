@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 第一刀把中性类型、匹配与逐字段比较放在同一模块，避免拆出没有独立语义的半成品。 */
+/* 第一刀把中性类型、匹配与逐字段比较放在同一模块，避免拆出没有独立语义的半成品。 */
 /**
  * 通用设计 vs 施工对象 diff（CONF-NEXT-03 第一刀）。
  *
@@ -7,7 +7,7 @@
  * 不负责：BuildSpec 投影（tools/conformance-expect.ts）、读文件 / CLI（tools/conformance-diff.ts）、
  * 场地语义、遮挡 / 连接 / submit 硬门。家具由 `diffFurnitureObjects` 单独比较，不进入主表。
  *
- * 第一刀口径（见 docs/BUILD-SELF-VERIFICATION.md §3/§10 与任务卡）：
+ * 第一刀口径（见 docs/GEOMETRY-RENDERING.md §5 与任务卡）：
  * - wall / slab：actual 同 kind 聚合成 union 包络再比；单体量墙额外检查四侧覆盖。
  * - roof：取 footprint 最大的 actual roof，比 bounds / coarse form / pitch(±2°) / eave / ridge。
  * - opening：按 subtype family + 墙法向 + 空间重叠匹配；低 confidence 只报 unverified。
@@ -16,6 +16,7 @@
  * - 位置 / 尺寸容差为 0 格；所有输出按固定全序排序。
  */
 
+import { parseState, type BlockTable } from '@pg/core/block-state';
 import type {
   AsBuiltBounds,
   AsBuiltObject,
@@ -841,20 +842,45 @@ function furnitureActualSnapshot(object: FurnitureObject): Readonly<Record<strin
   };
 }
 
-function furnitureFields(expected: ExpectedFurniture, actual: FurnitureObject): Record<string, DiffDeltaEntry> {
+/** 存档只写非默认属性。显式声明的默认值要经过同一张方块表解析，不能抹掉所有状态后只看名字。 */
+function canonicalFurnitureState(block: string, table?: BlockTable): string | null {
+  if (table === undefined) return block;
+  try {
+    return parseState(table, block).canonical;
+  } catch {
+    return null;
+  }
+}
+
+function furnitureFields(
+  expected: ExpectedFurniture,
+  actual: FurnitureObject,
+  table?: BlockTable,
+): Record<string, DiffDeltaEntry> {
   const delta: Record<string, DiffDeltaEntry> = {};
   if (!boundsEqual(expected.bounds, actual.bounds)) {
     delta['bounds'] = boundsDelta(expected.bounds, actual.bounds);
   }
   if (expected.materialBlock !== null) {
     const dominantCells = dominantMaterialCells(actual);
-    const requiredIsDominant = actual.materials.some(
-      (material) => material.block === expected.materialBlock && material.cells === dominantCells && dominantCells > 0,
-    );
+    // materials 按方块名汇总。显式指定状态时，只有覆盖整个实物的 canonical 样本才可证明状态。
+    const requiresState = expected.materialBlock.includes('[');
+    const canonical = requiresState ? canonicalFurnitureState(expected.materialBlock, table) : null;
+    const requiredIsDominant = requiresState
+      ? canonical !== null &&
+        dominantCells > 0 &&
+        actual.samples.length === actual.cells &&
+        actual.samples.filter((sample) => sample.block === canonical).length === dominantCells
+      : actual.materials.some(
+          (material) =>
+            material.block === expected.materialBlock && material.cells === dominantCells && dominantCells > 0,
+        );
     if (!requiredIsDominant) {
       delta['materialBlock'] = {
         expected: expected.materialBlock,
-        actual: actual.materials.map((material) => material.block),
+        actual: requiresState
+          ? [...new Set(actual.samples.map((sample) => sample.block))].sort(compareText)
+          : actual.materials.map((material) => material.block),
         delta: null,
       };
     }
@@ -880,9 +906,9 @@ function furnitureFields(expected: ExpectedFurniture, actual: FurnitureObject): 
   return delta;
 }
 
-function evaluateFurniture(expected: ExpectedFurniture, actual: FurnitureObject): DiffItem {
+function evaluateFurniture(expected: ExpectedFurniture, actual: FurnitureObject, table?: BlockTable): DiffItem {
   if (expected.unverifiedReason !== null) return unverifiedExpected(expected);
-  const delta = furnitureFields(expected, actual);
+  const delta = furnitureFields(expected, actual, table);
   const evidence = [`actual furniture ${actual.id} subtype=${actual.furniture.subtype}`];
   if (actual.confidence === 'low') {
     return makeItem({
@@ -924,6 +950,7 @@ function evaluateFurniture(expected: ExpectedFurniture, actual: FurnitureObject)
 export function diffFurnitureObjects(
   expected: readonly ExpectedFurniture[],
   actualInput: AsBuiltObjectGraph | readonly AsBuiltObject[],
+  table?: BlockTable,
 ): DiffItem[] {
   const actual = 'objects' in actualInput ? actualInput.objects : actualInput;
   const actualFurniture = [...actualObjectsOfKind(actual, 'furniture')].sort((a, b) => compareText(a.id, b.id));
@@ -941,7 +968,7 @@ export function diffFurnitureObjects(
       continue;
     }
     claimed.add(candidate.id);
-    items.push(evaluateFurniture(object, candidate));
+    items.push(evaluateFurniture(object, candidate, table));
   }
   for (const object of actualFurniture) {
     if (claimed.has(object.id)) continue;

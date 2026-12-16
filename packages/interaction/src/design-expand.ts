@@ -1,4 +1,3 @@
-/* eslint-disable max-lines */
 /**
  * DesignIntent → DesignScheme 的宿主确定性展开。
  *
@@ -20,6 +19,7 @@ import {
   stairRect,
 } from './design-intent.ts';
 import type { DesignHostContext, Rect2 } from './design-intent.ts';
+import { specifiesRoofPitch } from './design-intent-support.ts';
 import { designConflictsFromWarnings } from './design-conflict.ts';
 import { buildEnvelope } from './design-expand-walls.ts';
 import { buildInteriors } from './design-expand-interiors.ts';
@@ -321,6 +321,10 @@ export function expandDesignIntent(input: unknown, host: DesignHostContext): Res
     if (segmentArea !== unionArea)
       fail('roof-segment-incomplete', 'program.rooms', '自动分解的屋面段未覆盖顶层房间并集');
   }
+  const calibratePitch =
+    host.allowRoofPitchCalibration === true &&
+    host.status !== 'confirmed' &&
+    !intent.decisions.some((item) => item.source === 'user' && specifiesRoofPitch(`${item.topic} ${item.choice}`));
   const roofSegments = sourceSegments.map((segment, index) => {
     const form = segment.form ?? intent.roof.form;
     const pitchDegrees = form === 'flat' ? 0 : (segment.pitchDegrees ?? intent.roof.pitchDegrees ?? 0);
@@ -337,11 +341,38 @@ export function expandDesignIntent(input: unknown, host: DesignHostContext): Res
     const depth = segment.rect.z[1] - segment.rect.z[0];
     const ridgeAxis = width >= depth ? 'x' : 'z';
     const across = (ridgeAxis === 'x' ? depth : width) + overhang * 2;
-    const ridgeHeight =
-      form === 'flat' ? eaveHeight : eaveHeight + Math.round((Math.tan((pitchDegrees * Math.PI) / 180) * across) / 2);
-    if (form !== 'flat' && ridgeHeight <= eaveHeight) {
-      fail('roof-pitch-invalid', 'roof.pitchDegrees', '坡度在当前跨度下无法形成高于檐口的屋脊');
+    // 实测从最外檐格中心量至第一列脊格中心。偶数宽有两列脊格，单坡只有一个方向。
+    const run = form === 'shed' ? across - 1 : Math.floor((across - 1) / 2);
+    const slope = Math.tan((pitchDegrees * Math.PI) / 180);
+    const pitchAt = (rise: number): number => Math.round((Math.atan2(rise, run) * 1800) / Math.PI) / 10;
+    // 优先保留双坡和四坡的名义脊高。若相邻整数高差能通过测角则选用它。
+    let rise = form === 'shed' ? Math.round(slope * run) : Math.round((slope * across) / 2);
+    let resolvedPitch = pitchDegrees;
+    if (form !== 'flat') {
+      const path = explicitSegments === undefined ? 'roof.pitchDegrees' : `roof.segments.${String(index)}.pitchDegrees`;
+      if (rise <= 0 || run <= 0) fail('roof-pitch-invalid', path, '坡度在当前跨度下无法形成高于檐口的屋脊');
+      const candidate = Math.max(1, Math.round(run * slope));
+      if (Math.abs(pitchAt(rise) - pitchDegrees) > 2 && Math.abs(pitchAt(candidate) - pitchDegrees) <= 2) {
+        rise = candidate;
+      }
+      // 短跨取整可能让实际坡度超过意图允许的 60°，校准值仍须落在非平屋面的可选范围内。
+      if (calibratePitch && (pitchAt(rise) > 60 || pitchAt(rise) < 5)) {
+        const minRise = Math.ceil(run * Math.tan((5 * Math.PI) / 180));
+        const maxRise = Math.floor(run * Math.tan(Math.PI / 3));
+        rise = Math.max(minRise, Math.min(maxRise, candidate));
+      }
+      const measured = pitchAt(rise);
+      if (Math.abs(measured - pitchDegrees) > 2) {
+        const reason = `屋面水平进深 ${String(run)} 格、高差 ${String(rise)} 格，对应坡度 ${String(measured)}°，与 ${String(pitchDegrees)}° 相差超过 2°。`;
+        if (calibratePitch) {
+          resolvedPitch = measured;
+          warn('roof-pitch-calibrated', `${reason}方案采用实际格点坡度，原建议保留在设计意图中。`, path);
+        } else {
+          warn('roof-pitch-unrepresentable', `${reason}原坡度已保留，需复核跨度、挑檐或坡度。`, path);
+        }
+      }
     }
+    const ridgeHeight = eaveHeight + rise;
     const bounds: Bounds = {
       min: [segment.rect.x[0] - overhang, eaveHeight, segment.rect.z[0] - overhang],
       max: [segment.rect.x[1] + overhang, ridgeHeight + roofThickness, segment.rect.z[1] + overhang],
@@ -356,7 +387,7 @@ export function expandDesignIntent(input: unknown, host: DesignHostContext): Res
       name: legacySingle ? `${intent.meta.title} 屋面` : `${intent.meta.title} 屋面 ${String(index + 1)}`,
       form,
       material: materialId,
-      pitchDegrees,
+      pitchDegrees: resolvedPitch,
       eaveHeight,
       ridgeHeight,
       overhang,
@@ -462,7 +493,7 @@ export function expandDesignIntent(input: unknown, host: DesignHostContext): Res
   }
   elements.push(...stairElements);
 
-  const { interiors } = buildInteriors(intent, rooms, envelope.walls, outdoorY, host.defaultMaterialId, warn);
+  const { interiors } = buildInteriors(intent, rooms, envelope, outdoorY, host.defaultMaterialId, warn);
 
   const facades = SIDES.filter((side) => envelope.exteriorSides.has(side)).map((side) => {
     const facade = intent.facades.find((entry) => entry.side === side);
@@ -659,7 +690,7 @@ export function expandDesignIntent(input: unknown, host: DesignHostContext): Res
       'roof：eaveHeight = 顶层 elevation + height；多段时按顶层房间并集最大矩形分解，主屋面取面积最大段',
       'areas：nominalAreaM2 为房间矩形面积，未扣墙厚',
       'entranceSide：按最终保留的主 entrance 洞口 side 回写；短墙跨侧迁移时记录 entrance-side-updated',
-      'furniture：center / wall offset / corner 锚点换算为绝对 bounds；默认高度 shelf/storage=2，其余=1',
+      'furniture：锚点换算为绝对 bounds；硬家具避让门内一格、楼梯投影和已有硬家具，缩小前先查找空位；默认高度 shelf/storage=2，其余=1',
       'facades：bays 缺省 round(sideLength / 3)；windowWallRatio 缺省按该侧窗洞面积 / 立面面积派生',
     ],
     buildingBounds,
@@ -677,7 +708,7 @@ export function expandDesignIntent(input: unknown, host: DesignHostContext): Res
       slabs: slabs.length,
       openings: envelope.openings.length,
       openingsByKind: openingCounts,
-      furniture: intent.furniture.length,
+      furniture: interiors.reduce((sum, interior) => sum + interior.furnitureSpecs.length, 0),
       stairs: stairRoutes.length,
     },
     openingHosts: Object.fromEntries(envelope.openings.map((opening) => [opening.id, opening.host])),

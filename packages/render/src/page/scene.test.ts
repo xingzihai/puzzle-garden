@@ -91,3 +91,18 @@ test('有官方模型包时启用 DataTexture、UV 与白像素 fallback', () =>
   const geometry = mesh.geometry;
   assert.equal(geometry.hasAttribute('uv'), true);
 });
+
+test('简化材质按方块区分且仅让真实灯具发光，限制场景光源上限', () => {
+  const grid = createGrid(table);
+  for (let i = 0; i < 8; i++) grid.set(i, 2, 0, parseState(table, i === 1 ? 'lantern[hanging=true]' : 'lantern'), 0, 0);
+  grid.set(0, 2, 1, parseState(table, 'oak_planks'), 0, 0);
+  const built = buildScene(grid, registry, 100);
+  assert.equal(built.kind, 'ok');
+  const { scene } = buildSceneFromBuffer(built.buffer);
+  const lamps = scene.children.filter((child) => child instanceof THREE.PointLight);
+  assert.equal(lamps.length, 6);
+  assert.deepEqual(lamps[0]?.position.toArray(), [0.5, 2 + 4.5 / 16, 0.5]);
+  assert.deepEqual(lamps[1]?.position.toArray(), [1.5, 2 + 7.5 / 16, 0.5]);
+  assert.ok(scene.children.some((child) => child instanceof THREE.DirectionalLight && child.castShadow));
+  assert.ok(scene.children.some((child) => child instanceof THREE.Mesh && child.receiveShadow && child.castShadow));
+});

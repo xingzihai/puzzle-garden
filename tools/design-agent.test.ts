@@ -6,7 +6,9 @@ import { test } from 'node:test';
 
 import type { Config } from '@pg/config';
 import { exampleRequirements, exampleScheme } from '@pg/interaction/example';
+import { loadSession } from '@pg/interaction/store';
 
+import { runDesignPreview } from './design-preview.ts';
 import { DESIGN_AGENT_USAGE, parseDesignAgentArgs, runDesignAgent } from './design-agent.ts';
 import type { DesignAgentDeps, DesignAgentIo } from './design-agent.ts';
 
@@ -56,6 +58,11 @@ test('--example 写出全部 artifacts，lint 干净，且不调用模型', asyn
     });
     assert.equal(code, 0);
     const dir = join(out, 'ses-example-test');
+    const state = await loadSession('ses-example-test', { root: out });
+    assert.equal(state?.stage, 'review');
+    assert.equal(state.confirmedDesignRevision, null);
+    assert.equal(runDesignPreview(['--session-dir', dir], { io: captured.io }), 0);
+    assert.match(await readFile(join(dir, 'preview/index.html'), 'utf8'), /稻田茶亭/);
     const design = await readFile(join(dir, 'design.md'), 'utf8');
     const task = await readFile(join(dir, 'build-task.md'), 'utf8');
     const spec = JSON.parse(await readFile(join(dir, 'build-spec.json'), 'utf8')) as Record<string, unknown>;
@@ -72,6 +79,23 @@ test('--example 写出全部 artifacts，lint 干净，且不调用模型', asyn
       captured.out.some((line) => line.includes('不调用模型')),
       true,
     );
+  });
+});
+
+test('一次性示例可重复生成，碰到已经编辑的会话先退出，保留会话和文档', async () => {
+  await withTempDir(async (root) => {
+    const io = capture();
+    const args = ['--example', '--out', root];
+    assert.equal(await runDesignAgent(args, io), 0);
+    assert.equal(await runDesignAgent(args, io), 0);
+    const dir = join(root, 'ses-example-tea');
+    const session = await loadSession('ses-example-tea', { root });
+    const revised = JSON.stringify({ ...session, stage: 'revise', revisionReason: '改为双层' });
+    await writeFile(join(dir, 'session.json'), revised);
+    await writeFile(join(dir, 'design.md'), '保留已有方案');
+    assert.equal(await runDesignAgent(args, io), 2);
+    assert.equal(await readFile(join(dir, 'session.json'), 'utf8'), revised);
+    assert.equal(await readFile(join(dir, 'design.md'), 'utf8'), '保留已有方案');
   });
 });
 
@@ -94,6 +118,10 @@ test('--mock 走 generate 的校验路径并写出 artifacts', async () => {
       meta: { title: string };
     };
     assert.equal(intent.meta.title, '稻田茶亭');
+    const state = await loadSession('ses-mock-test', { root: dir });
+    assert.equal(state?.stage, 'review');
+    assert.deepEqual(state.intents, [intent]);
+    assert.equal(runDesignPreview(['--session', 'ses-mock-test', '--out', dir], { io: captured.io }), 0);
     assert.ok(captured.out.some((line) => line.includes('离线 mock')));
     assert.ok(captured.out.some((line) => line.includes('design-intent.json')));
   });
@@ -185,6 +213,33 @@ test('参数解析：--answers / --feedback / --resume / --legacy-scheme', () =>
   assert.throws(() => parseDesignAgentArgs(['--live', '--resume']), /--session/);
   assert.throws(() => parseDesignAgentArgs(['--example', '--answers', '[]']), /只用于/);
   assert.throws(() => parseDesignAgentArgs(['--mock', 'x.json', '--answers', '{bad']), /合法 JSON/);
+});
+
+test('预览后确认只允许显式恢复，避免从头发起对话覆盖原会话', async () => {
+  await withTempDir(async (root) => {
+    const captured = capture();
+    assert.equal(await runDesignAgent(['--example', '--out', root], captured), 0);
+    const id = 'ses-example-tea';
+    const args = [
+      '--mock',
+      'tools/fixtures/design-agent-mock.json',
+      '--session',
+      id,
+      '--out',
+      root,
+      '--answers',
+      '["yes"]',
+    ];
+    const original = await loadSession(id, { root });
+    assert.equal(await runDesignAgent(args, captured), 2);
+    assert.match(captured.err.at(-1) ?? '', /--resume/);
+    assert.deepEqual(await loadSession(id, { root }), original);
+    assert.equal(await runDesignAgent([...args, '--resume'], captured), 0);
+    const state = await loadSession(id, { root });
+    assert.equal(state?.stage, 'compile');
+    assert.equal(state.confirmedDesignRevision, original?.currentDesignRevision);
+    assert.deepEqual(state.requirements, original?.requirements);
+  });
 });
 
 test('--mock --answers 走对话并写 session.json；回答不足返回 2', async () => {
