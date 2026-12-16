@@ -176,7 +176,7 @@ export async function inspectEntry(
       entry.issues.push('较原稿新增或加重了空地试放风险。');
     stage = '补拍统一的八个视角';
     const panel = join(root, 'panel-' + id);
-    await renderPanel([gallery], panel, assets);
+    await renderPanel([gallery], panel, assets, 'inside');
     for (const view of angles) {
       const name = view + '.png';
       const png = readFileSync(join(panel, 'jury', 'J001', name));
