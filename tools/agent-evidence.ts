@@ -10,17 +10,38 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
+import { conceptStep, type ConceptStage } from '@pg/agent/prompt/concepts';
+import { parseInspection } from '@pg/agent/prompt/inspection';
+import { constructionLight, mentionsNight } from '@pg/agent/tools/lighting';
+import { visualPredictions } from '@pg/agent/prompt/studio';
+import { combineVotes, screenMessages, screenResult } from '@pg/agent/prompt/screen';
+import {
+  observerMessages,
+  aligned,
+  alignmentMessages,
+  reviewMessages,
+  reviewPlan,
+  type FrameSet,
+  alignmentResult,
+  blindReading,
+  type Alignment,
+} from '@pg/agent/prompt/observer';
 import { editCode, lineCount } from '@pg/agent/tools/code-edit';
 import {
   FIRST_STEP_RECEIPT,
   PASSAGE_RULE,
   PASSAGE_RULE_V2,
   PASSAGE_RULE_V3,
+  PASSAGE_RULE_V4,
+  PASSAGE_RULE_V6,
   probeBuilding,
+  routePreflight,
   type ProbePoint,
 } from '@pg/agent/tools/probe';
 import { EditCodeArgs, ProbeArgs, ViewBuildingArgs, WriteCodeArgs, WriteDesignArgs } from '@pg/agent/tools/schemas';
 import { loadRegistry } from '@pg/blocks/load';
+import { measurePlacementRisks } from '@pg/analysis/placement';
+import { measureRetention } from '@pg/analysis/retention';
 import { readArchive } from '@pg/core/archive';
 import { hashGrid } from '@pg/core/hash';
 import { ChatRequest, ChatResponseSchema, serializeRequest, type Message, type ToolCall } from '@pg/llm/schema';
@@ -34,6 +55,40 @@ type Delivery = EventBody<'delivery'>;
 type Version = EventBody<'code.version'>;
 type Check = EventBody<'check.result'>;
 
+function hasTwoSeats(protocol: string | undefined): boolean {
+  return protocol === 'selection-v6' || protocol === 'selection-v7' || measuresAlignment(protocol);
+}
+
+export function measuresAlignment(protocol: string | undefined | null): boolean {
+  return protocol === 'selection-v8' || hasDirector(protocol ?? undefined);
+}
+function hasDirector(protocol: string | undefined) {
+  return protocol === 'selection-v9' || hasDetailedReview(protocol);
+}
+function hasDetailedReview(protocol: string | undefined) {
+  return protocol === 'selection-v10' || hasPreflight(protocol);
+}
+function hasPreflight(protocol: string | undefined) {
+  return protocol === 'selection-v11' || hasFlatBallot(protocol);
+}
+function hasLighting(protocol: string | undefined) {
+  return protocol === 'selection-v13' || hasNightReview(protocol);
+}
+function hasIdentity(protocol: string | undefined) {
+  return protocol === 'selection-v16' || hasConcise(protocol);
+}
+function hasFixtureAudit(protocol: string | undefined) {
+  return protocol === 'selection-v19' || protocol === 'selection-v20';
+}
+function hasConcise(protocol: string | undefined) {
+  return protocol === 'selection-v17' || protocol === 'selection-v18' || hasFixtureAudit(protocol);
+}
+function hasNightReview(protocol: string | undefined) {
+  return protocol === 'selection-v14' || protocol === 'selection-v15' || hasIdentity(protocol);
+}
+function hasFlatBallot(protocol: string | undefined) {
+  return protocol === 'selection-v12' || hasLighting(protocol);
+}
 interface ViewRound {
   turn: number;
   version: number;
@@ -68,6 +123,26 @@ interface RouteRound {
 function panorama(angles: readonly string[]): boolean {
   const exterior = new Set(angles.filter((angle) => angle !== 'cutaway' && angle !== 'interior'));
   return exterior.size >= 2 && [...exterior].some((angle) => angle.startsWith('iso-'));
+}
+
+interface RequestImage {
+  hash: string;
+  caption: string;
+}
+
+/** 昼夜图按视角请求顺序发出。哈希相同的画面也必须各有一份正确的相邻图注。 */
+export function matchesLightingReceipt(
+  rendered: readonly { view: string; png: { sha256: string } }[],
+  sent: readonly RequestImage[],
+): boolean {
+  return (
+    sent.length === rendered.length &&
+    rendered.every(({ view, png }, i) => {
+      const image = sent[i];
+      const label = constructionLight(view) === 'night' ? '夜景' : '日景';
+      return image?.hash === png.sha256 && image.caption.startsWith(`${view}（${label}，`);
+    })
+  );
 }
 
 function sha(bytes: Uint8Array | string): string {
@@ -113,7 +188,7 @@ function checked(check: Check | undefined, code: Version | undefined): boolean {
 class Audit {
   readonly dir: string;
   readonly issues: string[] = [];
-  readonly messages = new Map<string, { message: Message; hashes: string[]; imageBytes: number }>();
+  readonly messages = new Map<string, { message: Message; images: RequestImage[]; imageBytes: number }>();
   readonly blobs = new Map<string, Buffer>();
   readonly events: Event[] = [];
   readonly rounds: ViewRound[] = [];
@@ -131,6 +206,34 @@ class Audit {
   end?: EventBody<'run.end'>;
   design?: string;
   designWrites = 0;
+  preflight?: { turn: number; points: readonly ProbePoint[] };
+  observations = new Set<number>();
+  sealed?: { turn: number; version: number; views: string[]; reading?: string };
+  comparisons = new Set<number>();
+  drawingTurns = new Set<number>();
+  priorFrame?: FrameSet;
+  currentFrame?: FrameSet;
+  plan?: string;
+  drawings: { version: number; turn: number; plan: unknown }[] = [];
+  alignment?: { version: number; result: Alignment | undefined };
+  comparisonsLog: { turn: number; version: number; reading: unknown; result: Alignment | null }[] = [];
+  ballots = 0;
+  pendingVersion?: number;
+  ballotTurn?: number;
+  ballotProposal?: number;
+  ballot?: '甲' | '乙' | '重提';
+  validBallots = 0;
+  votes: {
+    turn: number;
+    seat: 'form' | 'use';
+    choice: '甲' | '乙' | '重提' | null;
+    decision: '甲' | '乙' | '重提' | null;
+  }[] = [];
+  concept?: ConceptStage;
+  verifiedReviews: { turn: number; version: number; decision: string }[] = [];
+  routeCamera = '';
+  routeSince = 0;
+  approvedVersion?: number;
   subruns = 0;
   checks = 0;
   successfulChecks = 0;
@@ -198,28 +301,32 @@ class Audit {
       if (pending.length === 1) pending.unshift(manifest.messages[0] ?? '');
       const decoded = decodeRequest({ ...manifest, messages: pending }, (key) => this.blob(key));
       for (const [index, message] of decoded.messages.entries()) {
-        const hashes: string[] = [];
+        const attachments: RequestImage[] = [];
         let imageBytes = 0;
         if (Array.isArray(message.content)) {
-          for (const part of message.content) {
+          for (const [i, part] of message.content.entries()) {
             if (part.type !== 'image_url') continue;
+            const prev = message.content[i - 1];
             const payload = part.image_url.url.slice('data:image/png;base64,'.length);
             imageBytes += payload.length;
-            hashes.push(sha(Buffer.from(payload, 'base64')));
+            attachments.push({
+              hash: sha(Buffer.from(payload, 'base64')),
+              caption: prev?.type === 'text' ? prev.text : '',
+            });
           }
         }
-        this.messages.set(pending[index] ?? '', { message, hashes, imageBytes });
+        this.messages.set(pending[index] ?? '', { message, images: attachments, imageBytes });
       }
     }
-    const images: { index: number; hash: string }[] = [];
+    const images: (RequestImage & { index: number })[] = [];
     let imageBytes = 0;
     const messages = manifest.messages.map((key, index) => {
       const cached = this.messages.get(key);
       requireEvidence(cached, '消息未恢复');
       imageBytes += cached.imageBytes;
-      for (const hash of cached.hashes) {
-        images.push({ index, hash });
-        if (!this.knownImages.has(hash)) this.unexpectedImages = true;
+      for (const image of cached.images) {
+        images.push({ index, ...image });
+        if (!this.knownImages.has(image.hash)) this.unexpectedImages = true;
       }
       return cached.message;
     });
@@ -235,20 +342,153 @@ class Audit {
       '请求消息数量或图片计量不符',
     );
     this.requests.add(turn);
+    const protocol = this.start.replayInputs?.visualProtocol;
+    if (protocol && protocol !== 'selection-v1' && request.tools.length === 0) {
+      if (measuresAlignment(protocol) && this.latest && images.length === 0) {
+        const sealed = this.sealed;
+        requireEvidence(
+          sealed?.reading && sealed.turn === turn - 1 && this.design && sealed.version === this.latest.version,
+          '核对缺少当前稿封存的盲读回执',
+        );
+        const expected = alignmentMessages(
+          this.blob(this.start.task.fed).toString('utf8'),
+          visualPredictions(this.design),
+          sealed.reading,
+          hasIdentity(protocol),
+        );
+        requireEvidence(isDeepStrictEqual(expected, request.messages), '核对输入与原始任务、承诺或盲读记录不符');
+        this.comparisons.add(turn);
+        return;
+      }
+      if (protocol !== 'selection-v2' && images.length === 0) {
+        const paired = hasTwoSeats(protocol);
+        const reverse = paired && this.ballots % 2 === 1;
+        requireEvidence(
+          this.design && !this.latest && this.ballots < (paired ? 4 : 2) && this.concept && !this.concept.winner,
+          '评委缺少施工前竞案',
+        );
+        if (paired) requireEvidence(reverse === (this.concept.turn === this.ballotProposal), '两席提案轮次不符');
+        this.ballotProposal = this.concept.turn;
+        const expected = screenMessages(
+          this.blob(this.start.task.fed).toString('utf8'),
+          this.design,
+          this.ballots >= (paired ? 2 : 1),
+          paired ? (reverse ? 'use' : 'form') : undefined,
+          hasFlatBallot(protocol),
+          hasIdentity(protocol),
+        );
+        requireEvidence(isDeepStrictEqual(expected, request.messages), '评委输入与题面及提案不一致');
+        this.ballots++;
+        this.ballotTurn = turn;
+        return;
+      }
+      if (hasDirector(protocol) && this.comparisons.has(turn - 1)) {
+        const current = this.currentFrame;
+        requireEvidence(
+          current &&
+            this.sealed?.reading &&
+            this.latest?.version === current.version &&
+            this.drawingTurns.size < 2 &&
+            !aligned(this.alignment?.result),
+          '对照评审缺少原始证据或超出上限',
+        );
+        const expected = reviewMessages({
+          identityReview: hasIdentity(protocol),
+          detailed: hasDetailedReview(protocol),
+          illumination: hasLighting(protocol),
+          task: this.blob(this.start.task.fed).toString('utf8'),
+          reading: this.sealed.reading,
+          current,
+          ...(this.priorFrame ? { prior: this.priorFrame } : {}),
+          ...(this.plan ? { plan: this.plan } : {}),
+        });
+        requireEvidence(isDeepStrictEqual(request.messages, expected), '对照评审没有使用封存的同组镜头和改稿记录');
+        this.drawingTurns.add(turn);
+        this.priorFrame = current;
+        delete this.plan;
+        return;
+      }
+      const frames = this.rounds.filter((r) => r.version === this.latest?.version && !r.focus).flatMap((r) => r.images);
+      const shots = images.map((im) => {
+        const frame = frames.find((i) => i.png.sha256 === im.hash);
+        requireEvidence(frame, '观察者引用其他版本或裁切图');
+        return { view: frame.view, url: 'data:image/png;base64,' + this.blob(frame.png).toString('base64') };
+      });
+      requireEvidence(
+        isDeepStrictEqual(
+          observerMessages(shots, hasPreflight(protocol), hasLighting(protocol), hasIdentity(protocol)),
+          request.messages,
+        ),
+        '独立看图混入题面或其他消息',
+      );
+      if (measuresAlignment(protocol)) {
+        requireEvidence(
+          this.latest && this.routeCamera && this.routeSince && this.observations.size < 3,
+          '盲读缺少当前路线或超出次数',
+        );
+        const interior = shots.find((s) => s.view === 'interior');
+        requireEvidence(
+          interior &&
+            this.rounds.some(
+              (r) =>
+                r.version === this.latest?.version &&
+                !r.focus &&
+                r.turn === this.routeSince &&
+                r.images.some(
+                  (i) => i.view === 'interior' && interior.url.endsWith(this.blob(i.png).toString('base64')),
+                ),
+            ),
+          '盲读近景并非当前机位',
+        );
+        this.sealed = { turn, version: this.latest.version, views: shots.map((s) => s.view) };
+        if (hasDirector(protocol)) this.currentFrame = { version: this.latest.version, shots };
+        delete this.alignment;
+      }
+      this.observations.add(turn);
+      return;
+    }
     for (const round of this.rounds) {
-      if (round.turn + 1 !== turn || round.version !== this.latest?.version || this.submit) continue;
+      if (
+        round.turn +
+          (this.drawingTurns.has(turn - 1)
+            ? 4
+            : this.comparisons.has(turn - 1)
+              ? 3
+              : this.observations.has(turn - 1)
+                ? 2
+                : 1) !==
+          turn ||
+        this.submit
+      )
+        continue;
       // 旧图可能在上下文中多次出现，只有本次工具回执之后附上的实图才算。
       const index = request.messages.findLastIndex((m) => m.role === 'tool' && m.tool_call_id === round.callId);
       const receipt = request.messages[index];
-      if (receipt?.role !== 'tool' || sha(receipt.content) !== round.receipt?.sha256) continue;
+      const matched = receipt?.role === 'tool' && sha(receipt.content) === round.receipt?.sha256;
+      const lit = hasLighting(protocol);
+      if (lit) requireEvidence(matched, '昼夜施工图缺少对应的工具回执');
+      if (!matched) continue;
       const remaining = images.filter((image) => image.index > index);
-      for (const { view, png } of round.images) {
-        const found = remaining.findIndex((image) => image.hash === png.sha256);
-        if (found < 0) continue;
-        remaining.splice(found, 1);
-        round.sent.push(view);
+      if (lit) {
+        // 同轮可有其他工具回执，回图后还可能追加隔离评审的纯文本意见。
+        const attached = request.messages.findIndex((m, i) => i > index && m.role === 'user');
+        requireEvidence(
+          remaining.every((image) => image.index === attached) && matchesLightingReceipt(round.images, remaining),
+          '昼夜施工图的视角、光照图注、顺序或 PNG 与回图不符',
+        );
       }
-      round.panorama = !round.focus && panorama(round.sent);
+      if (round.version !== this.latest?.version) continue;
+      if (lit) round.sent.push(...round.images.map((i) => i.view));
+      else {
+        for (const { view, png } of round.images) {
+          const found = remaining.findIndex((image) => image.hash === png.sha256);
+          if (found < 0) continue;
+          remaining.splice(found, 1);
+          round.sent.push(view);
+        }
+      }
+      const times = new Set(round.sent.filter((v) => v !== 'interior' && v !== 'cutaway').map(constructionLight));
+      round.panorama = !round.focus && panorama(round.sent) && (!lit || times.size === 2);
       if (round.sent.length > 0) round.requestTurn = turn;
     }
   }
@@ -263,6 +503,58 @@ class Audit {
         isDeepStrictEqual(response.usage, body.usage),
       '响应模型、结束原因或用量不符',
     );
+    if (this.drawingTurns.has(turn)) {
+      requireEvidence(this.priorFrame, '缺少对照图');
+      const plan = reviewPlan(
+        response.message.content ?? '',
+        hasDetailedReview(this.start?.replayInputs?.visualProtocol),
+      );
+      if (plan) this.plan = plan;
+      this.drawings.push({ turn, version: this.priorFrame.version, plan: plan ? (JSON.parse(plan) as unknown) : null });
+    }
+    if (this.sealed?.turn === turn) {
+      const reading = blindReading(response.message.content ?? '', this.sealed.views);
+      if (reading) this.sealed.reading = reading;
+    }
+    if (this.comparisons.has(turn)) {
+      requireEvidence(this.sealed?.reading, '缺少已通过校验的观察');
+      const result = alignmentResult(
+        response.message.content ?? '',
+        hasFlatBallot(this.start?.replayInputs?.visualProtocol),
+      );
+      this.alignment = { version: this.sealed.version, result };
+      this.comparisonsLog.push({
+        turn,
+        version: this.sealed.version,
+        reading: JSON.parse(this.sealed.reading) as unknown,
+        result: result ?? null,
+      });
+    }
+    if (this.ballotTurn === turn) {
+      const ballot = screenResult(
+        response.message.content ?? '',
+        this.ballots > (hasTwoSeats(this.start?.replayInputs?.visualProtocol) ? 2 : 1),
+        this.start?.replayInputs?.visualProtocol === 'selection-v4' ||
+          this.start?.replayInputs?.visualProtocol === 'selection-v5' ||
+          hasTwoSeats(this.start?.replayInputs?.visualProtocol),
+        hasFlatBallot(this.start?.replayInputs?.visualProtocol),
+      );
+      if (ballot.choice) {
+        this.validBallots++;
+        this.ballot = hasTwoSeats(this.start?.replayInputs?.visualProtocol)
+          ? (combineVotes(this.ballot, ballot.choice, this.ballots > 2, this.ballots % 2 === 0) ?? ballot.choice)
+          : ballot.choice;
+      }
+      if (hasTwoSeats(this.start?.replayInputs?.visualProtocol)) {
+        const reverse = this.ballots % 2 === 0;
+        this.votes.push({
+          turn,
+          seat: reverse ? 'use' : 'form',
+          choice: combineVotes(undefined, ballot.choice, false, reverse) ?? null,
+          decision: this.ballot ?? null,
+        });
+      }
+    }
     this.responseModels.add(response.model);
     if (
       !this.attempts.has(turn) ||
@@ -292,6 +584,10 @@ class Audit {
   version(turn: number | null, body: Version): void {
     const code = this.blob(body.code).toString('utf8');
     requireEvidence(body.version === this.versions.length + 1 && lineCount(code) === body.lines, '版本号或行数不符');
+    if (this.start?.replayInputs?.visualProtocol)
+      requireEvidence(this.concept?.winner && turn !== null && turn > this.concept.turn, '施工早于决选回执');
+    if (hasPreflight(this.start?.replayInputs?.visualProtocol))
+      requireEvidence(this.preflight && turn !== null && this.preflight.turn < turn, '施工前缺少独立的脚点预排回执');
     if (body.via === 'seed') {
       requireEvidence(
         body.version === 1 && isDeepStrictEqual(body.code, this.start?.replayInputs?.initialDraft),
@@ -337,10 +633,27 @@ class Audit {
       );
       const args = ViewBuildingArgs.parse(JSON.parse(active.args));
       const allowed: readonly string[] = args.views ?? ['iso-se', 'iso-nw'];
-      requireEvidence(
-        images.every((i) => allowed.includes(i.view)),
-        '渲染角度与模型请求不符',
-      );
+      if (hasLighting(this.start?.replayInputs?.visualProtocol)) {
+        requireEvidence(
+          body.images.every((i) => i.lighting === constructionLight(i.view)),
+          '施工图光照标记缺失或错误',
+        );
+        requireEvidence(
+          images.length === allowed.length && images.every((i, index) => i.view === allowed[index]),
+          '昼夜施工图视角数量或顺序与模型请求不符',
+        );
+      } else
+        requireEvidence(
+          images.every((i) => allowed.includes(i.view)),
+          '渲染角度与模型请求不符',
+        );
+      if (
+        this.start?.replayInputs?.visualProtocol &&
+        !args.focus &&
+        images.some((i) => i.view === 'interior') &&
+        this.routeCamera
+      )
+        this.routeSince = turn;
       this.rounds.push({
         turn,
         version: this.lastOk.version,
@@ -364,12 +677,25 @@ class Audit {
 
   probe(turn: number, args: string, result: EventBody<'tool.result'>): void {
     const { route } = ProbeArgs.parse(JSON.parse(args));
-    if (!route || !this.lastOk || !this.latest) return;
-    const { version, archive } = this.lastOk;
-    const points = route.map(([x, y, z]) => {
+    const points = route?.map(([x, y, z]) => {
       requireEvidence(x !== undefined && y !== undefined && z !== undefined, '动线坐标不完整');
       return [x, y, z] as const;
     });
+    if (result.status === 'preflight') {
+      requireEvidence(
+        hasPreflight(this.start?.replayInputs?.visualProtocol) &&
+          this.concept?.winner &&
+          this.concept.turn < turn &&
+          !this.latest &&
+          points,
+        '开工预排顺序错误',
+      );
+      requireEvidence(routePreflight(points) === this.blob(result.text).toString('utf8'), '脚点预排估算与回执不符');
+      this.preflight = { turn, points };
+      return;
+    }
+    if (!points || !this.lastOk || !this.latest) return;
+    const { version, archive } = this.lastOk;
     const builtOnly = this.start?.replayInputs?.requireRoute === 'built';
     const input = {
       archive: this.blob(archive),
@@ -383,15 +709,53 @@ class Audit {
     const lines = receipt.split('\n');
     const clearPassage =
       builtOnly &&
-      (lines.includes(PASSAGE_RULE_V2) ? 'v2' : lines.includes(PASSAGE_RULE_V3) ? 'v3' : lines.includes(PASSAGE_RULE));
+      (lines.includes(PASSAGE_RULE_V2)
+        ? 'v2'
+        : lines.includes(PASSAGE_RULE_V3)
+          ? 'v3'
+          : lines.includes(PASSAGE_RULE_V4)
+            ? 'v4'
+            : lines.includes(PASSAGE_RULE_V6)
+              ? 'v6'
+              : lines.includes(PASSAGE_RULE));
     const proof = probeBuilding(
-      { ...input, builtOnly, clearPassage, firstStepReceipt: lines.includes(FIRST_STEP_RECEIPT) },
+      {
+        ...input,
+        builtOnly,
+        clearPassage,
+        reviewAccess:
+          this.start?.replayInputs?.visualProtocol === 'selection-v2' ||
+          this.start?.replayInputs?.visualProtocol === 'selection-v3' ||
+          this.start?.replayInputs?.visualProtocol === 'selection-v4' ||
+          this.start?.replayInputs?.visualProtocol === 'selection-v5' ||
+          hasTwoSeats(this.start?.replayInputs?.visualProtocol),
+        illumination: hasLighting(this.start?.replayInputs?.visualProtocol),
+        identityReview: hasIdentity(this.start?.replayInputs?.visualProtocol),
+        waypointLight:
+          this.start?.replayInputs?.visualProtocol === 'selection-v15' ||
+          hasIdentity(this.start?.replayInputs?.visualProtocol),
+        nightReview: hasNightReview(this.start?.replayInputs?.visualProtocol),
+        diagonal: hasDetailedReview(this.start?.replayInputs?.visualProtocol),
+        firstStepReceipt: this.start?.replayInputs?.routeView === undefined && lines.includes(FIRST_STEP_RECEIPT),
+        routeView: this.start?.replayInputs?.routeView ?? 'entry',
+      },
       { registry },
     );
     const builtPassed =
       proof.routePassed === true &&
       (builtOnly || probeBuilding({ ...input, builtOnly: true }, { registry }).routePassed === true);
     requireEvidence(result.status === proof.status && receipt === proof.text, '动线探查回执与同版 PGAR 重算不符');
+    if (this.start?.replayInputs?.visualProtocol) {
+      const camera = proof.routePassed && proof.walk ? JSON.stringify([version, proof.walk]) : '';
+      if (camera !== this.routeCamera) {
+        this.routeCamera = camera;
+        this.routeSince = 0;
+        delete this.alignment;
+        delete this.sealed;
+        delete this.approvedVersion;
+        delete this.pendingVersion;
+      }
+    }
     this.routes.push({
       turn,
       version,
@@ -403,6 +767,52 @@ class Audit {
       proof: result.text,
       detail: proof.text,
     });
+  }
+
+  review(turn: number, args: string, status: string): void {
+    const version = this.latest?.version;
+    const rounds = this.rounds.filter(
+      (r) => r.version === version && !r.focus && r.responded && r.requestTurn !== null && r.requestTurn <= turn,
+    );
+    requireEvidence(
+      version &&
+        this.routeCamera &&
+        this.routeSince &&
+        rounds.some((r) => r.panorama) &&
+        rounds.some((r) => r.turn === this.routeSince && r.sent.includes('interior')),
+      '复核早于同稿实测室内或全景回图',
+    );
+    const content = WriteDesignArgs.parse(JSON.parse(args)).content;
+    if (hasNightReview(this.start?.replayInputs?.visualProtocol))
+      requireEvidence(mentionsNight(content), '提交前未记录夜间近读');
+    const report = parseInspection(
+      content,
+      rounds.flatMap((r) => r.sent),
+      visualPredictions(this.design ?? ''),
+      true,
+      hasConcise(this.start?.replayInputs?.visualProtocol),
+    );
+    requireEvidence(
+      report.ok && (report.decision === 'pending') === (status === 'pending-review'),
+      '复核回执与已发送视角或决策不匹配',
+    );
+    if (measuresAlignment(this.start?.replayInputs?.visualProtocol)) {
+      if (report.decision === 'keep')
+        requireEvidence(
+          this.alignment?.version === version && aligned(this.alignment.result),
+          '保留没有同稿独立核对的双项支持',
+        );
+      if (report.decision === 'revise')
+        requireEvidence(this.verifiedReviews.filter((r) => r.decision === 'revise').length < 2, '视觉返工次数超过上限');
+    }
+    const prior = this.verifiedReviews.at(-1);
+    requireEvidence(
+      prior?.version !== version || (prior.decision !== 'revise' && this.approvedVersion === undefined),
+      '同一稿直接改判',
+    );
+    this.verifiedReviews.push({ version, turn, decision: report.decision });
+    if (report.decision !== 'revise') this.approvedVersion = version;
+    if (report.decision === 'pending') this.pendingVersion = version;
   }
 
   file(path: string, ref: Ref): void {
@@ -448,6 +858,23 @@ class Audit {
       '交付与同版成功检查的 PGAR 或世界散列不符',
     );
     const { grid } = readArchive(loadRegistry().table, this.blob(body.archive));
+    const protocol = this.start?.replayInputs?.visualProtocol;
+    if (hasIdentity(protocol)) {
+      if (hasConcise(protocol))
+        requireEvidence(
+          !measurePlacementRisks(grid, { checkControls: true }).some((r) => r.kind === 'detachedControl'),
+          '上下安装构件缺少支点',
+        );
+      if (hasFixtureAudit(protocol))
+        requireEvidence(check.retentionClear === true, '提交缺少同版构件保留检查或检查未通过');
+      requireEvidence(
+        measureRetention(grid, protocol === 'selection-v18' || hasFixtureAudit(protocol), protocol === 'selection-v20')
+          .count === 0,
+        '交付存档中存在无法保留的构件',
+      );
+      if (this.pendingVersion !== body.codeVersion)
+        requireEvidence(!this.routes.at(-1)?.detail.includes('\n设施复查 '), '设施风险未标为待核');
+    }
     requireEvidence(
       hashGrid(grid) === body.hash && grid.size === check.run.cells && grid.size > 0,
       'PGAR 内容与检查结果不符',
@@ -512,8 +939,27 @@ class Audit {
           this.blob(event.body.text);
           round.receipt = event.body.text;
         }
+        if (
+          event.body.name === 'write_design' &&
+          this.start?.replayInputs?.visualProtocol &&
+          (event.body.status === 'reviewed' || event.body.status === 'pending-review')
+        )
+          this.review(turn, active.args, event.body.status);
         if (event.body.name === 'write_design' && event.body.status === 'ok') {
           this.design = WriteDesignArgs.parse(JSON.parse(active.args)).content;
+          if (this.start?.replayInputs?.visualProtocol) {
+            const step = conceptStep(this.design, turn, this.concept);
+            requireEvidence(!this.latest && step.ok, '提案、决选顺序或记录无效');
+            if (this.ballot === '重提')
+              requireEvidence(
+                !step.stage.winner && step.stage.proposals.trim() !== this.concept?.proposals.trim(),
+                '退回方案未经重提',
+              );
+            else if (this.ballot) requireEvidence(this.ballot === step.stage.winner, '开工选择与独立票决不符');
+            delete this.ballot;
+            delete this.preflight;
+            this.concept = step.stage;
+          }
           this.designWrites++;
         }
         if (event.body.name === 'submit' && this.submit?.turn === turn && event.body.status === 'accepted')
@@ -697,6 +1143,8 @@ class Audit {
     const required = inputs?.requireRoute === true || builtOnly;
     const studio = inputs?.variant === 'studio' || start?.versions.promptVariant === 'studio';
     if (finalVersion !== null) {
+      if (inputs?.visualProtocol && this.approvedVersion !== finalVersion)
+        this.issues.push('提交稿缺少有效的实图复核记录');
       if (required && !finalPassed) this.issues.push('提交版未通过要求的动线复核');
       if (studio && !finalPanorama) this.issues.push('提交版缺少双全景带图续轮');
     }
@@ -759,6 +1207,19 @@ class Audit {
         finalBuiltPassed: finalPassed && route.builtPassed,
         rounds: this.routes,
       },
+      visual: {
+        protocol: inputs?.visualProtocol ?? null,
+        ...(this.preflight ? { preflight: this.preflight } : {}),
+        ballots: this.ballots,
+        validBallots: this.validBallots,
+        ...(hasTwoSeats(inputs?.visualProtocol) ? { votes: this.votes } : {}),
+        winner: this.concept?.winner ?? null,
+        reviews: this.verifiedReviews,
+        observations: this.observations.size,
+        ...(hasDirector(inputs?.visualProtocol) ? { drawings: this.drawings } : {}),
+        ...(measuresAlignment(inputs?.visualProtocol) ? { comparisons: this.comparisonsLog } : {}),
+        pending: this.pendingVersion !== undefined && this.pendingVersion === finalVersion,
+      },
       design: {
         writes: this.designWrites,
         source: this.designWrites > 0 ? author : preset.design ? 'preset' : 'none',
@@ -801,6 +1262,19 @@ export function analyzeAgentRun(dir: string): AgentEvidence {
   return audit.report();
 }
 export type AgentEvidence = ReturnType<Audit['report']>;
+
+/** 在交付页区分“实测路线通过”和“玩家读懂了题意”。不展示旧稿判断，也不回显模型自由文本。 */
+export function pendingVisualNotice(run: Pick<AgentEvidence, 'code' | 'visual'>): string | undefined {
+  if (!run.visual.pending) return;
+  const match = run.visual.comparisons?.find((row) => row.version === run.code.finalVersion)?.result;
+  return match
+    ? '视觉承诺待核。模型看图后核对的外观为“' +
+        match.exterior +
+        '”，室内活动为“' +
+        match.interior +
+        '”。请对照实图和提交说明。'
+    : '视觉承诺待核。提交版缺少有效的独立核对结论，请对照实图和提交说明。';
+}
 export interface EvidenceReport {
   summary: {
     runs: number;

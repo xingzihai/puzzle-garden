@@ -115,6 +115,7 @@ def launch(options, temp):
                  "-Dpg.ticked=" + str(options.ticked).lower(), "-Dpg.ground=" + str(options.ground).lower(),
                  "-Dpg.closed=" + str(options.closed).lower(),
                  "-Dpg.interactions=" + str(options.interactions).lower(),
+                 "-Dpg.lighting=" + str(options.lighting).lower(),
                  "-Djava.awt.headless=true", "-Duser.home=/tmp",
                  "-Djava.io.tmpdir=/tmp", "-Djdk.net.hosts.file=/classes/hosts", "-Dlog4j2.disableJmx=true",
                  "-cp", os.pathsep.join(cp), "mcvalidate.Field", *inputs])
@@ -130,7 +131,10 @@ def main():
     parser.add_argument("--closed", action="store_true", help="skip door interaction")
     parser.add_argument("--ticked", action="store_true", help="advance one world tick per motion input")
     parser.add_argument("--interactions", action="store_true", help="sample survival menu access from route poses after walking")
+    parser.add_argument("--lighting", action="store_true", help="sample native block and sky light before and during ticked walks")
     options = parser.parse_args()
+    if options.lighting and (options.supports or not options.ticked):
+        parser.error("--lighting needs --ticked and gallery entries")
     if options.supports == bool(options.sources):
         parser.error("use either --supports or one or more gallery entries")
     if options.supports and options.interactions:

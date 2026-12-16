@@ -83,7 +83,11 @@ export interface ParsedScene {
   readonly version: number;
 }
 
+// 独立光场数据与原格表同序。每格先存六面和本格的天光/方块光各四位，再存一字节自身发光。
+export const LIGHT_STRIDE = 8;
+export const GROUND_PAD = 16;
 export interface FaceGroup {
+  readonly light?: Uint8Array;
   readonly positions: Float32Array;
   readonly colors: Uint8Array;
   readonly indices: Uint32Array;
@@ -169,7 +173,7 @@ export function parseScene(buffer: Uint8Array): ParsedScene {
 }
 
 /** 面法线，顺序固定为 +x、−x、+y、−y、+z、−z（RENDER-SPEC §7.1）。 */
-const NORMALS: readonly (readonly [number, number, number])[] = [
+export const NORMALS: readonly (readonly [number, number, number])[] = [
   [1, 0, 0],
   [-1, 0, 0],
   [0, 1, 0],
@@ -210,6 +214,8 @@ interface Builder {
   transparentColors: number[];
   transparentUvs: number[];
   transparentIndices: number[];
+  light: number[];
+  transparentLight: number[];
 }
 
 function atlasUv(
@@ -265,14 +271,35 @@ function atlasUv(
   return [u / pack.atlas.width, v / pack.atlas.height];
 }
 
+/** 两通道独立，拒绝跨越明暗突变。零级保持为零，不能通过插值制造入射光。 */
+function cornerLight(center: number, u: number, v: number, corner: number, shift: 0 | 4): number {
+  const c = (center >>> shift) & 15;
+  if (!c) return 0;
+  const a = (u >>> shift) & 15,
+    b = (v >>> shift) & 15,
+    d = (corner >>> shift) & 15;
+  const h = u >= 0 && Math.abs(c - a) <= 1;
+  const k = v >= 0 && Math.abs(c - b) <= 1;
+  const g = corner >= 0 && ((h && Math.abs(a - d) <= 1) || (k && Math.abs(b - d) <= 1));
+  return Math.round((17 * (c + (h ? a : 0) + (k ? b : 0) + (g ? d : 0))) / (1 + Number(h) + Number(k) + Number(g)));
+}
+
 /** 宿主可在计数时复用格表。查询用实际世界坐标，含 y=0 的真实铺装。 */
 type InspectScene = (scene: ParsedScene, at: (x: number, y: number, z: number) => number) => void;
 
-function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack, inspect?: InspectScene): MeshResult {
+function buildMesh(
+  scene: ParsedScene,
+  emit: boolean,
+  pack?: MeshModelPack,
+  inspect?: InspectScene,
+  lights?: Uint8Array,
+): MeshResult {
   const [sx, sy, sz] = scene.size;
   const [ox, oy, oz] = scene.origin;
-  const table = new Uint16Array(sx * sy * sz);
-  for (const cell of scene.cells) table[(cell.dy * sz + cell.dz) * sx + cell.dx] = cell.palette + 1;
+  // 光场按格索引，原始模式只需调色板索引。两者共用一张表。
+  const table = lights ? new Uint32Array(sx * sy * sz) : new Uint16Array(sx * sy * sz);
+  for (const [i, cell] of scene.cells.entries())
+    table[(cell.dy * sz + cell.dz) * sx + cell.dx] = (lights ? i : cell.palette) + 1;
 
   function at(x: number, y: number, z: number): number {
     const dx = x - ox;
@@ -281,14 +308,15 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack, insp
     if (dx < 0 || dy < 0 || dz < 0 || dx >= sx || dy >= sy || dz >= sz) return PAINT.skip;
     const slot = table[(dy * sz + dz) * sx + dx] ?? 0;
     if (slot === 0) return PAINT.skip;
-    return scene.palette[slot - 1]?.paint ?? PAINT.skip;
+    const palette = lights ? (scene.cells[slot - 1]?.palette ?? -1) : slot - 1;
+    return scene.palette[palette]?.paint ?? PAINT.skip;
   }
 
   inspect?.(scene, at);
 
-  /** 仅渲染剔面时把 y ≤ 0 当成地面（RENDER-SPEC §7.1）。 */
+  // 地下剖面须让实际方块决定遮挡。普通全景保留地表的剔面规则。
   function paintAt(x: number, y: number, z: number): number {
-    return y <= 0 ? PAINT.cube : at(x, y, z);
+    return oy >= 0 && y <= 0 ? PAINT.cube : at(x, y, z);
   }
 
   function occludes(x: number, y: number, z: number): boolean {
@@ -342,11 +370,14 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack, insp
     transparentColors: [],
     transparentUvs: [],
     transparentIndices: [],
+    light: [],
+    transparentLight: [],
   };
 
   const whiteU = pack === undefined ? 0 : 0.5 / pack.atlas.width;
   const whiteV = pack === undefined ? 0 : 0.5 / pack.atlas.height;
 
+  let lightBase = 0;
   function emitFace(
     entry: PaletteEntry,
     paint: number,
@@ -418,6 +449,37 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack, insp
     const uvs = transparent ? builder.transparentUvs : builder.uvs;
     const indices = transparent ? builder.transparentIndices : builder.indices;
     const baseIndex = positions.length / 3;
+    if (lights) {
+      // 凹入格内的面从本格取光，边界面从其外侧相邻格取光。这样完整墙体两侧互不借光。
+      const incident = lights[lightBase + (boundary ? face : 6)] ?? 0;
+      const target = transparent ? builder.transparentLight : builder.light;
+      const source = (lights[lightBase + 7] ?? 0) * 17;
+      if (boundary && isOpaqueCube(paint) && du === 16 && dv === 16) {
+        // 仅平滑同朝向、同平面、两面均暴露的整格。薄片、遮挡和断开的对角不能借光。
+        const sample = (u: number, v: number): number => {
+          const x = wx + (uAxis === 0 ? u : vAxis === 0 ? v : 0);
+          const y = wy + (uAxis === 1 ? u : vAxis === 1 ? v : 0);
+          const z = wz + (uAxis === 2 ? u : vAxis === 2 ? v : 0);
+          if (!isOpaqueCube(at(x, y, z)) || occludes(x + nx, y + ny, z + nz)) return -1;
+          const id = (table[((y - oy) * sz + z - oz) * sx + x - ox] ?? 0) - 1;
+          return lights[id * LIGHT_STRIDE + face] ?? -1;
+        };
+        const left = sample(-1, 0),
+          right = sample(1, 0),
+          bottom = sample(0, -1),
+          top = sample(0, 1);
+        for (let i = 0; i < 4; i++) {
+          const u = i === 0 || i === 3 ? -1 : 1,
+            v = i < 2 ? -1 : 1;
+          const a = u === -1 ? left : right,
+            b = v === -1 ? bottom : top;
+          const c = a >= 0 || b >= 0 ? sample(u, v) : -1;
+          target.push(cornerLight(incident, a, b, c, 4), cornerLight(incident, a, b, c, 0), source);
+        }
+      } else {
+        for (let i = 0; i < 4; i++) target.push((incident >>> 4) * 17, (incident & 15) * 17, source);
+      }
+    }
     const corners = [a00, a10, a11, a01];
     for (const corner of corners) {
       const local = [wx + corner[0] / 16, wy + corner[1] / 16, wz + corner[2] / 16];
@@ -451,7 +513,8 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack, insp
     }
   }
 
-  for (const cell of scene.cells) {
+  for (const [index, cell] of scene.cells.entries()) {
+    lightBase = index * LIGHT_STRIDE;
     const entry = scene.palette[cell.palette];
     if (entry === undefined) continue;
     const paint = entry.paint;
@@ -487,12 +550,14 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack, insp
   return {
     faces: builder.faces,
     opaque: {
+      ...(lights ? { light: new Uint8Array(builder.light) } : {}),
       positions: new Float32Array(builder.positions),
       colors: new Uint8Array(builder.colors),
       uvs: new Float32Array(builder.uvs),
       indices: new Uint32Array(builder.indices),
     },
     transparent: {
+      ...(lights ? { light: new Uint8Array(builder.transparentLight) } : {}),
       positions: new Float32Array(builder.transparentPositions),
       colors: new Uint8Array(builder.transparentColors),
       uvs: new Float32Array(builder.transparentUvs),
@@ -507,6 +572,7 @@ export function countFaces(buffer: Uint8Array, pack?: MeshModelPack, inspect?: I
 }
 
 /** 生成面缓冲（页面侧建几何用）。 */
-export function meshScene(scene: ParsedScene, pack?: MeshModelPack): MeshResult {
-  return buildMesh(scene, true, pack);
+export function meshScene(scene: ParsedScene, pack?: MeshModelPack, lights?: Uint8Array): MeshResult {
+  if (lights && lights.byteLength !== scene.cellCount * LIGHT_STRIDE) throw new Error('面光照数据长度不符');
+  return buildMesh(scene, true, pack, undefined, lights);
 }

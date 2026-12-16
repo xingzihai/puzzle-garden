@@ -226,7 +226,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   view_building:
     '渲染最近一次执行成功的存档，图附在本轮末尾。views 可传 1–4 个不同视角，缺省 iso-se 与 iso-nw。' +
     '斜视按入口和临街面选，iso-se 东南、iso-nw 西北、iso-sw 西南、iso-ne 东北。' +
-    '局部放大可传 focus={min:[x,y,z],max:[x,y,z]}，只画半开盒 min≤坐标<max 内的方块，y≥0。' +
+    '局部放大可传 focus={min:[x,y,z],max:[x,y,z]}，只画半开盒 min≤坐标<max 内的方块。全景隐藏 y<0，检查地下时将 focus.min 的 y 设为负数。' +
     '局部仅支持斜视、立面和 top，不计全景检查。省略 focus 看整座建筑。',
   probe:
     '读取最近一次执行成功的存档，回答“这一格最终是什么、是谁写的”。' +

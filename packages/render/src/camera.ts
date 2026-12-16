@@ -11,7 +11,7 @@
  *   裁剪面随相机参数传给页面（`CameraSpec.clippingPlanes`），由 page/main.ts 照抄给 three。
  */
 
-import { XZ_MAX, XZ_MIN, Y_MAX } from '@pg/core/coord';
+import { XZ_MAX, XZ_MIN, Y_MAX, Y_MIN } from '@pg/core/coord';
 import { z } from 'zod';
 
 export const VIEW_NAMES = [
@@ -56,8 +56,10 @@ function focusPoint(end: 0 | 1) {
     .refine(
       (p): p is [number, number, number] =>
         p.length === 3 &&
-        p.every((n, axis) => (axis === 1 ? n >= end && n <= Y_MAX + end : n >= XZ_MIN + end && n <= XZ_MAX + end)),
-      { error: 'focus 坐标超出可见世界范围，y 从 0 起' },
+        p.every((n, axis) =>
+          axis === 1 ? n >= Y_MIN + end && n <= Y_MAX + end : n >= XZ_MIN + end && n <= XZ_MAX + end,
+        ),
+      { error: 'focus 坐标超出世界范围，y 格坐标为 -2048 至 2047' },
     );
 }
 

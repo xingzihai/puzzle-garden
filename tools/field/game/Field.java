@@ -112,6 +112,7 @@ public final class Field {
     Cell[] cells;
     P[][] routes;
     final Set<P> dryRoute = new HashSet<>();
+    final Lights lights = Boolean.getBoolean("pg.lighting") ? new Lights() : null;
 
     Field() throws Exception {
         for (int k = 0; k < 6; k++) coords[k] = boxClass.getField("abcdef".substring(k, k + 1));
@@ -227,10 +228,11 @@ public final class Field {
         oy = ay - anchor.y;
         oz = az - anchor.z;
         if (max.y + oy >= 320 || max.x - min.x >= 400 || max.z - min.z >= 400) throw new IllegalStateException("out of range");
-        x0 = (min.x + ox - 1)>>4;
-        z0 = (min.z + oz - 1)>>4;
-        x1 = (max.x + ox + 1)>>4;
-        z1 = (max.z + oz + 1)>>4;
+        int margin = lights == null ? 1 : 15;
+        x0 = (min.x + ox - margin)>>4;
+        z0 = (min.z + oz - margin)>>4;
+        x1 = (max.x + ox + margin)>>4;
+        z1 = (max.z + oz + margin)>>4;
         out.println("START " + fn + " cells=" + cells.length + " bounds=" + min + ".." + max + " anchor=" + anchor
                 + " world=" + ax + "," + ay + "," + az + " chunks=" + (1 + x1 - x0)*(1 + z1 - z0)
                 + " controller=playerTick closed=" + Boolean.getBoolean("pg.closed"));
@@ -243,9 +245,11 @@ public final class Field {
         out.println("PLACED " + fn + " result=" + result);
         if (result <= 0) throw new IllegalStateException("no placement");
         inspect();
+        if (lights != null) after(140, () -> lights.prepare(min, max));
         after(160, () -> {
             inspect();
-            walk(0);
+            if (lights != null) lights.check();
+            else walk(0);
         });
     }
 
@@ -290,6 +294,118 @@ public final class Field {
         out.println("GRID " + fn + " tick=" + (tick() - startTick) + " total=" + cells.length + " absent="
                 + missing + " changed=" + changed + " props=" + props + " unstable=" + unstable);
         diffs.forEach((key, n) -> out.println("DIFF " + fn + " " + n + " " + key + " " + example.get(key)));
+    }
+
+    // Raw channel values from the vanilla server. Sky access is independent of
+    // time-of-day shading. Do not approximate or inject light into the world.
+    final class Lights {
+        final Object sky = c("cmv").getField("a").get(null);
+        final Object blockLayer = c("cmv").getField("b").get(null);
+        final java.lang.reflect.Method brightness = c("clp").getMethod("a", c("cmv"), posClass);
+        final java.lang.reflect.Method emission = c("dca$a").getMethod("h");
+        final LinkedHashMap<P, String> sites = new LinkedHashMap<>();
+        final List<String> first = new ArrayList<>();
+        final List<String> previous = new ArrayList<>();
+        int sources, stable;
+
+        Lights() throws Exception {}
+
+        String levels(Object at) throws Exception {
+            return brightness.invoke(level, blockLayer, at) + " " + brightness.invoke(level, sky, at);
+        }
+
+        void prepare(P min, P max) throws Exception {
+            if (tick() - startTick != 140) throw new IllegalStateException("lighting baseline tick");
+            sites.clear();
+            first.clear();
+            // A deterministic perimeter, measured at head level above the original base.
+            for (int d : new int[]{1, 6, 14}) {
+                for (int x = min.x; x <= max.x; x += 8) {
+                    sites.put(new P(x, min.y + 1, min.z - d), "edge" + d);
+                    sites.put(new P(x, min.y + 1, max.z + d), "edge" + d);
+                }
+                for (int z = min.z; z <= max.z; z += 8) {
+                    sites.put(new P(min.x - d, min.y + 1, z), "edge" + d);
+                    sites.put(new P(max.x + d, min.y + 1, z), "edge" + d);
+                }
+            }
+            for (P[] path : routes) {
+                int stride = 1 + (path.length - 1) / 512;
+                for (int j = 0; j < path.length; j += stride) {
+                    P p = path[j];
+                    for (int d : new int[]{-2, 2}) {
+                        sites.putIfAbsent(new P(p.x + d, p.y + 1, p.z), "near");
+                        sites.putIfAbsent(new P(p.x, p.y + 1, p.z + d), "near");
+                    }
+                }
+            }
+            // Stratify by actual emission, not by the model's prediction. Include
+            // dark/opaque neighbours as well as air. Never write these test cells.
+            List<P> lit = new ArrayList<>();
+            for (Cell cell : cells) if ((int) emission.invoke(block(cell.p)) > 0) lit.add(cell.p);
+            sources = lit.size();
+            int interval = 1 + Math.max(0, sources - 1) / 256;
+            for (int j = 0; j < sources; j += interval) {
+                P p = lit.get(j);
+                sites.put(p, "source");
+                for (int d : new int[]{-1, 1}) {
+                    sites.putIfAbsent(new P(p.x + d, p.y, p.z), "adjacent");
+                    sites.putIfAbsent(new P(p.x, p.y, p.z + d), "adjacent");
+                    if (p.y + d >= min.y) sites.putIfAbsent(new P(p.x, p.y + d, p.z), "adjacent");
+                }
+            }
+            for (P p : sites.keySet()) first.add(levels(gp(p)));
+            previous.clear();
+            previous.addAll(first);
+            stable = 0;
+        }
+
+        // GameTestServer can advance several hundred ticks before the asynchronous
+        // light queue catches up. Log the changes and fail closed if it never settles.
+        void check() throws Exception {
+            int elapsed = tick() - startTick;
+            int n = 0, changed = 0, dim = 0;
+            for (P p : sites.keySet()) {
+                Object at = gp(p);
+                String current = levels(at);
+                if (!previous.set(n++, current).equals(current)) changed++;
+                if ((int) brightness.invoke(level, blockLayer, at) < (int) emission.invoke(getState.invoke(level, at))) dim++;
+            }
+            stable = changed == 0 && dim == 0 ? stable + 1 : 0;
+            out.println("LIGHT_STEP " + fn + " tick=" + elapsed + " changed=" + changed + " dim=" + dim);
+            if (elapsed < 240 || stable < 3) {
+                if (elapsed >= 1040) throw new IllegalStateException("native light observations did not stabilize");
+                after(20, this::check);
+                return;
+            }
+            out.println("LIGHTS " + fn + " schema=2 baseline=140 tick=" + elapsed + " points=" + sites.size()
+                    + " sources=" + sources);
+            n = 0;
+            for (Map.Entry<P, String> site : sites.entrySet()) {
+                sample(site.getKey(), site.getValue(), n, first.get(n));
+                n++;
+            }
+            walk(0);
+        }
+
+        void sample(P p, String kind, int index, String before) throws Exception {
+            Object at = gp(p), state = getState.invoke(level, at);
+            out.println("LIGHT " + fn + " " + kind + " " + index + " " + (tick() - startTick) + " "
+                    + p + " " + levels(at) + " " + emission.invoke(state) + " " + text(state) + " " + before);
+        }
+
+        void player(int dir, int step, int length, boolean passed) throws Exception {
+            // Keep the last arrival and sample every step up to 2,048 per leg.
+            int stride = 1 + (length - 1) / 2048;
+            if (step != length && step % stride != 0) return;
+            if (!passed) {
+                out.println("LIGHT_MISS " + fn + " dir=" + dir + " step=" + step + " tick=" + (tick() - startTick));
+                return;
+            }
+            int x = (int)Math.floor(vx()), z = (int)Math.floor(vz());
+            sample(new P(x, (int)Math.floor(vy()), z), "feet" + dir, step, "- -");
+            sample(new P(x, (int)Math.floor(coord("dr") - oy), z), "eyes" + dir, step, "- -");
+        }
     }
 
     double coord(String name) throws Exception {
@@ -366,6 +482,7 @@ public final class Field {
         final Set<P> opened = new LinkedHashSet<>();
         int bad, blocked, flooded, jumps, motionFrames, firstTick;
         int k = 1, frame = 0;
+        String firstHead = null;
         Walk(int dir) {
             direction = dir;
             path = routes[dir];
@@ -408,6 +525,7 @@ public final class Field {
             P p = path[k];
             double y = floors[k];
             if (frame == 0) {
+                firstHead = null;
                 if (!Boolean.getBoolean("pg.closed")) {
                     if (useDoor(path[k - 1], p, true)) opened.add(path[k - 1]);
                     if (useDoor(p, path[k - 1], true)) opened.add(p);
@@ -419,22 +537,33 @@ public final class Field {
             }
             double dx = p.x + .5 - vx(), dz = p.z + .5 - vz();
             Object v = call(avatar, E, "dl");
-            velocity(clamp(dx), v.getClass().getField("d").getDouble(v), clamp(dz));
+            double dy = v.getClass().getField("d").getDouble(v);
+            velocity(clamp(dx), dy, clamp(dz));
             // The mock is never spawned into the entity tracker. Call Player.tick once to
             // advance its physics, including fluid contact and currents between cells.
             call(avatar, "byo", "l");
             frame++;
             motionFrames++;
+            // A jump can hit a low ceiling, then land and spend the remaining
+            // frames against the next riser. Retain the first upward head contact
+            // for diagnosis without repeating a move or changing the success test.
+            if (dy > 0 && firstHead == null && blocked < 20) {
+                String hit = contact();
+                if (hit.contains("head@")) firstHead = " headFrame=" + frame + " headTouch=" + hit;
+            }
             // Allow sub-pixel steering drift in currents. The entire footprint still
             // has 0.18 blocks of clearance from the cell boundary in both axes.
             boolean arrived = Math.abs(vx() - (p.x + .5)) < .02 && Math.abs(vz() - (p.z + .5)) < .02
                     && Math.abs(vy() - y) < .001 && grounded();
             if (!arrived && frame < 60 && vy() >= y - 2) return;
-            if (!arrived || !free()) {
+            boolean passed = arrived && free();
+            if (lights != null) lights.player(direction, k, path.length - 1, passed);
+            if (!passed) {
                 if (blocked++ < 20) out.println("BLOCKED " + fn + " dir=" + direction + " step=" + k + " from="
                         + path[k - 1] + " to=" + p + " floor=" + floors[k - 1] + "->" + y + " got=" + vx() + "," + vy()
                         + "," + vz() + " onGround=" + grounded() + " free=" + free() + " target=" + text(block(p))
-                        + " support=" + text(block(new P(p.x, p.y - 1, p.z))) + " touch=" + contact());
+                        + " support=" + text(block(new P(p.x, p.y - 1, p.z))) + " touch=" + contact()
+                        + (firstHead == null ? "" : firstHead));
                 // Continue diagnostics beyond this point. A single failed step invalidates the entire direction.
                 warp(p, y);
             }

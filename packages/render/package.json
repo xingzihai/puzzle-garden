@@ -6,6 +6,7 @@
   "description": "把建筑存档渲染成固定视角 PNG：宿主网格化、页面只收面数据、Puppeteer 驱动本机 Chrome（见 docs/GEOMETRY-RENDERING.md）。",
   "exports": {
     "./render": "./src/render.ts",
+    "./exposure": "./src/exposure.ts",
     "./camera": "./src/camera.ts",
     "./asset-pack": "./src/asset-pack.ts",
     "./model-pack": "./src/model-pack.ts",

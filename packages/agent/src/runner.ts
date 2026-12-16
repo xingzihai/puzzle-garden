@@ -11,6 +11,8 @@
  * store 由调用方创建；runner 结束时写 run.end、关闭它并写 trace.json。
  */
 
+import { CURRENT_ROOM_VIEW } from '@pg/analysis/reach';
+import type { RouteView } from '@pg/analysis/reach';
 import type { AttemptRecord, ChatClient } from '@pg/llm/client';
 import { LLM_CLIENT_VERSION } from '@pg/llm/client';
 import { costOf, reserveFor } from '@pg/llm/cost';
@@ -38,7 +40,7 @@ import type { Guard, GuardAction, GuardState, ToolCallSummary, TurnSummary } fro
 import { RUN_GUARDS as GUARDS, WINDOW_GUARDS, guardMetric } from './runner-guards.ts';
 import type { DesignAuthority, PromptVariant } from './prompt/system.ts';
 import { retainViewImages } from './tools/view-retention.ts';
-import { imageStatsOf, initialContextMessage, newContent } from './request-content.ts';
+import { compactStudioHistory, imageStatsOf, initialContextMessage, newContent } from './request-content.ts';
 import { finishRun, targetContext } from './runner-finish.ts';
 import { lineCount } from './tools/code-edit.ts';
 import type { CheckDeps } from './tools/check.ts';
@@ -63,6 +65,29 @@ export interface RunnerInput {
   /** 要求先写设计文档才能 submit（两层实验，AGENT-SPEC §4.5）。 */
   readonly requireDesign?: boolean;
   readonly requireRoute?: boolean | 'built';
+  /** 新运行缺省采用现行版本，旧记录回放时显式指定原版本。 */
+  readonly routeView?: RouteView;
+  readonly visualProtocol?:
+    | 'selection-v1'
+    | 'selection-v2'
+    | 'selection-v3'
+    | 'selection-v4'
+    | 'selection-v5'
+    | 'selection-v6'
+    | 'selection-v7'
+    | 'selection-v8'
+    | 'selection-v9'
+    | 'selection-v10'
+    | 'selection-v11'
+    | 'selection-v12'
+    | 'selection-v13'
+    | 'selection-v14'
+    | 'selection-v15'
+    | 'selection-v16'
+    | 'selection-v17'
+    | 'selection-v18'
+    | 'selection-v19'
+    | 'selection-v20';
   /** 上一阶段交付的骨架设计文档：有值时作为第三条 user 消息的一部分（两层实验第 2 层）。 */
   readonly initialDesign?: string;
   /** 设计阶段派生的机器可校验施工合同（BuildSheet markdown）；与 designAuthority: fixed 一起使用。 */
@@ -301,6 +326,10 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
       ...(input.initialDesign === undefined ? {} : { initialDesign: blob(input.initialDesign) }),
       ...(input.initialBuildSheet === undefined ? {} : { initialBuildSheet: blob(input.initialBuildSheet) }),
       ...(input.requireRoute === undefined ? {} : { requireRoute: input.requireRoute }),
+      ...(input.variant === 'studio' && input.requireRoute === 'built' && input.routeView !== 'entry'
+        ? { routeView: input.routeView ?? CURRENT_ROOM_VIEW }
+        : {}),
+      ...(input.visualProtocol ? { visualProtocol: input.visualProtocol } : {}),
       ...(input.requireDesign === undefined ? {} : { requireDesign: input.requireDesign }),
       ...(input.designAuthority === undefined ? {} : { designAuthority: input.designAuthority }),
       ...(input.initialImages === undefined
@@ -421,22 +450,30 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
       return { stop: null, warnings, entered };
     };
     /** 一次请求：预留 → 护栏 → 发送 → 结算。返回 null 表示 run 停止（stopReason 已设）。 */
-    const request = async (elapsedMs: number): Promise<Awaited<ReturnType<ChatClient['complete']>> | null> => {
+    let previousDesignOnly = false;
+    let lastCompaction = 0;
+    const request = async (
+      elapsedMs: number,
+      isolated?: Message[],
+    ): Promise<Awaited<ReturnType<ChatClient['complete']>> | null> => {
       // 请求输入快照在发送前一次算好：complete 前会更新 run.sent，重试时 reserveNow 必须复用本请求的新增内容/图片。
-      const freshMessages = messages.slice(run.sent);
+      const freshMessages = isolated ?? messages.slice(run.sent);
       const freshContent = newContent(freshMessages);
-      const first = run.sent === 0;
+      const first = !!isolated || run.sent === 0;
+      const designOnly = !isolated && targetSession.designOnly?.() === true;
+      const restoreTools = !isolated && previousDesignOnly && !designOnly;
+      const capped = !!isolated && input.visualProtocol !== 'selection-v2';
       const snapshot = {
         first,
-        newBytes: freshContent.bytes + (first ? encoder.encode(toolsJson).length : 0),
+        newBytes: freshContent.bytes + (capped ? 0 : first || restoreTools ? encoder.encode(toolsJson).length : 0),
         newMessages: freshMessages.length,
         newImages: freshContent.images,
       } as const;
-      const reserveNow = (pendingOcta = 0): ReserveResult =>
+      const capacity = (pendingOcta = 0): ReserveResult =>
         unmetered
           ? { maxTokens: 0, reservedCny: 0, inputUpper: 0 }
           : reserveFor({
-              prevPromptTokens: run.lastPromptTokens ?? 0,
+              prevPromptTokens: isolated ? 0 : (run.lastPromptTokens ?? 0),
               first: snapshot.first,
               newBytes: snapshot.newBytes,
               newMessages: snapshot.newMessages,
@@ -444,6 +481,17 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
               spentCny: (run.spentOcta + run.subrunReservedOcta + pendingOcta) / OCTA,
               limitCny: limits.maxCostCny === 0 ? spentCny() + UNLIMITED_CNY : limits.maxCostCny,
             });
+      const reserveNow = (pendingOcta = 0): ReserveResult => {
+        const r = capacity(pendingOcta);
+        if (!capped || 'stop' in r || unmetered) return r;
+        const maxTokens = Math.min(2000, r.maxTokens);
+        const reservedCny = costOf({
+          prompt_cache_hit_tokens: 0,
+          prompt_cache_miss_tokens: r.inputUpper,
+          completion_tokens: maxTokens,
+        });
+        return { ...r, maxTokens, reservedCny };
+      };
       const reserve = reserveNow();
       const planned = 'stop' in reserve ? 0 : reserve.maxTokens;
       const s = guardState(run.turn, elapsedMs, planned);
@@ -455,20 +503,23 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
 
       // 先拿到可评审的实物或具体故障。无工具回复后立即恢复快速调用，收尾时保留提交费用。
       const deliberate =
+        !isolated &&
         targetSession.requestThinking?.() === true &&
         !tool.inWindow &&
         run.consecutiveNoTool === 0 &&
         (limits.maxCostCny === 0 || spentCny() < limits.maxCostCny * 0.55);
-      const requestMessages = [...messages];
+      const requestMessages = isolated ?? [...messages];
+      const isolatedImages = isolated && imageStatsOf(isolated);
       const req: ChatRequest = {
         model,
         messages: requestMessages,
-        tools,
+        tools: isolated ? [] : designOnly ? tools.filter((t) => t.function.name === 'write_design') : tools,
+        ...(isolated ? { response_format: { type: 'json_object' as const } } : {}),
         ...(unmetered
           ? { reasoning_effort: 'low' as const }
           : {
               thinking: { type: deliberate ? ('enabled' as const) : ('disabled' as const) },
-              max_tokens: reserve.maxTokens,
+              max_tokens: isolated && !capped ? Math.min(reserve.maxTokens, 800) : reserve.maxTokens,
             }),
         stream: true,
         stream_options: { include_usage: true },
@@ -481,15 +532,18 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
         manifest: blob(canonicalJson(encoded.manifest)),
         bodyBytes: body.length,
         messages: requestMessages.length,
-        images: tool.images,
-        imageBytes: tool.imageBytes,
+        images: isolatedImages?.images ?? tool.images,
+        imageBytes: isolatedImages?.bytes ?? tool.imageBytes,
         reserve: {
           cny: unmetered ? null : reserve.reservedCny,
           maxTokens: unmetered ? null : reserve.maxTokens,
           inputUpper: unmetered ? null : reserve.inputUpper,
         },
       });
-      run.sent = requestMessages.length;
+      if (!isolated) {
+        run.sent = requestMessages.length;
+        previousDesignOnly = designOnly;
+      }
       totals.requests += 1;
       deps.replay?.onRequestStart?.(run.turn);
 
@@ -700,6 +754,7 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
       turnTools: TargetTurn | null,
       abortedDegenerate: boolean,
       warnings: readonly string[],
+      observation?: string,
     ): void => {
       const replayElapsed = deps.replay?.turnEndElapsedMs?.(run.turn);
       if (replayElapsed !== undefined) deps.replay?.syncElapsedMs?.(replayElapsed);
@@ -712,24 +767,26 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
         const action = g.beforeRequest(ws);
         return action !== 'continue' && 'window' in action ? action : 'continue';
       });
-      const noTool = turnTools === null || turnTools.summaries.length === 0;
-      const facts = targetSession.formatFacts({
-        ...(unmetered ? { accounting: 'unmetered' as const } : {}),
-        nextTurn,
-        maxTurns: limits.maxTurns,
-        spentCny: spentCny(),
-        maxCostCny: limits.maxCostCny,
-        elapsedMs,
-        wallMs: limits.wallMs,
-        window: tool.inWindow
-          ? {
-              remaining: limits.maxTurns === null ? null : Math.max(0, limits.maxTurns - nextTurn + 1),
-              entering: win.entered,
-            }
-          : null,
-        ...(abortedDegenerate ? { event: 'degenerate' as const } : noTool ? { event: 'no-tool' as const } : {}),
-        warnings,
-      });
+      const noTool = !observation && (turnTools === null || turnTools.summaries.length === 0);
+      const facts =
+        (observation ? observation + '\n' : '') +
+        targetSession.formatFacts({
+          ...(unmetered ? { accounting: 'unmetered' as const } : {}),
+          nextTurn,
+          maxTurns: limits.maxTurns,
+          spentCny: spentCny(),
+          maxCostCny: limits.maxCostCny,
+          elapsedMs,
+          wallMs: limits.wallMs,
+          window: tool.inWindow
+            ? {
+                remaining: limits.maxTurns === null ? null : Math.max(0, limits.maxTurns - nextTurn + 1),
+                entering: win.entered,
+              }
+            : null,
+          ...(abortedDegenerate ? { event: 'degenerate' as const } : noTool ? { event: 'no-tool' as const } : {}),
+          warnings,
+        });
       const images = turnTools?.images ?? [];
       const parts: (TextPart | ImagePart)[] = [{ type: 'text', text: facts }];
       for (const p of images) {
@@ -740,6 +797,34 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
         );
       }
       messages.push({ role: 'user', content: images.length === 0 ? facts : parts });
+      if (
+        (input.visualProtocol === 'selection-v18' ||
+          input.visualProtocol === 'selection-v19' ||
+          input.visualProtocol === 'selection-v20') &&
+        !hasInitial &&
+        !input.initialDraft &&
+        !unmetered &&
+        limits.maxCostCny > 0 &&
+        run.sent > 0 &&
+        run.lastPromptTokens !== null &&
+        run.lastPromptTokens >= 80000 &&
+        run.turn - lastCompaction >= 14 &&
+        turnTools &&
+        images.length === 0 &&
+        !turnTools.submitted
+      ) {
+        const snapshot = targetSession.checkpoint?.();
+        const compacted =
+          snapshot && compactStudioHistory(messages, snapshot, run.lastPromptTokens, encoder.encode(toolsJson).length);
+        if (compacted) {
+          messages.splice(0, messages.length, ...compacted);
+          // 发送前按整个新请求和全套工具重新做最坏情况预留，绝不沿用旧缓存。
+          run.sent = 0;
+          run.lastPromptTokens = null;
+          previousDesignOnly = false;
+          lastCompaction = run.turn;
+        }
+      }
       // 只保留每个立面最近 1–2 张迭代图；交付消息与非视角图不裁。数组长度不变，run.sent 仍有效。
       const retained = retainViewImages(messages, 2);
       if (retained !== messages) messages.splice(0, messages.length, ...retained);
@@ -761,7 +846,15 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
       run.nextElapsed = null;
       store.append('turn.start', run.turn, { elapsedMs, spentCny: spentCny() });
 
-      const outcome = await request(elapsedMs);
+      // 观察者不继承作者的任务、对话、工具、代码或缓存计量。下一轮作者仍会完整收到看图回执。
+      const outsider =
+        !unmetered &&
+        !tool.inWindow &&
+        elapsedMs < limits.wallMs * 0.7 &&
+        (limits.maxCostCny === 0 || spentCny() < limits.maxCostCny * 0.55)
+          ? targetSession.observer?.()
+          : undefined;
+      const outcome = await request(elapsedMs, outsider?.messages);
       if (outcome === null) return false;
       if (outcome.kind === 'failed') {
         if (run.stopReason === null) {
@@ -782,6 +875,10 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
           partial: blob(JSON.stringify(outcome.partial)),
           settledCny: unmetered ? null : (run.recentCosts.at(-1) ?? 0),
         });
+        if (outsider) {
+          appendFacts(null, true, [], outsider.note(''));
+          return true;
+        }
         messages.push({ role: 'assistant', content: degenerateContent(outcome.partial.content) });
       } else {
         const r = outcome.response;
@@ -797,7 +894,7 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
             : totals.miss + u.prompt_cache_miss_tokens;
         totals.completion += u.completion_tokens;
         totals.reasoning += u.completion_tokens_details?.reasoning_tokens ?? 0;
-        run.lastPromptTokens = u.prompt_tokens;
+        if (!outsider) run.lastPromptTokens = u.prompt_tokens;
         store.append('llm.response', run.turn, {
           outcome: 'ok',
           response: blob(JSON.stringify(r)),
@@ -810,6 +907,10 @@ export async function runRun(input: RunnerInput, deps: RunnerDeps | TargetRunner
           usageMismatch: r.usageMismatch,
           ...(r.rawArguments.length === 0 ? {} : { rawArguments: blob(JSON.stringify(r.rawArguments)) }),
         });
+        if (outsider) {
+          appendFacts(null, false, [], outsider.note(r.message.content ?? ''));
+          return true;
+        }
         // 防御性校验/修复 tool_calls 结构（A2 SSE 校验之外的兜底层）：消息历史与事件都只用安全 id/name。
         const rawCalls = r.message.tool_calls ?? [];
         const prepared = rawCalls.length === 0 ? null : normalizeToolCalls(rawCalls);

@@ -3,10 +3,8 @@ import { createHash, randomInt } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { measureRoute, walkingView } from '@pg/analysis/reach';
+import { interiorWalkingView, measureRoute, walkingView } from '@pg/analysis/reach';
 import { loadRegistry } from '@pg/blocks/load';
-import type { Grid } from '@pg/core/grid';
-import { XZ_MIN, XZ_MAX, Y_MAX } from '@pg/core/coord';
 import { readArchive } from '@pg/core/archive';
 import { createRenderer } from '@pg/render/render';
 import { z } from 'zod';
@@ -73,69 +71,7 @@ export function panelSources(gallery: string): PanelSource[] {
   });
 }
 
-/** 只从已验证的相邻脚步中选机位。沿线均匀采样，偏好看得见使用设施的开阔室内。
- * 室外路线和遮挡严重的路径保留入口机位。观察值只影响镜头，不参与方案评分。 */
-export function contestWalk(grid: Grid, path: readonly [number, number, number][]): ReturnType<typeof walkingView> {
-  const fallback = walkingView(
-    grid,
-    path.slice(0, 65).map(([x, y, z]) => ({ x, y, z })),
-  );
-  const stride = Math.max(1, Math.ceil((path.length - 1) / 384));
-  const uses =
-    /^(?:barrel|(?:trapped_)?chest|(?:crafting|cartography|smithing|enchanting|fletching)_table|(?:blast_)?furnace|smoker|lectern|loom|grindstone|stonecutter|brewing_stand|.+_bed|(?:chiseled_)?bookshelf|jukebox|anvil|flower_pot|potted_.+)$/u;
-  let best = fallback,
-    highest = -1;
-  for (let i = 0; i + 1 < path.length; i += stride) {
-    const at = path[i],
-      next = path[i + 1];
-    if (!at || at[1] !== next?.[1] || at[1] < 1) continue;
-    const [x, y, z] = at;
-    const dx = next[0] - x,
-      dz = next[2] - z;
-    if (Math.abs(dx) + Math.abs(dz) !== 1) continue;
-    const sample = (along: number, side: number, up: number) => {
-      const u = x + along * dx - side * dz,
-        v = z + along * dz + side * dx;
-      return u < XZ_MIN || u > XZ_MAX || v < XZ_MIN || v > XZ_MAX || y + up > Y_MAX
-        ? undefined
-        : grid.get(u, y + up, v)?.state.name;
-    };
-    let depth = 0;
-    while (depth < 8 && !sample(depth, 0, 1)) depth++;
-    if (depth < 3 || sample(1, 0, 0)) continue;
-    let roof = false;
-    for (let h = 2; h <= 64; h++) {
-      if (sample(0, 0, h) && sample(1, 0, h)) {
-        roof = true;
-        break;
-      }
-    }
-    if (!roof) continue;
-    // 视场内的近景。仅统计射线首次遇到的实物，控制单一材料和成排设施的影响。
-    const fixtures = new Set<string>(),
-      states = new Set<string>();
-    let rays = 0;
-    for (const side of [-3, -2, -1, 0, 1, 2, 3]) {
-      for (const vert of [-1, 0, 1]) {
-        for (let d = 1; d <= 8; d++) {
-          const block = sample(d, Math.round((side * d) / 5), Math.max(0, 1 + Math.round((vert * d) / 4)));
-          if (!block) continue;
-          states.add(block);
-          if (uses.test(block)) fixtures.add(block);
-          rays++;
-          break;
-        }
-      }
-    }
-    const merit =
-      Math.min(3, fixtures.size) * 8 + Math.min(7, states.size) * 2 + Math.min(12, rays) / 3 + Math.min(6, depth);
-    if (merit > highest) {
-      highest = merit;
-      best = { at, next, offset: i, clear: 3 };
-    }
-  }
-  return best;
-}
+export { interiorWalkingView as contestWalk };
 
 export async function renderPanel(
   galleries: readonly string[],
@@ -170,7 +106,7 @@ export async function renderPanel(
       const { grid } = readArchive(registry.table, bytes);
       const pick =
         viewpoint === 'inside'
-          ? contestWalk(grid, path)
+          ? interiorWalkingView(grid, path)
           : walkingView(
               grid,
               path.slice(0, 65).map(([x, y, z]) => ({ x, y, z })),

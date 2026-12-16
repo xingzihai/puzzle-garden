@@ -5,7 +5,7 @@
  * 负责：points（≤32 个点）、box（半开盒，≤4096 格）与 section（固定宽度 ASCII 剖面，≤1200 格）的确定性文本；
  *   box / section 超过上限时按比例裁剪到上限，并明确写出裁剪结果与原请求范围。
  * 不负责：当前稿 / 存档版本（调用方维护）、渲染图片（view_building）、写事件（turn-tools）。
- * 本文件是纯函数文件：只 import 纯入口（core），blocks 只 import type；不依赖 render。
+ * 仅使用纯测量、光场和归档入口，无浏览器依赖。
  *
  * 确定性约定：
  * - points 按输入顺序输出。
@@ -16,13 +16,17 @@
  *   图例里的“首次来源”取同一扫描顺序下第一次出现该方块的格。
  */
 
-import { measureRoute, walkingView } from '@pg/analysis/reach';
-import type { RouteDiagnosis } from '@pg/analysis/reach';
+import { interiorWalkingView, measureRoute, walkingView } from '@pg/analysis/reach';
+import type { RouteDiagnosis, RouteView } from '@pg/analysis/reach';
 import type { BlockRegistry } from '@pg/blocks/registry';
 import { readArchive } from '@pg/core/archive';
 import { formatState } from '@pg/core/block-state';
 import { CoreError, XZ_MAX, XZ_MIN, Y_MAX, Y_MIN } from '@pg/core/coord';
 import type { Grid } from '@pg/core/grid';
+
+import { lightingFeedback } from './lighting.ts';
+import { accessReview } from './access-review.ts';
+import { routeAccessReview } from './route-access.ts';
 
 /** 一个格坐标；三个分量都是整数。 */
 export type ProbePoint = readonly [number, number, number];
@@ -40,6 +44,39 @@ export interface ProbeSection {
   readonly y?: readonly [number, number];
 }
 
+export const PREFLIGHT_PROMPT =
+  '先单独用 probe({route:[[x,y,z],…]}) 预排 2–8 个必经脚点，包含入口、各使用处和终点，y 为站立高度。由你决定位置和通行方式，下一轮收到高差估算后再写代码。';
+
+/** 空稿无世界可查。按双向正交步行、每步最多抬升一格，给出每段必要步数，不假设可通行。 */
+export function routePreflight(points: readonly ProbePoint[]): string | undefined {
+  if (
+    points.length < 2 ||
+    points.length > 8 ||
+    !points.every(isCoordInRange) ||
+    new Set(points.map((p) => p.join(','))).size < 2
+  )
+    return;
+  const rows: string[] = [];
+  for (const [i, end] of points.entries()) {
+    const start = points[i - 1];
+    if (!start) continue;
+    const span = Math.abs(end[0] - start[0]) + Math.abs(end[2] - start[2]);
+    const rise = Math.abs(end[1] - start[1]);
+    if (!rise) continue;
+    // 水平网格上的任意两条路径长度同奇偶，因此最少绕行步数为偶数。
+    const extra = Math.max(0, Math.ceil((rise - span) / 2) * 2);
+    rows.push(
+      `第${String(i)}段高差${String(rise)}格，水平最短${String(span)}步，往返共用通道单程至少${String(span + extra)}步。` +
+        (extra ? `至少多绕${String(extra)}步，需预留折返空间或调整标高。` : ''),
+    );
+  }
+  return [
+    '开工前估算，尚无方块，不作走通证明。脚点 ' + JSON.stringify(points),
+    ...rows,
+    '把支承面和脚点标高分开。每次上升一格，低侧从脚部起留出三格净空。先规划连续通行带和转折平台，后续体量、屋面、陈设避开它。优先把可同层的功能连在同层，题目要求的高差必须保留。施工后按实际用途整段复测。',
+  ].join('\n');
+}
+
 export interface ProbeInput {
   /** 最近一次执行成功的存档字节。 */
   readonly archive: Uint8Array;
@@ -53,7 +90,17 @@ export interface ProbeInput {
   readonly builtOnly?: boolean;
   /** 旧版本号仅供独立回放早期净空回执。 */
   readonly firstStepReceipt?: boolean;
-  readonly clearPassage?: boolean | 'v2' | 'v3';
+  /** 新运行缺省采用现行版本，旧记录回放时显式指定原版本。 */
+  readonly routeView?: RouteView;
+  /** 只在启用新回执的运行中，提示往返实测路径未覆盖的菜单采样范围。 */
+  readonly reviewAccess?: boolean;
+  readonly diagonal?: boolean;
+  readonly illumination?: boolean;
+  readonly nightReview?: boolean;
+  readonly waypointLight?: boolean;
+  readonly identityReview?: boolean;
+  readonly refill?: boolean;
+  readonly clearPassage?: boolean | 'v2' | 'v3' | 'v4' | 'v6';
   readonly box?: ProbeBox;
   readonly section?: ProbeSection;
 }
@@ -130,11 +177,18 @@ function callsById(grid: Grid): ReadonlyMap<number, string> {
 const carveAdvice =
   '若此处应保留实体，请排除挖空范围里的目标格。opening 层的空气优先于 structure，调整写入先后无法回填。';
 
+const refillAdvice =
+  '按上面的挖空行号查实际执行次序。普通结构层即使后写，也盖不过 opening 的空气。若应有路面或实物，先排除这些坐标，或在全部清空完成后仅对回填格用 set/box 的末参数 "opening"。同层以最后一次写入为准，检查下一步或下一楼层是否又把它清掉。';
 function carveSource(call: { readonly api: string; readonly id: number; readonly line: number }): string {
   return '挖空 ' + call.api + '#' + String(call.id) + (call.line > 0 ? '（第 ' + String(call.line) + ' 行）' : '');
 }
 
-function pointsText(grid: Grid, points: readonly ProbePoint[], byId: ReadonlyMap<number, string>): string {
+function pointsText(
+  grid: Grid,
+  points: readonly ProbePoint[],
+  byId: ReadonlyMap<number, string>,
+  refill = false,
+): string {
   const lines: string[] = ['points：'];
   let carved = false;
   for (const p of points) {
@@ -148,7 +202,7 @@ function pointsText(grid: Grid, points: readonly ProbePoint[], byId: ReadonlyMap
       lines.push(`(${String(x)},${String(y)},${String(z)}) ${formatState(cell.state)} ← ${sourceOf(cell.call, byId)}`);
     }
   }
-  if (carved) lines.push(carveAdvice);
+  if (carved) lines.push(refill ? refillAdvice : carveAdvice);
   return lines.join('\n');
 }
 
@@ -221,6 +275,7 @@ function boxText(
   requestedBox: ProbeBox,
   byId: ReadonlyMap<number, string>,
   signal?: AbortSignal,
+  refill = false,
 ): ProbeResult {
   const requestedVolume = boxVolume(requestedBox);
   let box = requestedBox;
@@ -282,7 +337,14 @@ function boxText(
   const summary = `box ${boxRange(box)}：共 ${String(total)} 格，非空气 ${String(nonAir)} 格。`;
   const head = cropLine === null ? [] : [cropLine];
   if (carved)
-    head.push('其中 ' + String(carved) + ' 格有挖空记录，如 ' + [...examples].join('、') + '。' + carveAdvice);
+    head.push(
+      '其中 ' +
+        String(carved) +
+        ' 格有挖空记录，如 ' +
+        [...examples].join('、') +
+        '。' +
+        (refill ? refillAdvice : carveAdvice),
+    );
   if (lines.length === 0) return { status: 'ok', text: [...head, summary, '（没有非空气格。）'].join('\n') };
   const omitted = nonAir - lines.length;
   const tail = omitted > 0 ? [`…另有 ${String(omitted)} 格未列出`] : [];
@@ -446,10 +508,50 @@ function isBoxInRange(box: ProbeBox): boolean {
 
 export const FIRST_STEP_RECEIPT =
   '本版可用 view_building 的 interior 从动线起点沿第一步看，检查迎面构图、遮挡和使用线索。';
+export const PASSAGE_RULE_V6 =
+  '净空复核 v6。跨级检查低侧头顶的扫掠空间，保留半砖实际高度，避开有碰撞的摆件。菜单视线仅估算，须在游戏实测。';
 export const PASSAGE_RULE_V2 = '净空复核 v2。避开花盆、灯笼和蜡烛，不以摆件作落脚点。';
 export const PASSAGE_RULE =
+  '净空复核 v5。标牌和旗帜不承重，避开海泡菜、摆件、坩埚和堆肥桶。下半砖落脚面低半格，向上高差最多一格。';
+export const PASSAGE_RULE_V4 =
   '净空复核 v4。标牌和旗帜不承重，避开摆件、坩埚和堆肥桶。下半砖落脚面低半格，向上高差最多一格。';
 export const PASSAGE_RULE_V3 = '净空复核 v3。避开花盆、灯笼和蜡烛。下半砖落脚面低半格，向上高差最多一格。';
+
+/** 水不改变几何可达性。先查所有脚点，再抽查同层无阻挡且沿途有承托的水面。 */
+function routeWaterReview(grid: Grid, path: readonly ProbePoint[]): string | undefined {
+  for (const p of path) {
+    const state = grid.get(...p)?.state;
+    if (state?.name === 'water' || state?.props['waterlogged'] === 'true')
+      return '涉水提醒。步行站位 [' + p.join(',') + '] 含水。几何可达不保证干燥，若承诺干路请调整后重测。';
+  }
+  const n = Math.min(512, path.length);
+  for (let i = 0; i < n; i++) {
+    const p = path[Math.floor((i * (path.length - 1)) / Math.max(1, n - 1))];
+    if (!p || grid.get(...p)) continue;
+    for (const [dx, dz] of [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ] as const) {
+      for (let d = 1; d <= 7; d++) {
+        const q: ProbePoint = [p[0] + d * dx, p[1], p[2] + d * dz];
+        if (!isCoordInRange(q)) break;
+        const block = grid.get(...q);
+        if (block?.state.name === 'water')
+          return (
+            '涉水提醒。水体 [' +
+            q.join(',') +
+            '] 与步行站位 [' +
+            p.join(',') +
+            '] 之间同层无阻隔，有漫水风险。未模拟流体更新，若承诺干路请检查挡水边界并复测。'
+          );
+        if (block || !grid.get(q[0], q[1] - 1, q[2])) break;
+      }
+    }
+  }
+  return;
+}
 
 /**
  * 读取存档并执行一次 probe。points / box / section / route 恰好一个；参数已由 ProbeArgs 校验，
@@ -488,6 +590,7 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
     }
     let diagnosis: RouteDiagnosis | undefined;
     let walk: ProbeResult['walk'];
+    const itinerary: [number, number, number][] = [];
     const legs = measureRoute(
       grid,
       deps.registry,
@@ -495,9 +598,18 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
       {
         builtOnly: input.builtOnly === true,
         clearPassage: input.clearPassage ?? false,
-        ...(input.builtOnly && input.clearPassage === true
+        ...(input.builtOnly &&
+        (input.clearPassage === true || input.clearPassage === 'v4' || input.clearPassage === 'v6')
           ? {
-              onPath: (path) => {
+              onPath: (path, leg) => {
+                if (!input.firstStepReceipt && input.routeView !== 'entry') {
+                  // 后续各段起点已是上一段终点。仅保留实测路径，不能跨过中间节点取景。
+                  for (let i = leg === 0 ? 0 : 1; i < path.length; i++) {
+                    const cell = path[i];
+                    if (cell) itinerary.push([cell.x, cell.y, cell.z]);
+                  }
+                  return;
+                }
                 if (walk) return;
                 const step = walkingView(grid, input.firstStepReceipt ? path.slice(0, 2) : path);
                 if (step) walk = { at: step.at, next: step.next };
@@ -532,11 +644,39 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
     });
     throwIfProbeAborted(deps.signal);
     const routePassed = legs.every((leg) => leg.kind === 'walk');
+    if (routePassed && itinerary.length && input.routeView !== 'entry') {
+      const step = interiorWalkingView(grid, itinerary, input.routeView);
+      if (step) walk = { at: step.at, next: step.next };
+    }
+    // 必须在返程复核追加站位之前取样。只有走通的正程才能用于光照建议。
+    if (input.routeView === 'room-v5' && routePassed && !walk)
+      lines.push(
+        '没有可用的近景。让使用面前至少两格同层水平相邻、头脚无遮挡且有实际地面支承。将相邻的两个格子连续列入去程再复测。',
+      );
+    if (input.illumination && routePassed && itinerary.length)
+      lines.push(
+        lightingFeedback(
+          grid,
+          deps.registry,
+          itinerary,
+          input.nightReview ? walk?.at : undefined,
+          input.waypointLight ? route : undefined,
+        ),
+      );
     if (input.clearPassage && routePassed) {
       const reverse = [...route].reverse().map(([x, y, z]) => ({ x, y, z }));
+      const review = input.reviewAccess === true && itinerary.length > 0;
       const back = measureRoute(grid, deps.registry, reverse, {
         builtOnly: input.builtOnly === true,
         clearPassage: input.clearPassage,
+        ...(review
+          ? {
+              onPath: (path) => {
+                // 导出导览会独立寻返程。取景已完成，这里合并两程的实测站位。
+                for (const { x, y, z } of path) itinerary.push([x, y, z]);
+              },
+            }
+          : {}),
       });
       const i = back.findIndex((leg) => leg.kind !== 'walk');
       const start = reverse[i],
@@ -550,6 +690,22 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
               ' 未证实可达。请检查落差和净空，普通游线需让玩家能走回去。如设计为单程请明确说明。'
           : '返程按反向路点逐段复核通过。',
       );
+      if (review && i === -1) {
+        const reminder = input.identityReview
+          ? accessReview(grid, deps.registry, itinerary)
+          : routeAccessReview(
+              grid,
+              itinerary,
+              input.clearPassage === 'v6'
+                ? { sight: true, registry: deps.registry, ...(input.diagonal ? { diagonal: true as const } : {}) }
+                : undefined,
+            );
+        if (reminder) lines.push(reminder);
+        if (input.clearPassage === true || input.clearPassage === 'v6') {
+          const water = routeWaterReview(grid, itinerary);
+          if (water) lines.push(water);
+        }
+      }
     }
     const index = legs.findIndex((leg) => leg.kind === 'invalid' || leg.kind === 'unreachable');
     const broken = legs[index];
@@ -582,7 +738,7 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
         routeHint =
           (diagnosis ? diagnosticText(diagnosis) + '\n' : '') +
           '首个断点附近的最终格（支承、脚、头、跳跃净空）。先核对站位，再查邻列；用真实起点和目的地重新验证，不必把推测的每级台阶都列进 route。\n' +
-          pointsText(grid, samples, callsById(grid));
+          pointsText(grid, samples, callsById(grid), input.refill);
       const heights = new Set<string>();
       for (const leg of legs) {
         if (leg.kind === 'invalid' && leg.nearbyY.length > 0) {
@@ -606,7 +762,11 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
                 ? PASSAGE_RULE_V2
                 : input.clearPassage === 'v3'
                   ? PASSAGE_RULE_V3
-                  : PASSAGE_RULE,
+                  : input.clearPassage === 'v4'
+                    ? PASSAGE_RULE_V4
+                    : input.clearPassage === 'v6'
+                      ? PASSAGE_RULE_V6
+                      : PASSAGE_RULE,
             ]
           : []),
         '动线逐段核对（脚部坐标，有向，近似行走，可跳上 1 格、下落 3 格，忽略楼梯朝向，不模拟梯子）：',
@@ -636,7 +796,7 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
     if (!input.points.every(isCoordInRange)) {
       return { status: 'invalid-input', text: 'points 里有坐标不是合法整数或越界，没有执行。' };
     }
-    const text = pointsText(grid, input.points, byId);
+    const text = pointsText(grid, input.points, byId, input.refill);
     throwIfProbeAborted(deps.signal);
     return { status: 'ok', text: [header(input), text].join('\n') };
   }
@@ -645,7 +805,7 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
     if (!isBoxInRange(input.box)) {
       return { status: 'invalid-input', text: 'box 的 min / max 不是合法整数或越界，没有执行。' };
     }
-    const result = boxText(grid, input.box, byId, deps.signal);
+    const result = boxText(grid, input.box, byId, deps.signal, input.refill);
     return { status: result.status, text: [header(input), result.text].join('\n') };
   }
 

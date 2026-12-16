@@ -168,3 +168,54 @@ test('阻止篡改、残留的确定性试放异常、预算溢出，不回写�
   ctx.s.extraCny = ctx.s.budget.total;
   assert.equal(publish(ctx.s, ctx.leader, '溢出'), 1);
 });
+test('单名额评选逐稿预留八图预算，含无题面精修观察，不降低推荐建造额度', (t) => {
+  const dir = temp(t),
+    task = join(dir, 'sample.txt');
+  writeFileSync(task, '需求');
+  for (const count of [2, 3] as const) {
+    const base = count === 2 ? 5.75 : 7.6;
+    const total = count === 2 ? 6.11 : 8.08;
+    const args = [task, '--candidates', String(count), '--max-cny', String(total)];
+    assert.equal(parseContest(args).serial, false);
+    const plan = parseContest([...args, '--serial', '--blind']);
+    assert.equal(plan.serial, true);
+    assert.deepEqual(plan.budget, { ...contestBudget(base, count), total, look: 0.12 });
+    assert.throws(() => parseContest([...args, '--blind', '--blind']));
+    const min = count === 2 ? 406 : 528;
+    const max = count === 2 ? 1071 : 1416;
+    for (const cents of [min - 1, max + 1]) assert.throws(() => contestBudget(cents / 100, count, true));
+    for (let cents = min; cents <= max; cents++) {
+      const b = contestBudget(cents / 100, count, true);
+      assert.equal(
+        Math.round((b.candidate * count + b.revision + 2 * b.critic + (count + 1) * (b.look ?? 0)) * 100),
+        cents,
+      );
+    }
+  }
+});
+test('第一印象不泄漏费用、留足测量与原需求空间，成功与中断费用分别只记一次', (t) => {
+  const { s, leader } = setup(t);
+  const row = round('A', [2, 2, 2, 2, 2]).reviews[0];
+  assert.ok(row);
+  leader.impression = {
+    identity: '侧影'.repeat(100),
+    entrance: '入口'.repeat(100),
+    inhabitant: '使用者'.repeat(66),
+    story: '内部'.repeat(100),
+    weakness: '易误读'.repeat(66),
+    confidence: 0,
+    costCny: 0.012345,
+  };
+  leader.observations = ['量'.repeat(5000), '末段测量'];
+  const task = '题'.repeat(9000);
+  const long = '字'.repeat(500);
+  const brief = revisionBrief(task, leader, { ...row, fix: long, weakness: long, strength: long, requirements: long });
+  assert.ok(brief.startsWith(task) && brief.length <= 12000 && brief.endsWith('末段测量'));
+  assert.match(brief, /无题面.*侧影.*入口.*使用者.*内部.*易误读/u);
+  assert.doesNotMatch(brief, /0\.012345/u);
+  s.extraCny = 0.12;
+  assert.equal(publish(s, leader, '测试'), 0);
+  const data = JSON.parse(readFileSync(join(s.root, 'contest.json'), 'utf8')) as { costCny: number; extraCny: number };
+  assert.equal(data.costCny, 0.632345);
+  assert.equal(data.extraCny, 0.12);
+});

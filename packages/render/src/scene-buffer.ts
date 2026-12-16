@@ -6,6 +6,7 @@
  * 不负责：读存档（render.ts）、面数与面缓冲（mesh.ts）、相机（camera.ts）。纯函数。
  */
 
+import type { LightField } from '@pg/blocks/optics';
 import type { BlockRegistry } from '@pg/blocks/registry';
 import type { Grid } from '@pg/core/grid';
 
@@ -15,6 +16,10 @@ import type { McAssetCatalog } from './mc-catalog.ts';
 import {
   CELL_BYTES,
   HEADER_BYTES,
+  GROUND_PAD,
+  LIGHT_STRIDE,
+  NORMALS,
+  parseScene,
   MAGIC,
   MAX_TABLE_VOLUME,
   PAINT,
@@ -103,6 +108,9 @@ export function buildScene(
   showSurface = true,
   focus?: ViewFocus,
 ): SceneBuild {
+  // 显式框到地表以下时，按剖面保留盒内的地下、地板及被覆盖的基础。
+  // 全景与普通局部仍按地表规则渲染，避免正常房屋露出基础。
+  const subsurface = focus !== undefined && focus.min[1] < 0;
   const accepted: Accepted[] = [];
   const fallback = new Set<string>();
   const simplified = new Map<string, number>();
@@ -133,7 +141,7 @@ export function buildScene(
       continue;
     }
     // y=0 的顶面与行走面齐平。地下、封闭基础和纯地面存档仍不单独出图。
-    if (cell.y <= 0) {
+    if (cell.y <= 0 && !subsurface) {
       const above =
         cell.y === 0 && showSurface && (focus === undefined || focus.max[1] > 1)
           ? grid.get(cell.x, 1, cell.z)
@@ -162,7 +170,7 @@ export function buildScene(
     accepted.push({ x: cell.x, y: cell.y, z: cell.z, item });
   }
 
-  // 全景仍要求地上建筑；局部允许只取 y=0 的地表铺装。
+  // 全景仍要求地上建筑；局部也可以只看地表铺装或地下空间。
   if (!hasBuilding && (focus === undefined || accepted.length === 0))
     return { kind: 'empty', belowGround: belowGround + accepted.length };
   // 以首层面积最大的完整围护为诊断视角参照，防止挑檐、步道、树将镜头推到屋外。
@@ -281,4 +289,31 @@ export function buildScene(
     paletteCount: palette.length,
     ...(room === undefined ? {} : { room }),
   };
+}
+
+/** 每个渲染格采用完整世界光照。地面覆盖到衰减半径之外，限制软件渲染纹理开销。 */
+export function packSceneLights(
+  buffer: Uint8Array,
+  field: Pick<LightField, 'sky' | 'block' | 'emission'>,
+): Uint8Array | undefined {
+  const scene = parseScene(buffer);
+  const [ox, oy, oz] = scene.origin;
+  const width = scene.size[0] + 2 * GROUND_PAD,
+    depth = scene.size[2] + 2 * GROUND_PAD;
+  if (Math.max(width, depth) > 4096 || width * depth > 4_194_304) return;
+  const output = new Uint8Array(scene.cellCount * LIGHT_STRIDE + width * depth);
+  const sample = (x: number, y: number, z: number) => (field.sky(x, y, z) << 4) | field.block(x, y, z);
+  let i = 0;
+  for (const p of scene.cells) {
+    const x = p.dx + ox,
+      y = p.dy + oy,
+      z = p.dz + oz;
+    for (const [a, b, c] of NORMALS) output[i++] = sample(x + a, y + b, z + c);
+    output[i++] = sample(x, y, z);
+    output[i++] = field.emission(x, y, z);
+  }
+  for (let dz = -GROUND_PAD; dz < scene.size[2] + GROUND_PAD; dz++)
+    for (let dx = -GROUND_PAD; dx < scene.size[0] + GROUND_PAD; dx++)
+      output[i++] = sample(ox + dx, oy < 0 ? oy : 1, oz + dz);
+  return output;
 }

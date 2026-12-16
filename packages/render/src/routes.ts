@@ -14,6 +14,9 @@ export type ResourceKey =
   | 'model-pack'
   | 'three'
   | 'three-core'
+  | 'exposure'
+  | 'lighting'
+  | 'lighting-bin'
   | 'scene-bin'
   | 'model-pack-bin';
 
@@ -41,6 +44,9 @@ const WHITELIST: ReadonlyMap<string, { key: ResourceKey; contentType: string }> 
   ['/src/model-pack.ts', { key: 'model-pack', contentType: JS }],
   ['/three/three.module.js', { key: 'three', contentType: JS }],
   ['/three/three.core.js', { key: 'three-core', contentType: JS }],
+  ['/src/exposure.ts', { key: 'exposure', contentType: JS }],
+  ['/src/page/lighting.ts', { key: 'lighting', contentType: JS }],
+  ['/lighting.bin', { key: 'lighting-bin', contentType: OCTET }],
   ['/scene.bin', { key: 'scene-bin', contentType: OCTET }],
   ['/model-pack.bin', { key: 'model-pack-bin', contentType: OCTET }],
 ]);

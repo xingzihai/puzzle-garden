@@ -5,7 +5,7 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { agentEvidenceCli, analyzeAgentRun, analyzeAgentRuns } from './agent-evidence.ts';
+import { agentEvidenceCli, analyzeAgentRun, analyzeAgentRuns, matchesLightingReceipt } from './agent-evidence.ts';
 import { fixture } from './fixtures/agent-evidence.ts';
 
 test('从模型调用回放原稿，核对所有文件与同版本回图', (t) => {
@@ -132,15 +132,46 @@ test('全景必须无 focus，外景视角和实传图片都足量，且在提�
   }
 });
 
+test('未送盲读的施工图也须按顺序核对昼夜图注与实发 PNG，不能用哈希集合冒充', () => {
+  const day = { view: 'iso-se', png: { sha256: 'a'.repeat(64) } };
+  const night = { view: 'iso-nw', png: { sha256: 'b'.repeat(64) } };
+  const a = { hash: day.png.sha256, caption: 'iso-se（日景，东南斜上 30°，正交）' };
+  const b = { hash: night.png.sha256, caption: 'iso-nw（夜景，西北斜上 30°，正交）' };
+  const views = [day, night];
+  assert.ok(matchesLightingReceipt(views, [a, b]));
+  assert.ok(
+    !matchesLightingReceipt(
+      [
+        { ...day, png: night.png },
+        { ...night, png: day.png },
+      ],
+      [a, b],
+    ),
+  );
+  for (const sent of [
+    [b, a],
+    [a],
+    [a, b, b],
+    [a, { ...b, caption: '' }],
+    [a, { ...b, caption: 'iso-nw（日景，西北斜上 30°，正交）' }],
+    [a, { ...b, caption: 'iso-ne（夜景，东北斜上 30°，正交）' }],
+  ])
+    assert.ok(!matchesLightingReceipt(views, sent));
+  // 即使两视角完全同色，也必须分别附上正确的昼夜说明。
+  const identical = [day, { ...night, png: day.png }];
+  assert.ok(matchesLightingReceipt(identical, [a, { ...b, hash: a.hash }]));
+  assert.ok(!matchesLightingReceipt(identical, [a, a]));
+});
+
 test('按各自净空规则核实新旧回执，双向回执同样需要字节吻合', (t) => {
-  for (const clearPassage of [true, 'v3', 'v2', false] as const) {
+  for (const clearPassage of [true, 'v4', 'v3', 'v2', false] as const) {
     const options = { studio: true, secondView: 'iso-nw' as const, requireRoute: 'built' as const, clearPassage };
     const proof = analyzeAgentRun(fixture(t, { ...options, route: 'passed' }).dir);
     assert.ok(proof.verified && proof.route.finalBuiltPassed);
     const detail = proof.route.rounds[0]?.detail;
     assert.ok(detail);
     assert.equal(detail.includes('返程按反向路点'), Boolean(clearPassage));
-    if (clearPassage) assert.ok(detail.includes('净空复核 ' + (clearPassage === true ? 'v4' : clearPassage)));
+    if (clearPassage) assert.ok(detail.includes('净空复核 ' + (clearPassage === true ? 'v5' : clearPassage)));
     assert.equal(analyzeAgentRun(fixture(t, { ...options, route: 'tampered' }).dir).verified, false);
   }
 });

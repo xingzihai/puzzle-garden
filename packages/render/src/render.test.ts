@@ -95,7 +95,7 @@ test('focus 拒绝歧义取景、非法坐标和诊断相机，空盒内没有�
       { focus, framingBounds: focus },
       { focus, views: ['iso-se', 'cutaway'] },
       { focus, views: ['interior'] },
-      { focus: { min: [-2, -1, 5], max: [3, 23, 7] } },
+      { focus: { min: [-2, -2049, 5], max: [3, 23, 7] } },
       { focus: { min: [-2, 20, 5], max: [3, 20, 7] } },
       { focus: { min: [-2, 20, 5], max: [3, 23, 65541] } },
     ] as const) {
@@ -222,4 +222,21 @@ test('路线机位必须用原稿相邻两步，不接受跳段、仅外景或�
   } finally {
     await renderer.close();
   }
+});
+
+test('批量曝光按镜头和时段唯一配对，错行、冲突或过大请求在启动前拒绝', async () => {
+  const renderer = createRenderer(registry);
+  const a = archive([]);
+  const pair = { ...REQUEST, views: ['south', 'south'] } as const;
+  assert.throws(() => renderer.render(a, { ...REQUEST, suppressEmission: true }), RenderError);
+  for (const conditions of [['day'], ['day', 'day']] as const) {
+    assert.throws(() => renderer.render(a, { ...pair, conditions }), RenderError);
+  }
+  assert.throws(() => renderer.render(a, { ...pair, lighting: 'dusk', conditions: ['night', 'day'] }), RenderError);
+  const large = { width: 4096, height: 4096, views: ['south', 'west', 'east', 'north', 'top'] } as const;
+  assert.throws(() => renderer.render(a, { ...large, conditions: ['day', 'day', 'day', 'day', 'day'] }), RenderError);
+  assert.throws(() => renderer.render(a, { ...large, lighting: 'day' }), RenderError);
+  assert.equal((await renderer.render(a, large)).kind, 'empty');
+  assert.equal((await renderer.render(a, { ...pair, conditions: ['night', 'blackout'] })).kind, 'empty');
+  await renderer.close();
 });

@@ -168,6 +168,26 @@ export const overlapSampleDetailSchema = z
   })
   .readonly();
 const overlapPointSchema = z.tuple([z.int(), z.int(), z.int()]).readonly();
+const maskedFixtureSchema = z
+  .strictObject({
+    block: z
+      .string()
+      .max(128)
+      .regex(/^[a-z0-9_]+$/u),
+    point: overlapPointSchema,
+    line: z.int().min(0),
+    carveLine: z.int().min(0),
+  })
+  .readonly();
+const maskedFixturesSchema = z
+  .strictObject({
+    cells: z.int().positive(),
+    samples: z.array(maskedFixtureSchema).min(1).max(8).readonly(),
+  })
+  .refine(
+    ({ cells, samples }) => samples.length <= cells && new Set(samples.map((s) => s.block)).size === samples.length,
+  )
+  .readonly();
 
 export const overlapGroupSchema = z
   .strictObject({
@@ -185,6 +205,8 @@ export const overlapSummarySchema = z
     lostDecor: z.int().min(0),
     groups: z.array(overlapGroupSchema).max(3).readonly(),
     groupsOmitted: z.int().min(0),
+    maskedFixtures: maskedFixturesSchema.optional(),
+    clearedFixtures: maskedFixturesSchema.optional(),
   })
   .readonly();
 export type OverlapSampleDetail = z.infer<typeof overlapSampleDetailSchema>;

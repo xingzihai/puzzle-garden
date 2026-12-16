@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { VIEW_NAMES, viewFrame } from './camera.ts';
+import { VIEW_NAMES, ViewFocusSchema, viewFrame } from './camera.ts';
 import type { BBox, CameraSpec, ViewFrame } from './camera.ts';
 
 const RATIOS: readonly [number, number][] = [
@@ -209,4 +209,10 @@ test('大场地上的小房间按墙内侧切开，室内镜头越过外墙并�
     [3.99, 14.99, 12.99],
   );
   assert.deepEqual(viewFrame('iso-se', site, 1024, 768, room), viewFrame('iso-se', site, 1024, 768));
+});
+
+test('显式地下局部支持最底格并限制半开区间边界', () => {
+  assert.ok(ViewFocusSchema.safeParse({ min: [1, -2048, 1], max: [2, -2047, 2] }).success);
+  assert.ok(!ViewFocusSchema.safeParse({ min: [1, -2049, 1], max: [2, 0, 2] }).success);
+  assert.ok(!ViewFocusSchema.safeParse({ min: [1, -2048, 1], max: [2, -2048, 2] }).success);
 });

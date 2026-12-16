@@ -7,7 +7,7 @@
  * 进程纪律：必须 `pipe: true`；关闭时先 browser.close() 最多 5 s，再对进程组 `SIGKILL`。
  */
 
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { cpus, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
 import type { Browser, HTTPRequest, LaunchOptions, Page } from 'puppeteer-core';
 
+import type { LightingMode } from './exposure.ts';
 import type { CameraSpec } from './camera.ts';
 import { PAGE_ORIGIN, routeRequest } from './routes.ts';
 import type { ResourceKey } from './routes.ts';
@@ -40,7 +41,11 @@ const BROWSER_CLOSE_TIMEOUT_MS = 5000;
 const DEFAULT_PAGE_SIZE = 256;
 const EMPTY_PACK = new Uint8Array(0);
 
-type StaticKey = Exclude<ResourceKey, 'scene-bin' | 'model-pack-bin'>;
+// Linux 的 Unix 域套接字路径需为终止符留一字节。Chrome 会在 TMPDIR 下追加自己的随机目录。
+const SOCKET_SUFFIX = '/com.google.Chrome.XXXXXX/SingletonSocket';
+const LINUX_SOCKET_BYTES = 108;
+
+type StaticKey = Exclude<ResourceKey, 'scene-bin' | 'model-pack-bin' | 'lighting-bin'>;
 
 export type BrowserFailureKind = 'unsupported' | 'timeout' | 'crashed' | 'page-error';
 
@@ -63,6 +68,8 @@ export interface BrowserHostOptions {
   readonly chromePath: string;
   readonly launchTimeoutMs: number;
   readonly launch?: LaunchFn;
+  /** 测试可注入临时根目录，避免改动进程级环境。 */
+  readonly temporaryRoot?: () => string;
 }
 
 export interface InitInfo {
@@ -90,6 +97,7 @@ export class BrowserHost {
   readonly #chromePath: string;
   readonly #launchTimeoutMs: number;
   readonly #launchFn: LaunchFn;
+  readonly #temporaryRoot: () => string;
   readonly #assets: Readonly<Record<StaticKey, string>>;
   #browser: Browser | undefined;
   #pid: number | undefined;
@@ -103,6 +111,7 @@ export class BrowserHost {
     this.#chromePath = options.chromePath;
     this.#launchTimeoutMs = options.launchTimeoutMs;
     this.#launchFn = options.launch ?? ((launchOptions) => puppeteer.launch(launchOptions));
+    this.#temporaryRoot = options.temporaryRoot ?? tmpdir;
     this.#assets = this.#loadAssets();
   }
 
@@ -126,6 +135,8 @@ export class BrowserHost {
     return {
       index,
       main: strip(readFileSync(here('./page/main.ts'), 'utf8')),
+      exposure: strip(readFileSync(here('./exposure.ts'), 'utf8')),
+      lighting: strip(readFileSync(here('./page/lighting.ts'), 'utf8')),
       scene: strip(readFileSync(here('./page/scene.ts'), 'utf8')),
       mesh: strip(readFileSync(here('./mesh.ts'), 'utf8')),
       'mesh-parts': strip(readFileSync(here('./mesh-parts.ts'), 'utf8')),
@@ -136,38 +147,42 @@ export class BrowserHost {
   }
 
   /** 删除上次宿主被 SIGKILL 留下的 `pg-render-<已死 pid>-*` 用户数据目录。 */
-  #cleanStaleDirs(): void {
+  #cleanStaleDirs(root: string): void {
     let names: string[];
     try {
-      names = readdirSync(tmpdir());
+      names = readdirSync(root);
     } catch {
       return;
     }
     for (const name of names) {
-      const match = /^pg-render-(\d+)-/.exec(name);
+      const match = /^pg-render-([1-9]\d*)-[A-Za-z0-9]{6}$/u.exec(name);
       if (match === null) continue;
       const pid = Number(match[1]);
       if (pid === process.pid) continue;
-      let alive = true;
       try {
         process.kill(pid, 0);
-      } catch {
-        alive = false;
+        continue;
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) continue;
       }
-      if (!alive) {
-        try {
-          rmSync(join(tmpdir(), name), { recursive: true, force: true });
-        } catch {
-          // 清不掉就下次再清；不影响本次启动。
-        }
+      try {
+        const dir = join(root, name);
+        const stat = lstatSync(dir);
+        if (stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0)
+          rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // 清不掉就下次再清；不影响本次启动。
       }
     }
   }
 
   async #launch(): Promise<Browser> {
     if (this.#unsupported) throw new BrowserFailure('unsupported', '连续启动失败，本 Renderer 不再重试');
-    this.#cleanStaleDirs();
-    const userDataDir = mkdtempSync(join(tmpdir(), `pg-render-${String(process.pid)}-`));
+    const temp = this.#temporaryRoot();
+    const shorten = process.platform === 'linux' && Buffer.byteLength(temp + SOCKET_SUFFIX) >= LINUX_SOCKET_BYTES;
+    const root = shorten ? '/tmp' : temp;
+    this.#cleanStaleDirs(root);
+    const userDataDir = mkdtempSync(join(root, `pg-render-${String(process.pid)}-`));
     let browser: Browser;
     try {
       browser = await this.#launchFn({
@@ -175,6 +190,8 @@ export class BrowserHost {
         headless: true,
         pipe: true,
         userDataDir,
+        // 每个浏览器复用自己独占的 0700 目录，随 profile 一起清理。保持宿主与其他任务的环境不变。
+        ...(shorten ? { env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: userDataDir, TMPDIR: userDataDir } } : {}),
         args: [...FLAGS],
         handleSIGINT: true,
         handleSIGTERM: true,
@@ -201,7 +218,14 @@ export class BrowserHost {
       if (this.#launchFailures >= 2) this.#unsupported = true;
       headerError('启动后拿不到 Chrome 主进程 pid');
     }
-    const version = await browser.version();
+    let version: string;
+    try {
+      version = await browser.version();
+    } catch (error) {
+      await this.#killGroup(browser, pid);
+      rmSync(userDataDir, { recursive: true, force: true });
+      throw error;
+    }
     const major = Number(/Chrome\/(\d+)/.exec(version)?.[1] ?? '0');
     if (major < MIN_CHROME_MAJOR) {
       await this.#killGroup(browser, pid);
@@ -275,7 +299,12 @@ export class BrowserHost {
     return Math.max(1, deadline - Date.now());
   }
 
-  async #serve(request: HTTPRequest, sceneBuffer: Uint8Array, counter: { blocked: number }): Promise<void> {
+  async #serve(
+    request: HTTPRequest,
+    sceneBuffer: Uint8Array,
+    counter: { blocked: number },
+    lights?: Uint8Array,
+  ): Promise<void> {
     const url = request.url();
     if (url === `${PAGE_ORIGIN}/favicon.ico`) {
       // Chrome 154 无头会自发请求 favicon；返回 204，不计入 blockedRequests（RENDER-SPEC §4.3）。
@@ -289,22 +318,29 @@ export class BrowserHost {
       return;
     }
     const body: string | Buffer =
-      route.key === 'scene-bin'
-        ? Buffer.from(sceneBuffer)
-        : route.key === 'model-pack-bin'
-          ? Buffer.from(this.#modelPack)
-          : this.#assets[route.key];
+      route.key === 'lighting-bin'
+        ? Buffer.from(lights ?? EMPTY_PACK)
+        : route.key === 'scene-bin'
+          ? Buffer.from(sceneBuffer)
+          : route.key === 'model-pack-bin'
+            ? Buffer.from(this.#modelPack)
+            : this.#assets[route.key];
     await request.respond({ status: 200, contentType: route.contentType, body }).catch(() => undefined);
   }
 
-  async #openPage(deadline: number, sceneBuffer: Uint8Array, counter: { blocked: number }): Promise<Page> {
+  async #openPage(
+    deadline: number,
+    sceneBuffer: Uint8Array,
+    counter: { blocked: number },
+    lights?: Uint8Array,
+  ): Promise<Page> {
     const browser = await this.#ensureBrowser();
     const page = await browser.newPage();
     page.setDefaultTimeout(this.#remaining(deadline));
     page.setDefaultNavigationTimeout(this.#remaining(deadline));
     await page.setRequestInterception(true);
     page.on('request', (request) => {
-      void this.#serve(request, sceneBuffer, counter);
+      void this.#serve(request, sceneBuffer, counter, lights);
     });
     await page.goto(`${PAGE_ORIGIN}/`, { waitUntil: 'load' });
     await page.waitForFunction(() => (globalThis as unknown as { pgReady?: boolean }).pgReady === true, {
@@ -346,32 +382,45 @@ export class BrowserHost {
   /** 一次 render 的页面步骤：pgInit → pgLoad → 每个视角 pgView → 关页面。 */
   async renderViews(
     sceneBuffer: Uint8Array,
-    frames: readonly { readonly view: string; readonly camera: CameraSpec }[],
+    frames: readonly {
+      readonly view: string;
+      readonly camera: CameraSpec;
+      readonly lighting?: LightingMode;
+      readonly suppressEmission?: true;
+    }[],
     width: number,
     height: number,
     deadline: number,
+    lights?: Uint8Array,
   ): Promise<ViewsResult> {
     const counter = { blocked: 0 };
     let page: Page;
     try {
-      page = await this.#openPage(deadline, sceneBuffer, counter);
+      page = await this.#openPage(deadline, sceneBuffer, counter, lights);
     } catch (error) {
       return this.#discardFailure(error);
     }
     try {
       const init = await this.#initPage(page, width, height);
-      const faceCount = await page.evaluate(async () => {
-        const target = globalThis as unknown as { pgLoad?: () => Promise<number> };
+      const faceCount = await page.evaluate(async (hasLighting: boolean) => {
+        const target = globalThis as unknown as { pgLoad?: (hasLighting: boolean) => Promise<number> };
         if (typeof target.pgLoad !== 'function') throw new Error('页面没有 pgLoad');
-        return target.pgLoad();
-      });
+        return target.pgLoad(hasLighting);
+      }, lights !== undefined);
       const dataUrls: string[] = [];
       for (const frame of frames) {
-        const dataUrl = await page.evaluate((camera) => {
-          const target = globalThis as unknown as { pgView?: (spec: unknown) => string };
-          if (typeof target.pgView !== 'function') throw new Error('页面没有 pgView');
-          return target.pgView(camera);
-        }, frame.camera);
+        const dataUrl = await page.evaluate(
+          (camera, mode, suppressEmission) => {
+            const target = globalThis as unknown as {
+              pgView?: (spec: unknown, mode: unknown, suppressEmission: boolean) => string;
+            };
+            if (typeof target.pgView !== 'function') throw new Error('页面没有 pgView');
+            return target.pgView(camera, mode, suppressEmission);
+          },
+          frame.camera,
+          frame.lighting,
+          frame.suppressEmission === true,
+        );
         if (typeof dataUrl !== 'string') throw new Error('pgView 没有返回字符串');
         dataUrls.push(dataUrl);
       }

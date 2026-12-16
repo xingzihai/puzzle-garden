@@ -13,7 +13,7 @@ import type { BlockTable } from '@pg/core/block-state';
 import { createGrid } from '@pg/core/grid';
 import type { Grid } from '@pg/core/grid';
 
-import { probeBuilding } from './probe.ts';
+import { PASSAGE_RULE, PASSAGE_RULE_V4, probeBuilding, routePreflight } from './probe.ts';
 import type { ProbeInput } from './probe.ts';
 
 const registry = loadRegistry();
@@ -497,6 +497,11 @@ it('点、盒、断路提示区分主动挖空与无记录空气，并指向原�
   assert.match(points.text, /\(0,1,0\) air ← 无/u);
   const box = probeBuilding({ ...common, box: { min: [0, 2, 0], max: [1, 3, 1] } }, { registry });
   assert.match(box.text, /1 格有挖空记录.*第 143 行.*opening/u);
+  assert.doesNotMatch(box.text, /同层以最后一次写入/u);
+  for (const part of [{ box: { min: [0, 2, 0], max: [1, 3, 1] } }, { points: [[0, 2, 0]] }] as const) {
+    const fresh = probeBuilding({ ...common, ...part, refill: true }, { registry });
+    assert.match(fresh.text, /第 143 行[\s\S]*同层以最后一次写入/u);
+  }
   const probe = probeBuilding(
     {
       ...common,
@@ -509,4 +514,141 @@ it('点、盒、断路提示区分主动挖空与无记录空气，并指向原�
   );
   assert.match(probe.routeHint ?? '', /air ← 挖空 set#1（第 143 行）/u);
   assert.equal(probe.routePassed, false);
+});
+
+it('严格实体路线合并全部成功段后取景，重合节点不造步，首段回放及失败结果保持兼容', () => {
+  const archive = archiveOf((grid, table) => {
+    const source = grid.defineCall('set', 1, {});
+    for (let x = 0; x <= 8; x++) grid.set(x, 0, 0, parseState(table, 'stone'), 0, source);
+    for (const x of [6, 7]) grid.set(x, 4, 0, parseState(table, 'stone'), 0, source);
+    grid.set(9, 1, 0, parseState(table, 'barrel'), 0, source);
+  });
+  const input = {
+    archive,
+    archiveVersion: 1,
+    draftVersion: 1,
+    builtOnly: true,
+    clearPassage: true,
+    route: [
+      [0, 1, 0],
+      [2, 1, 0],
+      [2, 1, 0],
+      [8, 1, 0],
+    ],
+  } as const;
+  const current = probeBuilding(input, { registry });
+  assert.deepEqual(current.walk, { at: [6, 1, 0], next: [7, 1, 0] });
+  assert.match(current.text, /沿线 \[6,1,0\] 朝 \[7,1,0\]/);
+  const original = { at: [0, 1, 0], next: [1, 1, 0] };
+  assert.deepEqual(probeBuilding({ ...input, routeView: 'entry' }, { registry }).walk, original);
+  assert.deepEqual(probeBuilding({ ...input, firstStepReceipt: true }, { registry }).walk, original);
+  assert.equal(probeBuilding({ ...input, clearPassage: 'v3' }, { registry }).walk, undefined);
+  const failed = probeBuilding({ ...input, route: [...input.route, [8, 6, 0]] }, { registry });
+  assert.equal(failed.routePassed, false);
+  assert.equal(failed.walk, undefined);
+});
+
+it('room-v2 在通过实体净空的相邻脚步上允许低地毯，room-v1 保留原回执', () => {
+  const archive = archiveOf((grid, table) => {
+    const source = grid.defineCall('set', 1, {});
+    for (let x = 0; x <= 7; x++) grid.set(x, 0, 0, parseState(table, 'stone'), 0, source);
+    for (const x of [5, 6]) grid.set(x, 4, 0, parseState(table, 'stone'), 0, source);
+    grid.set(6, 1, 0, parseState(table, 'blue_carpet'), 0, source);
+    grid.set(8, 1, 0, parseState(table, 'chest'), 0, source);
+  });
+  const input = {
+    archive,
+    archiveVersion: 3,
+    draftVersion: 3,
+    builtOnly: true,
+    clearPassage: true,
+    route: [
+      [0, 1, 0],
+      [2, 1, 0],
+      [7, 1, 0],
+    ],
+  } as const;
+  const before = probeBuilding({ ...input, routeView: 'room-v1' }, { registry });
+  const after = probeBuilding({ ...input, routeView: 'room-v2' }, { registry });
+  assert.deepEqual(before.walk, { at: [0, 1, 0], next: [1, 1, 0] });
+  assert.deepEqual(after.walk, { at: [5, 1, 0], next: [6, 1, 0] });
+  assert.deepEqual(probeBuilding(input, { registry }), after);
+  assert.equal(before.text.replace('[0,1,0] 朝 [1,1,0]', '[5,1,0] 朝 [6,1,0]'), after.text);
+});
+
+describe('步行涉水提醒', () => {
+  function routeWithWater(distance: number, barrier?: 'wall' | 'gap'): ProbeInput {
+    const archive = archiveOf((grid, table) => {
+      const source = grid.defineCall('set', 1, {});
+      for (let x = -1; x <= 1; x++) grid.set(x, 0, 0, parseState(table, 'stone'), 0, source);
+      for (let z = 1; z <= distance; z++) {
+        if (z !== 1 || barrier !== 'gap') grid.set(0, 0, z, parseState(table, 'stone'), 0, source);
+      }
+      if (barrier === 'wall') grid.set(0, 1, 1, parseState(table, 'stone'), 0, source);
+      grid.set(0, 1, distance, parseState(table, 'water'), 0, source);
+    });
+    return {
+      archive,
+      archiveVersion: 7,
+      draftVersion: 7,
+      builtOnly: true,
+      clearPassage: true,
+      reviewAccess: true,
+      route: [
+        [-1, 1, 0],
+        [1, 1, 0],
+      ],
+    };
+  }
+
+  it('直接涉水仅影响 v5 新回执，v4 保留旧视点和旧文字', () => {
+    const input = routeWithWater(0);
+    const legacy = probeBuilding({ ...input, clearPassage: 'v4' }, { registry });
+    const current = probeBuilding(input, { registry });
+    const silent = probeBuilding({ ...input, reviewAccess: false }, { registry });
+    assert.equal(current.routePassed, true);
+    assert.match(current.text, /步行站位 \[0,1,0\] 含水/);
+    assert.match(current.text, /净空复核 v5.*海泡菜/);
+    assert.doesNotMatch(silent.text, /涉水提醒/);
+    assert.deepEqual(legacy, { ...silent, text: silent.text.replace(PASSAGE_RULE, PASSAGE_RULE_V4) });
+    assert.ok(legacy.walk);
+    assert.match(
+      legacy.text,
+      /净空复核 v4。标牌和旗帜不承重，避开摆件、坩埚和堆肥桶。下半砖落脚面低半格，向上高差最多一格。/,
+    );
+  });
+
+  it('同层来水仅提示风险，阻隔、断面或超出抽查范围时不推断漫水', () => {
+    const exposed = routeWithWater(7);
+    const result = probeBuilding(exposed, { registry });
+    assert.equal(result.routePassed, true);
+    assert.match(result.text, /水体 \[0,1,7\].*步行站位 \[0,1,0\].*漫水风险.*未模拟流体更新/);
+    for (const input of [routeWithWater(8), routeWithWater(4, 'wall'), routeWithWater(4, 'gap')]) {
+      const dry = probeBuilding(input, { registry });
+      assert.equal(dry.routePassed, true);
+      assert.doesNotMatch(dry.text, /涉水提醒/);
+    }
+  });
+});
+
+it('开工预排按最大单级高差和水平步数奇偶给出必要条件，不签发路线证明', () => {
+  assert.equal(
+    routePreflight([
+      [4, 1, 0],
+      [4, 1, 0],
+    ]),
+    undefined,
+  );
+  assert.equal(routePreflight([[0, 0, 0]]), undefined);
+  const note = routePreflight([
+    [0, 1, 0],
+    [1, 5, 0],
+    [1, 2, 0],
+    [8, 2, 0],
+  ]);
+  assert.ok(note);
+  assert.match(note, /不作走通证明/u);
+  assert.match(note, /第1段高差4格，水平最短1步，往返共用通道单程至少5步。至少多绕4步/u);
+  assert.match(note, /第2段高差3格，水平最短0步，往返共用通道单程至少4步/u);
+  assert.doesNotMatch(note, /第3段/u);
 });

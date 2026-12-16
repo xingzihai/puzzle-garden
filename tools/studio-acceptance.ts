@@ -9,17 +9,24 @@ import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { measurePlacementRisks, placementHint } from '@pg/analysis/placement';
+import { brokenPair, measurePlacementRisks, placementHint } from '@pg/analysis/placement';
 import { assemblyGapHint } from '@pg/analysis/assembly-gaps';
 import { measureQualityFacts, type QualityBox, type FlatWallFact } from '@pg/analysis/quality-facts';
 import { measureRoute, type RouteLeg, type RouteDiagnosis } from '@pg/analysis/reach';
 import { loadRegistry } from '@pg/blocks/load';
 import type { BlockRegistry } from '@pg/blocks/registry';
 import { readArchive } from '@pg/core/archive';
+import { XZ_MAX, XZ_MIN } from '@pg/core/coord';
 import type { Grid } from '@pg/core/grid';
 import { hashGrid } from '@pg/core/hash';
 
-import { analyzeAgentRuns, type AgentEvidence, type EvidenceReport } from './agent-evidence.ts';
+import {
+  analyzeAgentRuns,
+  measuresAlignment,
+  pendingVisualNotice,
+  type AgentEvidence,
+  type EvidenceReport,
+} from './agent-evidence.ts';
 
 type Point = readonly [number, number, number];
 interface Position {
@@ -31,6 +38,21 @@ type Decision = 'blocked' | 'review' | 'ready-for-review';
 interface Supports {
   readonly count: number;
   readonly examples: readonly string[];
+}
+
+interface BedAccess {
+  readonly pairs: number;
+  /** 整份存档逐床核对。仅计床头和床脚正下方均为存档内空气的完整组。 */
+  readonly unsupportedPairs: number;
+  readonly unsupportedSample: Point | null;
+  readonly stations: number;
+  readonly limited: boolean;
+  readonly witness: {
+    readonly bed: Point;
+    readonly station: Point;
+    readonly outwardSteps: number;
+    readonly returnSteps: number;
+  } | null;
 }
 
 export interface StudioRoute {
@@ -55,6 +77,8 @@ export interface StudioRoute {
   readonly horizontalRatio: number | null;
   readonly verticalRatio: number | null;
   readonly visitedColumns: number | null;
+  /** 交付后床旁同层静态复核，不计入导览步数。无床或旧报告省略。 */
+  readonly bedAccess?: BedAccess;
   readonly risks: readonly string[];
 }
 
@@ -209,11 +233,104 @@ function diagnosisOf(issue: RouteDiagnosis): string {
   );
 }
 
+/** 床头和床脚均可取相邻脚点。只把配对的半格列为目标，不能借用别的床当操作位。 */
+function measureBedAccess(
+  grid: Grid,
+  registry: BlockRegistry,
+  start: Position,
+  path: readonly Position[],
+): BedAccess | undefined {
+  const candidates = new Map<string, { bed: Point; at: Position }>();
+  let hasBed = false;
+  let pairedCells = 0;
+  let bottom: number | undefined;
+  let unsupportedPairs = 0;
+  let unsupportedSample: Point | null = null;
+  let limited = false;
+  const offsets = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ] as const;
+  for (const cell of grid.cells()) {
+    if (!cell.state.name.endsWith('_bed')) continue;
+    hasBed = true;
+    if (brokenPair(grid, cell)) continue;
+    pairedCells++;
+    // 完整床只在 foot 计一次。与有限站位抽样独立，最低实体层下方可能是世界地面。
+    const { x, y, z, state } = cell;
+    const defaults = grid.table.blocks.get(state.name)?.props;
+    bottom ??= grid.bounds()?.min[1] ?? y;
+    if (y > bottom && (state.props['part'] ?? defaults?.get('part')?.default) === 'foot' && !grid.get(x, y - 1, z)) {
+      const facing = state.props['facing'] ?? defaults?.get('facing')?.default;
+      const dx = facing === 'east' ? 1 : facing === 'west' ? -1 : 0;
+      const dz = facing === 'south' ? 1 : facing === 'north' ? -1 : 0;
+      if ((dx || dz) && !grid.get(x + dx, y - 1, z + dz)) {
+        unsupportedPairs++;
+        unsupportedSample ??= [x, y, z];
+      }
+    }
+    // 限制大批床位的待测队列，未覆盖到的区域不作不可达断言。
+    if (limited || cell.y < 1) continue;
+    for (const [dx, dz] of offsets) {
+      const x = cell.x + dx,
+        y = cell.y,
+        z = cell.z + dz;
+      if (x < XZ_MIN || x > XZ_MAX || z < XZ_MIN || z > XZ_MAX || !grid.get(x, y - 1, z)) continue;
+      if (grid.get(x, y, z)?.state.name.endsWith('_bed')) continue;
+      const at = { x, y, z };
+      const key = position(at);
+      if (candidates.has(key)) continue;
+      if (candidates.size >= 128) {
+        limited = true;
+        break;
+      }
+      candidates.set(key, { bed: [cell.x, cell.y, cell.z], at });
+    }
+  }
+  if (!hasBed) return;
+  const support = { pairs: pairedCells / 2, unsupportedPairs, unsupportedSample };
+  if (!candidates.size) return { ...support, stations: 0, limited, witness: null };
+  // 优先检查已走过的站位。把全部支路拼在一次复测中，复用碰撞表并共享 12 万次搜索额度。
+  const sampled = new Set<string>();
+  for (const p of path) {
+    const key = position(p);
+    if (candidates.has(key)) sampled.add(key);
+  }
+  const ordered = [...new Set([...sampled, ...candidates.keys()])];
+  const waypoints = [start];
+  const tests = [];
+  for (const key of ordered.slice(0, 24)) {
+    const candidate = candidates.get(key);
+    if (!candidate) continue;
+    tests.push(candidate);
+    waypoints.push(candidate.at, start);
+  }
+  const legs = measureRoute(grid, registry, waypoints, { builtOnly: true, clearPassage: 'v6' });
+  const result = {
+    ...support,
+    stations: tests.length,
+    limited: ordered.length > tests.length || legs.some((l) => l.kind === 'limit'),
+  };
+  for (const [i, { bed, at }] of tests.entries()) {
+    const out = legs[i * 2],
+      back = legs[i * 2 + 1];
+    if (out?.kind === 'walk' && back?.kind === 'walk')
+      return {
+        ...result,
+        witness: { bed, station: [at.x, at.y, at.z], outwardSteps: out.steps, returnSteps: back.steps },
+      };
+  }
+  return { ...result, witness: null };
+}
+
 export function measureStudioRoute(
   grid: Grid,
   registry: BlockRegistry,
   points: readonly Point[],
   main?: QualityBox,
+  clearPassage: true | 'v6' = true,
 ): StudioRoute {
   const from = points[0],
     to = points.at(-1);
@@ -222,7 +339,7 @@ export function measureStudioRoute(
   const waypoints = points.map(([x, y, z]) => ({ x, y, z }));
   const path: Position[] = [];
   let diagnosis: string | null = null;
-  const options = { builtOnly: true, clearPassage: true };
+  const options = { builtOnly: true, clearPassage } as const;
   const legs = measureRoute(grid, registry, waypoints, {
     ...options,
     onDiagnosis: (issue) => {
@@ -250,6 +367,24 @@ export function measureStudioRoute(
     ? extent(path, bounds)
     : { horizontalRatio: null, verticalRatio: null };
   const risks: string[] = [];
+  const bedAccess = measureBedAccess(grid, registry, { x: from[0], y: from[1], z: from[2] }, path);
+  if (bedAccess?.unsupportedSample)
+    risks.push(
+      '床位承托待核。' +
+        String(bedAccess.unsupportedPairs) +
+        ' 组完整床的床头和床脚正下方均为空气，示例床脚 ' +
+        point(bedAccess.unsupportedSample) +
+        '。请在游戏内复核楼板和使用条件。',
+    );
+  if (bedAccess && !bedAccess.witness)
+    risks.push(
+      '床旁动线待核。' +
+        (bedAccess.pairs
+          ? '未证实从去程起点到完整床旁同层站位可往返，静态核查了 ' + String(bedAccess.stations) + ' 个候选位置。'
+          : '未找到同色同向、床头床脚配对的完整床。') +
+        (bedAccess.limited ? '采样或寻路已达上限。' : '') +
+        '请在游戏内复核支路、站位与使用条件。',
+    );
   if (steps !== null) {
     const endpointDistance = Math.abs(from[0] - to[0]) + Math.abs(from[1] - to[1]) + Math.abs(from[2] - to[2]);
     if (steps <= 2 || (uniquePoints === 2 && endpointDistance <= 1))
@@ -279,6 +414,7 @@ export function measureStudioRoute(
     horizontalRatio,
     verticalRatio,
     visitedColumns: passed ? new Set(path.map((p) => String(p.x) + ',' + String(p.z))).size : null,
+    ...(bedAccess ? { bedAccess } : {}),
     risks,
   };
 }
@@ -352,7 +488,13 @@ function inspectDelivery(run: AgentEvidence, registry: BlockRegistry) {
   const version = run.code.finalVersion;
   const route =
     proof?.version === version && proof.draftVersion === version && proof.archiveSha256 === file.sha256
-      ? measureStudioRoute(grid, registry, proof.points, structure.body?.bounds)
+      ? measureStudioRoute(
+          grid,
+          registry,
+          proof.points,
+          structure.body?.bounds,
+          measuresAlignment(run.visual.protocol) ? 'v6' : true,
+        )
       : null;
   return { structure, route };
 }
@@ -370,6 +512,7 @@ function rowOf(run: AgentEvidence, index: number, registry: BlockRegistry): Acce
           ? '脚本或重放记录不计入真实交付。'
           : '缺少可核实的 DeepSeek 自主交付。',
     );
+  const pending = pendingVisualNotice(run);
   if (run.verified) {
     if (!run.views.finalPanorama) blockers.push('提交版缺少无裁剪双全景发送后的模型回复。');
     try {
@@ -394,7 +537,8 @@ function rowOf(run: AgentEvidence, index: number, registry: BlockRegistry): Acce
     stopReason: run.stopReason,
     status: blockers.length
       ? 'blocked'
-      : route?.risks.length ||
+      : run.visual.pending ||
+          route?.risks.length ||
           structure?.lanterns.count ||
           structure?.pots.count ||
           structure?.placement.length ||
@@ -410,7 +554,7 @@ function rowOf(run: AgentEvidence, index: number, registry: BlockRegistry): Acce
     route,
     structure,
     blockers,
-    observations: structure ? observe(structure) : [],
+    observations: [...(pending ? [pending] : []), ...(structure ? observe(structure) : [])],
   };
 }
 
@@ -437,7 +581,7 @@ export function analyzeStudioAcceptance(dirs: readonly string[]): StudioAcceptan
 
 const labels: Record<Decision, string> = {
   blocked: '证据不足',
-  review: '路线或结构需复核',
+  review: '视觉、路线或结构需复核',
   'ready-for-review': '可送人工验看',
 };
 
@@ -521,6 +665,19 @@ function routeText(route: StudioRoute): string[] {
   // 正程通过时，返程失败路段已经列在 risks 中。
   else if (!route.passed) result.push(...failures('返程', route.points.toReversed(), route.returnLegs));
   if (route.returnDiagnosis) result.push('返程诊断显示，' + route.returnDiagnosis);
+  const bed = route.bedAccess?.witness;
+  if (bed)
+    result.push(
+      '床旁支路静态复核。自去程起点到床格 ' +
+        point(bed.bed) +
+        ' 相邻的站位 ' +
+        point(bed.station) +
+        '，去程 ' +
+        String(bed.outwardSteps) +
+        ' 步，返程 ' +
+        String(bed.returnSteps) +
+        ' 步。仅证明至少一组床旁近似可达，其余床位的可达性和游戏内使用条件仍待实测。',
+    );
   return result;
 }
 

@@ -445,3 +445,43 @@ test('fast-check：只含 cube、全部 y ≥ 2 的随机格集合，面数 = 6n
     }),
   );
 });
+
+test('负高剖面只由实物剔面，不把地下空气当成整块基岩', () => {
+  assert.equal(meshScene(scene([cube(0, -5, 0)])).faces, 6);
+  assert.equal(meshScene(scene([cube(0, -1, 0), cube(0, 0, 0)])).faces, 10);
+  assert.equal(meshScene(scene([cube(0, -1, 0), cube(0, 1, 0)])).faces, 12);
+});
+
+test('不同面各取邻格入射光，自发光独立于朝向，光场不改变剔面和原始颜色', () => {
+  const sample = scene([cube(-2, 4, 5)]);
+  const field = new Uint8Array([0x11, 0x23, 0x35, 0x41, 0xc0, 0xa1, 0x07, 15]);
+  const base = meshScene(sample);
+  const lit = meshScene(sample, undefined, field);
+  assert.equal(lit.faces, 6);
+  assert.deepEqual(lit.opaque.colors, base.opaque.colors);
+  assert.deepEqual(lit.opaque.positions, base.opaque.positions);
+  assert.deepEqual(lit.opaque.light?.slice(0, 3), Uint8Array.of(17, 17, 255));
+  assert.deepEqual(lit.opaque.light.slice(12, 15), Uint8Array.of(34, 51, 255));
+  assert.throws(() => meshScene(sample, undefined, field.slice(1)), /面光照数据长度不符/u);
+});
+
+test('共面顶点在同级或相差一级时平滑，明暗突变、零级与隔墙不串光', () => {
+  const sample = scene([cube(-1, 4, 1), cube(0, 4, 1)]);
+  function top(left: number, right: number) {
+    const field = new Uint8Array(16);
+    field[2] = left;
+    field[10] = right;
+    const { opaque } = meshScene(sample, undefined, field);
+    const values = [];
+    for (let i = 0; i < opaque.positions.length; i += 12) {
+      const [x, y] = opaque.positions.slice(i, i + 2);
+      if (y === 5 && (x === -1 || x === 0)) values.push(Array.from(opaque.light?.slice(i, i + 12) ?? []));
+    }
+    return values;
+  }
+  const [a, b] = top(0xbc, 0xcd);
+  assert.equal(a?.[4], Math.round(12.5 * 17));
+  assert.equal(b?.[1], a[4]);
+  assert.equal(top(0x00, 0x01)[0]?.[4], 0);
+  assert.equal(top(0x04, 0x0c)[0]?.[4], 68);
+});

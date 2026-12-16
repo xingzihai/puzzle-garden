@@ -644,6 +644,64 @@ describe('runToolCalls check 去重', () => {
     assert.match(gates.failed[0] ?? '', /^只用构件：plinth /);
   });
 
+  it('同稿检查缓存按墙面、配对约束隔离，反复检查不能绕过失配门禁，修正方向后才能提交', async () => {
+    const { ctx, store } = context();
+    const state = initialToolState('x');
+    let runs = 0;
+    const run = (turn: number, requireWallSupport: boolean, requireRetention: boolean, ...calls: ToolCall[]) =>
+      runToolCalls(calls, new Set(), state, {
+        ...ctx,
+        turn,
+        requireStableSupport: true,
+        check: {
+          ...ctx.check,
+          inspectAssembly: true,
+          requireWallSupport,
+          requireRetention,
+          runCode: (input) => {
+            runs++;
+            const host = createWorld(registry.table);
+            const w = host.world;
+            w.set(0, 0, 0, 'stone');
+            w.set(0, 0, 1, 'stone');
+            const facing = input.code === 'x' ? 'north' : 'south';
+            w.set(0, 1, 0, 'red_bed[facing=' + facing + ',part=foot]');
+            w.set(0, 1, 1, 'red_bed[facing=' + facing + ',part=head]');
+            const { grid } = host.compose();
+            const hash = hashGrid(grid);
+            return Promise.resolve({
+              ...okRun,
+              grid,
+              hash,
+              archive: writeArchive(grid, API_VERSION),
+              report: { ...okRun.report, hash, calls: grid.calls().length },
+            });
+          },
+        },
+      });
+    const check = call('check_code', {}, 0);
+    const save = call('submit', { note: '' }, 1);
+    await run(1, false, false, check);
+    await run(2, true, false, check);
+    assert.equal(runs, 2);
+    assert.equal(state.lastCheckResult?.unstableSupport, undefined);
+    assert.match(state.lastCheckResult?.placementWarning ?? '', /两半无法配对/u);
+    const strict = await run(3, true, true, check);
+    assert.equal(runs, 3);
+    assert.match(texts(strict)[0] ?? '', /facing=south/u);
+    clearCheckState(state);
+    const rejected = await run(4, true, true, check, save);
+    assert.equal(runs, 3);
+    assert.equal(rejected.submitted, null);
+    assert.match(texts(rejected)[1] ?? '', /失配.*facing=south/su);
+    const edit = call('edit_code', { edits: [{ find: 'x', replace: 'xy' }] }, 2);
+    const corrected = await run(5, true, true, edit, save);
+    assert.equal(runs, 4);
+    assert.equal(state.lastCheckResult?.unstableSupport, undefined);
+    assert.ok(corrected.submitted);
+    store.close();
+  });
+
   it('测量/门槛异常结果不进入缓存：重复 check_code 会重新执行，且 submit 拒绝', async () => {
     let runs = 0;
     let prechecks = 0;
@@ -1463,4 +1521,241 @@ it('studio 双视角必须在前轮返回，局部和单视角无效，改稿后
   assert.ok((await turn(15, route, save)).submitted);
   assert.equal(state.failedItineraries, 0);
   store.close();
+});
+
+describe('Studio 竞案与逐稿复核', () => {
+  const proposals = call('write_design', { content: '【甲形】形一\n【甲用】动一\n【乙形】形二\n【乙用】动二' });
+  const design = '【淘汰】乙，误读\n【保留】甲，更易辨认\n【远认】预测一\n【近读】预测二\n【误认】预测三';
+  const select = call('write_design', { content: design }, 1);
+  const write = call('write_code', { code: 'x' }, 2);
+  const check = call('check_code', {}, 3);
+  const route = call(
+    'probe',
+    {
+      route: [
+        [0, 2, 0],
+        [1, 2, 0],
+      ],
+    },
+    4,
+  );
+  const view = call('view_building', { views: ['iso-se', 'iso-nw', 'interior'] }, 5);
+  const review = (decision: string) =>
+    call(
+      'write_design',
+      {
+        content:
+          '【复核】' +
+          decision +
+          '\n【远认】iso-se 形一→用途一\n【误认】iso-nw 形二→用途二\n【近读】interior 物一→物二→动作',
+      },
+      6,
+    );
+  const keep = review('保留');
+  const submit = call('submit', { note: '验收' }, 7);
+  const edit = call('edit_code', { edits: [{ find: 'x', replace: 'xy' }] }, 8);
+
+  function fixture(requireStableSupport = false) {
+    const { ctx, store } = context();
+    const state = initialToolState();
+    const run = (turn: number, ...calls: ToolCall[]) =>
+      runToolCalls(calls, new Set(), state, {
+        ...ctx,
+        turn,
+        studio: true,
+        selection: true,
+        requireStableSupport,
+        requireRoute: 'built',
+      });
+    return { run, state, store };
+  }
+
+  it('同稿双项命中才能保留，换机位作废，不能用旧意见或第三次返工绕过', async () => {
+    const { run, state, store } = fixture();
+    state.requireAlignment = true;
+    await run(1, proposals);
+    await run(2, select);
+    await run(3, write, check, route, view);
+    assert.equal((await run(4, keep, submit)).submitted, null);
+    const valid = { exterior: '命中', interior: '命中', gap: '弱面', priority: '活动' } as const;
+    state.alignment = { version: 2, result: valid };
+    assert.equal((await run(5, keep)).summaries[0]?.status, 'rejected');
+    state.alignment = { version: 1, result: { ...valid, interior: '泛化' } };
+    assert.equal((await run(6, keep)).summaries[0]?.status, 'rejected');
+    state.alignment = { version: 1, result: valid };
+    assert.equal((await run(7, keep)).summaries[0]?.status, 'reviewed');
+    const reverse = call(
+      'probe',
+      {
+        route: [
+          [1, 2, 0],
+          [0, 2, 0],
+        ],
+      },
+      4,
+    );
+    assert.equal((await run(8, reverse, submit)).submitted, null);
+    assert.equal(state.alignment, undefined);
+    await run(9, view);
+    state.revisions = 2;
+    state.mayDefer = true;
+    assert.equal((await run(10, keep)).summaries[0]?.status, 'rejected');
+    assert.equal((await run(11, review('返工'))).summaries[0]?.status, 'rejected');
+    assert.ok((await run(12, review('待核'), submit)).submitted);
+    assert.match(state.note, /未通过展示验收/u);
+    store.close();
+  });
+
+  it('待核必须明确获准、保留实图观察，交付说明标明尚不满足展示要求', async () => {
+    const { run, state, store } = fixture();
+    await run(1, proposals);
+    await run(2, select);
+    await run(3, write, check, route, view);
+    assert.equal((await run(4, review('待核'))).summaries[0]?.status, 'rejected');
+    state.mayDefer = true;
+    const result = await run(5, review('待核'), submit);
+    assert.equal(result.summaries[0]?.status, 'pending-review');
+    assert.ok(result.submitted);
+    assert.match(state.note, /视觉承诺待核/u);
+    assert.equal(state.design, design);
+    store.close();
+  });
+
+  it('存在未支承的重力方块时保留判断不能通过最终校验', async () => {
+    const { run, state, store } = fixture(true);
+    await run(1, proposals);
+    await run(2, select);
+    await run(3, write, check, route, view);
+    assert.ok(state.lastCheckResult);
+    state.lastCheckResult = { ...state.lastCheckResult, unstableSupport: '离线夹具' };
+    const result = await run(4, keep, submit);
+    assert.equal(result.submitted, null);
+    assert.match(texts(result).join(' '), /重力方块/u);
+    store.close();
+  });
+
+  it('同稿已有路线、全景和待核结论时，缺上半的门在 v16 拦截，v15 保留原有提示策略', async () => {
+    const host = createWorld(registry.table);
+    const w = host.world;
+    w.plinth({ footprint: rect(-2, -2, 2, 2), height: 1, material: 'stone_bricks' });
+    w.set(-2, 2, -2, 'oak_door[half=lower]');
+    const { grid } = host.compose();
+    const hash = hashGrid(grid);
+    const snapshot = {
+      ...okRun,
+      grid,
+      hash,
+      archive: writeArchive(grid, API_VERSION),
+      report: { ...okRun.report, hash, calls: grid.calls().length },
+    };
+    for (const requireRetention of [false, true]) {
+      const { ctx, store } = context();
+      const state = initialToolState();
+      const run = (turn: number, ...calls: ToolCall[]) =>
+        runToolCalls(calls, new Set(), state, {
+          ...ctx,
+          turn,
+          studio: true,
+          selection: true,
+          requireStableSupport: true,
+          requireRoute: 'built',
+          check: {
+            ...ctx.check,
+            inspectAssembly: true,
+            requireWallSupport: true,
+            requireRetention,
+            runCode: () => Promise.resolve(snapshot),
+          },
+        });
+      await run(1, proposals);
+      await run(2, select);
+      await run(3, write, check, route, view);
+      state.mayDefer = true;
+      const result = await run(4, review('待核'), submit);
+      assert.equal(result.summaries[0]?.status, 'pending-review');
+      assert.equal(result.submitted === null, requireRetention);
+      if (requireRetention) assert.match(texts(result)[1] ?? '', /oak_door.*upper/u);
+      store.close();
+    }
+  });
+
+  it('竞案、决选、写稿必须分轮执行，同轮越级不保存草稿', async () => {
+    const { run, state, store } = fixture();
+    const first = await run(1, write, proposals, select, edit);
+    assert.deepEqual(
+      first.summaries.map((s) => s.status),
+      ['rejected', 'ok', 'rejected', 'rejected'],
+    );
+    assert.equal(state.concept?.winner, undefined);
+    const second = await run(2, select, write);
+    assert.deepEqual(
+      second.summaries.map((s) => s.status),
+      ['ok', 'rejected'],
+    );
+    assert.equal(state.draft.version, 0);
+    assert.equal(state.design, design);
+    assert.equal(state.predictions, JSON.stringify(['【远认】预测一', '【近读】预测二', '【误认】预测三']));
+    await run(3, write);
+    assert.equal(state.draft.version, 1);
+    store.close();
+  });
+
+  it('回图前不可判定，返工后不可口头改判，改稿后须重新拍摄并保留才可提交', async () => {
+    const { run, state, store } = fixture();
+    await run(1, proposals);
+    await run(2, select);
+    const draft = await run(3, write, check, route, view, keep, submit);
+    assert.ok(state.route?.walk, texts(draft).join('\n'));
+    assert.deepEqual(
+      draft.summaries.slice(-2).map((s) => s.status),
+      ['rejected', 'rejected'],
+    );
+    assert.equal(draft.submitted, null);
+    const revise = await run(4, edit, review('返工'), submit);
+    assert.deepEqual(
+      revise.summaries.map((s) => s.status),
+      ['rejected', 'reviewed', 'rejected'],
+    );
+    assert.equal(state.draft.version, 1);
+    const retry = await run(5, keep, submit);
+    assert.deepEqual(
+      retry.summaries.map((s) => s.status),
+      ['rejected', 'rejected'],
+    );
+    assert.equal(retry.submitted, null);
+    await run(6, edit, route, call('view_building', { views: ['iso-se', 'iso-nw'] }));
+    assert.equal(state.draft.version, 2);
+    assert.equal(state.route.version, 2);
+    assert.equal((await run(7, keep, submit)).submitted, null, '旧稿室内图不能复用');
+    const inside = await run(8, call('view_building', { views: ['interior'] }), keep);
+    assert.equal(inside.summaries.at(-1)?.status, 'rejected', '本轮室内图尚未送达');
+    assert.equal((await run(9, submit)).submitted, null, '收图未复核');
+    const accepted = await run(10, keep, submit);
+    assert.equal(accepted.submitted?.draft.version, 2, texts(accepted).join('\n'));
+    assert.equal(state.design, design, '复核不得重写施工前的承诺');
+    store.close();
+  });
+
+  it('同稿改动行走机位后，必须重新拍摄沿线视角并复核', async () => {
+    const { run, store } = fixture();
+    await run(1, proposals);
+    await run(2, select);
+    await run(3, write, check, route, view);
+    assert.equal((await run(4, keep)).summaries[0]?.status, 'reviewed');
+    const reverse = call(
+      'probe',
+      {
+        route: [
+          [1, 2, 0],
+          [0, 2, 0],
+        ],
+      },
+      4,
+    );
+    assert.equal((await run(5, reverse, submit)).submitted, null);
+    await run(6, call('view_building', { views: ['interior'] }));
+    assert.equal((await run(7, submit)).submitted, null);
+    assert.ok((await run(8, keep, submit)).submitted);
+    store.close();
+  });
 });

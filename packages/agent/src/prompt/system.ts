@@ -20,7 +20,9 @@ import { CRAFT_SECTION } from './craft.ts';
 import { CRAFT_SMALL_SECTION } from './craft-small.ts';
 import { CRAFT2_SECTION } from './craft2.ts';
 import { BLUEPRINT_SECTION, DETAIL_SECTION, REFINE_SECTION, SKELETON_SECTION } from './staged.ts';
-import { REFINEMENT_TOOLS, STUDIO_REFINEMENT, STUDIO_WORKFLOW, studioWorld } from './studio.ts';
+import { SCREENED_CONCEPTS, STUDIO_CONCEPTS } from './concepts.ts';
+import { INSPECTION_PROMPT } from './inspection.ts';
+import { REFINEMENT_TOOLS, STUDIO_REFINEMENT, studioWorkflow, studioWorld } from './studio.ts';
 import { V02HINT_SECTION } from './v02hint.ts';
 
 /**
@@ -96,6 +98,7 @@ export interface SystemPromptInput {
   readonly variant?: PromptVariant;
   /** Studio 自由创作已有单独的代码原稿时，先看原稿，只做局部修改。 */
   readonly refineSeed?: boolean;
+  readonly selection?: boolean | 'screen';
   /**
    * 设计权威：缺省 `free`（旧行为）；`fixed` 时在"工作方式"之后追加"已确认方案"约定，
    * 要求按 design.md 施工、不得自行改方案。
@@ -117,6 +120,7 @@ function conventions(
   massingEnabled: boolean,
   designAuthority: DesignAuthority,
   refineSeed: boolean,
+  selection: boolean | 'screen',
 ): string {
   // host 未接线时草模工具不会暴露，窗口列表也不提它们（与 facts.windowNotice 共用同一过滤规则）。
   const windowTools = filterWindowTools(tools, massingEnabled)
@@ -180,7 +184,7 @@ ${
     ? `- submit：当前稿执行成功、核对完整并看过最终版后提交待评审的成品。提交说明如实列出证据和待核实项。
 - read_design：只读的已确认方案，施工计划用 plan 记录。`
     : `- submit：提交。只有当前稿已经 check_code 且执行成功时才会被接受；edit_code 会自动检查，write_code 后需先 check_code；要求先写设计文档的阶段，还没 write_design 时也会被拒绝。接受后本轮排在它后面的工具不再执行，交付的就是这一版。
-- write_design：写入/整体替换本阶段的设计文档，建议包含任务目标、验收标准、必须实现的重点、美术设计（重复规律尽量写成公式放进注释）。
+- write_design：${selection ? '依次登记竞案、决选、看图复核。施工后决选文档锁定，复核单独留痕。' : '写入/整体替换本阶段的设计文档，建议包含任务目标、验收标准、必须实现的重点、美术设计（重复规律尽量写成公式放进注释）。'}
 - read_design：读当前设计文档；还没有时提示先 write_design。`
 }
 ${massingLines}${shapeHint}`
@@ -200,7 +204,7 @@ check_code 执行成功后附带测量。测量只给数字与位置，不判合
 ${refineSeed ? '- 质量事实只提示复查位置。优先核实局部问题，不为消除指标改变原稿风格。' : QUALITY_FACTS_GUIDE}
 
 ## 工作方式
-${refineSeed ? STUDIO_REFINEMENT : designAuthority === 'fixed' ? '先 read_code 检查现有初稿。初稿存在时先 check_code，再逐项完成缺失部分。已通过的骨架、分区和家具不要重写或重排，不要为了重构切换到 write_code。用 edit_code 在“追加建筑细节与场地”注释处追加，分批每次约 15 行。不要在墙内叠加 structure 石基或柱，不把地坪改成整圈台阶。若新改动引起阻断，撤销对应改动再精修。只有空稿才从头 write_code。重视可见的层次和使用体验：点亮入口，以成组立柱和半砖挑檐刻画轮廓，用连续铺地将入口接到平台。按设计落实带树冠的树、花草和小径，避开窗景，杜绝裸露地缝或纯色空地。确认构件、门窗净空和行走路线后，最终稿用 view_building 一次看 iso-se、iso-nw、cutaway、interior 四张图，重点看入口是否清晰、家具是否齐全，最后为 submit 留一轮。' : variant === 'studio' ? STUDIO_WORKFLOW : '先 write_code 搭出整体形体并 check_code，再看图（write_code → check_code → view_building），再逐步细化；修改优先用 edit_code（自动检查），改完直接看 view_building 或用 probe 核对，必要时再 check_code。执行成功并满足题面后调用 submit。'}
+${refineSeed ? STUDIO_REFINEMENT : designAuthority === 'fixed' ? '先 read_code 检查现有初稿。初稿存在时先 check_code，再逐项完成缺失部分。已通过的骨架、分区和家具不要重写或重排，不要为了重构切换到 write_code。用 edit_code 在“追加建筑细节与场地”注释处追加，分批每次约 15 行。不要在墙内叠加 structure 石基或柱，不把地坪改成整圈台阶。若新改动引起阻断，撤销对应改动再精修。只有空稿才从头 write_code。重视可见的层次和使用体验：点亮入口，以成组立柱和半砖挑檐刻画轮廓，用连续铺地将入口接到平台。按设计落实带树冠的树、花草和小径，避开窗景，杜绝裸露地缝或纯色空地。确认构件、门窗净空和行走路线后，最终稿用 view_building 一次看 iso-se、iso-nw、cutaway、interior 四张图，重点看入口是否清晰、家具是否齐全，最后为 submit 留一轮。' : variant === 'studio' ? studioWorkflow(selection ? { concepts: selection === 'screen' ? SCREENED_CONCEPTS : STUDIO_CONCEPTS, inspection: INSPECTION_PROMPT } : undefined) : '先 write_code 搭出整体形体并 check_code，再看图（write_code → check_code → view_building），再逐步细化；修改优先用 edit_code（自动检查），改完直接看 view_building 或用 probe 核对，必要时再 check_code。执行成功并满足题面后调用 submit。'}
 
 ${authority}${extraSection(variant)}## World API 声明（world.d.ts）
 `;
@@ -226,5 +230,6 @@ export function systemPrompt(input: SystemPromptInput): string {
     input.massingEnabled ?? true,
     input.designAuthority ?? 'free',
     input.variant === 'studio' && input.designAuthority !== 'fixed' && input.refineSeed === true,
+    input.selection ?? false,
   )}\`\`\`ts\n${dts}\`\`\`\n`;
 }

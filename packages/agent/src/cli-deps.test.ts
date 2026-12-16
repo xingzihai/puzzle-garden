@@ -281,6 +281,46 @@ describe('restoreReplayInputs（从 run.start 恢复回放输入）', () => {
   };
   const limits = { maxCostCny: 3.5, maxTurns: null, wallMs: 2_400_000, submitWindow: 3 };
 
+  it('旧版 Studio 实体路线保留首段机位，全程版和未要求实体路线的记录不启用兼容分支', () => {
+    const restore = (options: object) =>
+      restoreReplayInputs(
+        [{ type: 'run.start', body: { seed: 1, limits, replayInputs: { variant: 'studio', ...options } } }],
+        readBlob,
+      );
+    assert.equal(restore({ requireRoute: 'built' }).routeView, 'entry');
+    for (const routeView of ['room-v1', 'room-v2', 'room-v3', 'room-v4', 'room-v5']) {
+      assert.equal(restore({ requireRoute: 'built', routeView }).routeView, routeView);
+    }
+    for (const visualProtocol of [
+      'selection-v1',
+      'selection-v2',
+      'selection-v3',
+      'selection-v4',
+      'selection-v5',
+      'selection-v6',
+      'selection-v7',
+      'selection-v8',
+      'selection-v9',
+      'selection-v10',
+      'selection-v11',
+      'selection-v12',
+      'selection-v13',
+      'selection-v14',
+      'selection-v15',
+      'selection-v16',
+      'selection-v17',
+      'selection-v18',
+      'selection-v19',
+      'selection-v20',
+    ]) {
+      assert.equal(restore({ requireRoute: 'built', visualProtocol }).visualProtocol, visualProtocol);
+    }
+    assert.equal(restore({ requireRoute: 'built' }).visualProtocol, undefined);
+    assert.throws(() => restore({ requireRoute: 'built', visualProtocol: 'future' }), /未知的回放竞案版本/u);
+    assert.equal(restore({}).routeView, undefined);
+    assert.throws(() => restore({ requireRoute: 'built', routeView: 'room-next' }), /未知的回放取景版本/);
+  });
+
   it('新记录：解出 variant/model/seed-code/design/build-sheet/designAuthority/requireDesign/images 与 timeout/stopReason', () => {
     const draft = put('export default function build(w: World): void {}\n');
     const design = put('# 设计');

@@ -53,7 +53,7 @@ export interface Options {
   partial?: boolean;
   route?: 'passed' | 'invalid' | 'tampered';
   requireRoute?: boolean | 'built';
-  clearPassage?: boolean | 'v2' | 'v3';
+  clearPassage?: boolean | 'v2' | 'v3' | 'v4';
 }
 
 export function fixture(t: TestContext, options: Options = {}): { dir: string; events: Event[]; save: () => void } {

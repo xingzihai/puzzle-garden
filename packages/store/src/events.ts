@@ -247,6 +247,31 @@ const ReplayInputsBody = z.strictObject({
   initialBuildSheet: Ref.optional(),
   requireDesign: z.boolean().optional(),
   requireRoute: z.union([z.boolean(), z.literal('built')]).optional(),
+  visualProtocol: z
+    .enum([
+      'selection-v1',
+      'selection-v2',
+      'selection-v3',
+      'selection-v4',
+      'selection-v5',
+      'selection-v6',
+      'selection-v7',
+      'selection-v8',
+      'selection-v9',
+      'selection-v10',
+      'selection-v11',
+      'selection-v12',
+      'selection-v13',
+      'selection-v14',
+      'selection-v15',
+      'selection-v16',
+      'selection-v17',
+      'selection-v18',
+      'selection-v19',
+      'selection-v20',
+    ])
+    .optional(),
+  routeView: z.enum(['room-v1', 'room-v2', 'room-v3', 'room-v4', 'room-v5']).optional(),
   gates: Ref.optional(),
   designAuthority: z.enum(['free', 'fixed']).optional(),
   initialImages: z.array(z.strictObject({ name: z.string(), png: Ref })).optional(),
@@ -402,6 +427,7 @@ const CheckResultBody = z.strictObject({
   run: z.nullable(RunSummary),
   archive: z.optional(Ref),
   apiCalls: z.optional(z.record(z.string(), z.int().min(0))),
+  retentionClear: z.boolean().optional(),
 });
 
 const FactsBody = z.strictObject({ text: Ref, measures: Ref });
@@ -414,6 +440,7 @@ const RenderResultBody = z.strictObject({
     z.strictObject({
       view: z.string().min(1),
       png: Ref,
+      lighting: z.enum(['day', 'night']).optional(),
       pixelsPerCell: z.number().min(0),
       frameFill: z.number().min(0).max(1),
     }),

@@ -31,7 +31,7 @@ python3 -I tools/field/game/analyze.py --require-ticks --strict \
 - 立即以及经过 160 个世界刻后逐格读取原稿占用位置，分别记录缺失、种类替换、同种方块属性改变、原版 `canSurvive` 异常。围栏自动连接、叶片距离等属性改变不会直接判失败。流体变为气泡柱属于种类替换。初始异常后自行恢复也保留为待复查，便于区分短暂状态和永久丢失。
 - 正反程各用独立的原版模拟生存玩家，先逐点检查支撑面和站位碰撞，再从首点连续移动。脚本每轴水平速度上限为 0.2 格，升差超过 0.6 格触发原版跳跃，逐帧调用玩家刻更新碰撞与水流。每步最多 60 帧，到达判定要求两水平轴距格心各小于 0.02 格，垂直误差小于 0.001 格，已落地且无碰撞。某步失败后只为继续定位而从目标点恢复，该方向整条路线判失败。
 - 默认在进门时触发原版交互、离门后尝试关闭，`--closed` 可禁用交互作对照。开启 `--ticked` 时每个输入帧实际推进一个世界刻，`--require-ticks` 校验计数。省略 `--ticked` 的快速模式只在同一个世界刻内推进玩家动作。
-- `BLOCKED` 的 `touch` 字段记录失败瞬间与玩家边界框相接的侧面或头顶方块，位置使用原稿坐标。即使目标格是空气，跳跃时也可能碰到上方的悬挂物。该字段只核对失败瞬间的静态碰撞面，`none` 表示该瞬间未检测到贴面，不排除失去落脚点或此前发生过碰撞。
+- `BLOCKED` 的 `touch` 字段记录失败瞬间与玩家边界框相接的侧面或头顶方块，位置使用原稿坐标。跳跃可能先碰头，落地后只剩侧面与台阶相接。若本步有向上速度且更新后头顶贴面，另记首次观测的 `headFrame`（从 1 起）和该帧完整贴面 `headTouch`。这些字段只用于定位，成功条件不变。旧日志及未观测到上升贴面的步骤没有这两个字段。`touch=none` 只表示最终瞬间未检测到贴面，不排除失去落脚点或此前发生过碰撞。
 - 严格判定会拦截两次快照中的缺失、种类替换和不稳定状态，也会拦截缺失的双向路线、站位或移动失败、角色死亡，以及路线脚位原本为空后来进水、进岩浆或出现气泡柱的情况。进水数按经过的站位计，重复经过会重复计数。查看分件明细再判断原因。
 - 这是原版引擎中的程序化复测。模拟玩家未联网，不验证人类操作、客户端画面、鼠标点击视线、长期随机刻、区块重载和所有原始空格。通过不等于美术达标或在任意世界安全。不要把地面和架空两次计成两个独立样本。
 
@@ -56,6 +56,24 @@ python3 -I tools/field/game/batch.py --out "$out/check" --interactions \
 
 离线测试运行 `python3 -B -m unittest discover -s tools/field/game`。测试夹具仅用于验证输入处理和回执一致性。
 
+## 原版光照校准
+
+给批处理加 `--lighting`，会在同一批原稿的地面与架空世界读取原版方块光、天空光和当前格自身的发光强度，均为 0–15 的整数。三者直接来自服务端。天空光表示天空通达程度，未乘入暮色、月相和天气系数。色温、材质、曝光和夜景可读性仍需另看同机位渲染结果。单独运行 `field.py` 时同时启用 `--ticked`，分析日志时加 `--require-lighting`。未开启光照的原有任务仍用原来的时序。
+
+```bash
+out=$(mktemp -d)
+python3 -I tools/field/game/batch.py --out "$out/worlds" --lighting --interactions \
+  "$gallery/A001" "$gallery/A005"
+node tools/field/game/light-compare.ts "$out/worlds" "$out/comparison.json"
+```
+
+脚本若使用 `set -e`，应单独保留批处理返回码。返回 1 时通行、方块或菜单仍有待复查项，但已有完整光照回执时仍可对照。返回 2 或进程中断时缺少完整双世界证据。复核时使用新目录和未用过的输出文件。Node 工具会重读两个世界的日志与每件的原始 PGAR，核对输入包、坐标、采样顺序和摘要。它不会运行建造代码、调用模型或启动游戏服务器。
+
+- **稳定条件**　保留第 0、160 刻的结构清点。照明另从第 140 刻取基线，每 20 刻读同一组静态采样格并输出 `LIGHT_STEP`。至少到第 240 刻，且连续三次两通道都未变、无采样点的方块光低于自身发光强度，才开始行走。到第 1040 刻仍不满足就停止，保留日志。这个条件只说明采样点稳定，不能保证全世界都完成更新。光照模式额外加载建筑边界外 15 格，步行开始时间也可能改变。
+- **静态点**　每件在原稿底层上方一格、外接矩形四边以外 1、6、14 格分别每 8 格取样。沿每条路线均匀选取至多 512 个站位，在名义脚点上方一格向四周各偏移 2 格取样。按原稿格遍历顺序，在第 140 刻检测到的实际发光格中等步长选取至多 256 个，读取本格和六面邻格，跳过低于原稿底层的邻格。重复坐标合并，保留发光格类别。记录 `beforeBlock`、`beforeSky` 和稳定时的读数，`changed` 表示相对基线有变化的点数。环境点含实体和空气，不按亮度筛掉暗点。
+- **实走点**　对每次进入下一步并成功站稳的角色，按引擎报告的脚部与眼部实际坐标向下取整，再换回原稿坐标。每方向至多 2048 个步号，长路线按总步数除以 2048 向上取整作为步距，末步必测。起点传送不算成功到达。采样步若受阻只记 `LIGHT_MISS`。足眼实测与静态点分组，往返重复点保留。同一件在不同摆放、方向、时刻的读数不能视为相互独立的建筑样本。
+- **误差**　原始读数在 `cases/Axxx.json` 的 `ground.result.lighting` 和 `lifted.result.lighting`。对照结果的 `overall` 汇总所有点，`walking` 只统计实走足眼。各通道报告完全匹配数、误差不超过一级的点数、平均绝对误差、最大误差和偏亮偏暗次数。`lit` 和 `litMatched` 单独统计原版方块光大于零的点和其中完全吻合的点。`cases[].worlds[].differences` 逐点保留所有不一致的原始坐标、原稿和游戏方块状态、时刻、三个原版读数及预测值。服务端世界的地形、实际开门、红石更新、流体或丢失方块可能改变光场，需与原稿差异一同排查。
+
 ## 重测承托与通行数据
 
 ```bash
@@ -71,7 +89,7 @@ python3 -I tools/field/compile-support.py "$out/measurements/support-data.tsv" "
 可以把本次日志传给集成测试。它会在独立临时目录重建测量文件，调用同一编译器并核对输出，再分别验证上方条件表和箱盖表发生一个字节变动时会被拒绝。
 
 ```bash
-PG_FIELD_MATRIX_LOG="$out/matrix.log" python3 -B tools/field/game/test_game.py
+PG_FIELD_MATRIX_LOG="$out/matrix.log" python3 -B -m unittest discover -s tools/field/game
 ```
 
 | 文件                 | 列与语义                                                                                                                                  |
@@ -112,8 +130,8 @@ PG_FIELD_MATRIX_LOG="$out/matrix.log" python3 -B tools/field/game/test_game.py
 ## 不依赖游戏的测试
 
 ```bash
-node --test --test-isolation=none tools/field/game/manifest.test.ts
-python3 -B tools/field/game/test_game.py
+node --test --test-isolation=none tools/field/game/manifest.test.ts tools/field/game/light-compare.test.ts
+python3 -B -m unittest discover -s tools/field/game
 ```
 
 未传 `PG_FIELD_MATRIX_LOG` 时会跳过实测数据的编译测试。其余测试只使用本地格式夹具，未运行原版世界或真实模型，不计入生成评测。

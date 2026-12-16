@@ -6,6 +6,7 @@
  */
 
 import type { BlockRegistry, Shape } from '@pg/blocks/registry';
+import { XZ_MIN, XZ_MAX, Y_MAX } from '@pg/core/coord';
 import type { Grid } from '@pg/core/grid';
 
 import { MAX_SAMPLES, packer, samplesOf } from './sample.ts';
@@ -15,7 +16,7 @@ import type { Cell, Sample } from './sample.ts';
 export const MAX_DROP = 3;
 
 type Kind = 'pass' | 'tall' | 'solid' | 'decoration';
-type Passage = boolean | 'v2' | 'v3';
+type Passage = boolean | 'v2' | 'v3' | 'v4' | 'v6';
 
 /** 小摆件实际具有碰撞箱，保守地避开整格，既不穿过，也不把它们当通行楼板。 */
 function occupiesPassage(name: string): boolean {
@@ -112,6 +113,8 @@ type StandingFailure = number | 'below-ground' | 'missing-support' | null;
 interface WalkModel {
   readonly pk: ReturnType<typeof packer>;
   readonly step: ReadonlySet<number>;
+  /** v6 跨格时还要检查低侧上方净空。保留旧规则，不让新路径改变旧运行的回执。 */
+  readonly upperSlabs?: ReadonlySet<number>;
   readonly surface: (cell: Cell) => number;
   readonly blocks: (x: number, y: number, z: number) => boolean;
   readonly standable: (x: number, y: number, z: number) => boolean;
@@ -130,23 +133,28 @@ function walkModel(
   const kind = new Map<number, Kind>();
   const step = new Set<number>();
   const lowerSlabs = new Set<number>();
+  const upperSlabs = clearPassage === 'v6' ? new Set<number>() : undefined;
+  const avoidPickles = clearPassage === true || clearPassage === 'v6';
+  const correctedShapes = avoidPickles || clearPassage === 'v4';
   for (const c of grid.cells()) {
     const info = registry.info(c.state);
     const k = pk.key(c.x, c.y, c.z);
-    const override = clearPassage === true ? collisionOverride(c.state.name) : undefined;
+    const override = correctedShapes ? collisionOverride(c.state.name) : undefined;
     if (override !== undefined) {
       kind.set(k, override);
       continue;
     }
-    if (clearPassage && occupiesPassage(c.state.name)) {
+    // 原版 sea_pickle 虽按植物渲染，玩家脚面会被抬高，不能按平地穿行或支承。
+    if ((clearPassage && occupiesPassage(c.state.name)) || (avoidPickles && c.state.name === 'sea_pickle')) {
       kind.set(k, 'decoration');
       continue;
     }
     const passLight = info.shape === 'light' && info.transparent;
     kind.set(k, PASS_SHAPES.has(info.shape) || passLight ? 'pass' : TALL_SHAPES.has(info.shape) ? 'tall' : 'solid');
-    if ((clearPassage === true || clearPassage === 'v3') && info.shape === 'slab') {
+    if ((correctedShapes || clearPassage === 'v3') && info.shape === 'slab') {
       // 省略 type 时原版默认 bottom。上半砖与双层砖都在整格顶面落脚。
       if ((c.state.props['type'] ?? 'bottom') === 'bottom') lowerSlabs.add(k);
+      if (c.state.props['type'] === 'top') upperSlabs?.add(k);
     } else if (STEP_SHAPES.has(info.shape)) step.add(k);
   }
   const at = (x: number, y: number, z: number): Kind | undefined =>
@@ -161,7 +169,7 @@ function walkModel(
   const floor = (x: number, y: number, z: number): boolean => {
     const below = at(x, y - 1, z);
     // 隐含地面只填空列，不能覆盖 y=0 已存在的非支承方块。
-    return below === 'solid' || (implicitGround && y === 1 && (below === undefined || clearPassage !== true));
+    return below === 'solid' || (implicitGround && y === 1 && (below === undefined || !correctedShapes));
   };
   const failure = (x: number, y: number, z: number): StandingFailure => {
     if (y < 1) return 'below-ground';
@@ -170,7 +178,7 @@ function walkModel(
   const standable = (x: number, y: number, z: number): boolean => failure(x, y, z) === null;
   // 路点沿用整数脚部格。移动限制与落差统计取支承面的真实高度。
   const surface = ({ x, y, z }: Cell): number => (lowerSlabs.has(pk.key(x, y - 1, z)) ? y - 0.5 : y);
-  return { pk, step, surface, blocks, standable, failure };
+  return { pk, step, surface, blocks, standable, failure, ...(upperSlabs ? { upperSlabs } : {}) };
 }
 
 /** 与 standableTester 共享判定，额外区分脚下缺支承、标高过低和挡路的实际方块。 */
@@ -185,7 +193,7 @@ export function standableTester(grid: Grid, registry: BlockRegistry): (cell: Cel
   return (c) => standable(c.x, c.y, c.z);
 }
 
-function walkStep({ pk, step, surface, blocks }: WalkModel) {
+function walkStep({ pk, step, upperSlabs, surface, blocks }: WalkModel) {
   /** 从 a 能否一步走到水平相邻的站立点 b；不能时给出原因。 */
   const move = (a: Cell, b: Cell): { ok: true } | { ok: false; reason: BlockerReason; block?: Cell } => {
     const dy = b.y - a.y;
@@ -194,13 +202,18 @@ function walkStep({ pk, step, surface, blocks }: WalkModel) {
     if (rise > 1) return { ok: false, reason: 'too-high' };
     if (rise < -MAX_DROP) return { ok: false, reason: 'too-far-down' };
     if (dy === 1) {
-      if (rise <= 0.5 || step.has(pk.key(b.x, b.y - 1, b.z))) return { ok: true };
+      // 站在两格净高的低侧时，0.6 格宽的玩家还没离开低侧就要抬脚。
+      // 楼梯、半级台阶也需要容下 1.8 格的身体。半格落脚面可从上半砖下通过。
+      if (upperSlabs) {
+        if (surface(b) < b.y && upperSlabs.has(pk.key(a.x, a.y + 2, a.z))) return { ok: true };
+      } else if (rise <= 0.5 || step.has(pk.key(b.x, b.y - 1, b.z))) return { ok: true };
       return blocks(a.x, a.y + 2, a.z)
         ? { ok: false, reason: 'no-headroom', block: { x: a.x, y: a.y + 2, z: a.z } }
         : { ok: true };
     }
     // 下落时要先走到目标上方，那一列在起点头顶以下都不能挡人。
     for (let y = b.y + 1; y <= a.y + 1; y += 1) {
+      if (upperSlabs && y === a.y + 1 && surface(a) < a.y && upperSlabs.has(pk.key(b.x, y, b.z))) continue;
       if (blocks(b.x, y, b.z)) return { ok: false, reason: 'no-headroom', block: { x: b.x, y, z: b.z } };
     }
     return { ok: true };
@@ -261,24 +274,34 @@ function routeSearch(model: WalkModel, inside: (c: Cell) => boolean) {
   const move = walkStep(model);
   const id = (c: Cell): number => pk.key(c.x, c.y, c.z);
   const valid = (c: Cell): boolean => inside(c) && standable(c.x, c.y, c.z);
-  function* neighbours(current: Cell, seen: { has(key: number): boolean }, reverse = false): Generator<Cell> {
+  function* neighbours(
+    current: Cell,
+    seen: { has(key: number): boolean },
+    reverse = false,
+    test = move,
+  ): Generator<Cell> {
     for (const [dx, dz] of DIRS) {
       for (let dy = 1; dy >= -MAX_DROP; dy--) {
         const next = { x: current.x + dx, y: current.y + (reverse ? -dy : dy), z: current.z + dz };
         if (!inside(next) || seen.has(id(next)) || !standable(next.x, next.y, next.z)) continue;
-        if ((reverse ? move(next, current) : move(current, next)).ok) yield next;
+        if ((reverse ? test(next, current) : test(current, next)).ok) yield next;
       }
     }
   }
 
-  /** 诊断最多探查两端各 16000 个站位，不消耗、更不增加正式证明的搜索额度。 */
-  function explore(seeds: readonly Cell[], reverse: boolean, candidates: readonly Cell[]): Map<number, Visit> {
+  /** 每次诊断搜索最多探查 16000 个站位，不消耗、更不增加正式证明的搜索额度。 */
+  function explore(
+    seeds: readonly Cell[],
+    reverse: boolean,
+    candidates: readonly Cell[],
+    test = move,
+  ): Map<number, Visit> {
     const found = new Map<number, Visit>();
     const pending = new Set(candidates.map(id));
     for (const seed of seeds) found.set(id(seed), { at: seed, steps: 0 });
     for (const current of found.values()) {
       if (pending.delete(id(current.at)) && !pending.size) break;
-      for (const next of neighbours(current.at, found, reverse)) {
+      for (const next of neighbours(current.at, found, reverse, test)) {
         found.set(id(next), { at: next, steps: current.steps + 1, previous: current });
         if (found.size >= 16_000) return found;
       }
@@ -304,6 +327,32 @@ function routeSearch(model: WalkModel, inside: (c: Cell) => boolean) {
     if (!start || !goal) return;
     const from = valid(start) ? start : undefined;
     const to = points.slice(index + 1).find(valid);
+    // 一条窄梯可能多次撞头，致使两端的可达区根本不相邻。只在诊断时
+    // 沿旧净空重放，优先报告该路径首个卡头点。旧路径绝不进入成功回执。
+    const { upperSlabs, ...legacy } = model;
+    if (upperSlabs && from && to === goal) {
+      const reached = explore([from], false, [to], walkStep(legacy)).get(id(to));
+      if (reached) {
+        const path = trace(reached);
+        for (let i = 1; i < path.length; i++) {
+          const a = path[i - 1],
+            b = path[i];
+          if (!a || !b) continue;
+          const clash = move(a, b);
+          if (!clash.ok && clash.reason === 'no-headroom' && clash.block) {
+            const surfaceDelta = model.surface(b) - model.surface(a);
+            return {
+              kind: 'break',
+              from: a,
+              to: b,
+              reason: clash.reason,
+              block: clash.block,
+              ...(surfaceDelta !== b.y - a.y ? { surfaceDelta } : {}),
+            };
+          }
+        }
+      }
+    }
     const requested = from ? goal : start;
     const candidates = valid(requested) ? [] : nearby(requested);
     // 两端都无合法路点时，仅尝试从终点附近最近的可站格反查，仍须走出至少一步。
@@ -416,7 +465,7 @@ export function measureRoute(
   points: readonly Cell[],
   options: {
     readonly builtOnly?: boolean;
-    /** true 使用现行碰撞规则。'v2' 复现避开摆件的旧回执，'v3' 另含下半砖高差校正。 */
+    /** true 保留 v5。v2 避让摆件，v3 校正半砖，v4 校正标牌等形体，v5 另避让海泡菜，v6 查跨级低侧净空。 */
     readonly clearPassage?: Passage;
     /** 仅成功段回调，路径含两端的脚部坐标，段号从 0 开始。 */
     readonly onPath?: (path: readonly Cell[], legIndex: number) => void;
@@ -593,6 +642,11 @@ export function measureReach(grid: Grid, registry: BlockRegistry, options: Reach
   };
 }
 
+/** 正前方视线、偏移射线可能超出可存储范围，即使脚步本身合法。 */
+function viewSample(grid: Grid, x: number, y: number, z: number): string | undefined {
+  return x < XZ_MIN || x > XZ_MAX || z < XZ_MIN || z > XZ_MAX || y > Y_MAX ? undefined : grid.get(x, y, z)?.state.name;
+}
+
 /** 只从已经通过的真实路径选相机，不新增路点。先找正前方两格无遮挡的最早一步。
  * 整条首段受阻时，保留中央视线最长的第一处，回执记下偏移，不能冒充起点。 */
 export function walkingView(
@@ -608,9 +662,322 @@ export function walkingView(
       dz = b.z - a.z;
     if (Math.abs(dx) + Math.abs(dz) !== 1 || b.y - a.y > 1 || a.y - b.y > MAX_DROP) continue;
     let clear = 0;
-    while (clear < 3 && !grid.get(a.x + dx * clear, a.y + 1, a.z + dz * clear)) clear++;
+    while (clear < 3 && !viewSample(grid, a.x + dx * clear, a.y + 1, a.z + dz * clear)) clear++;
     if (!best || clear > best.clear) best = { at: [a.x, a.y, a.z], next: [b.x, b.y, b.z], offset: i, clear };
     if (clear === 3) break;
+  }
+  return best;
+}
+
+/** 与 run.start 的 routeView 一同记录。未标记的历史实体路线使用首段机位。 */
+export const CURRENT_ROOM_VIEW = 'room-v2';
+export type RouteView = 'entry' | 'room-v1' | 'room-v2' | 'room-v3' | 'room-v4' | 'room-v5';
+
+// 近似 4:3 评审镜头的 72° 纵视角。预先枚举每条射线穿越的体素，避免跳过
+// 镜头边缘的贴脸墙。薄块与透明块仍按整格保守估计，不能视作真实像素或碰撞。
+function roomRays(eye: number, rows = 3, columns = 4) {
+  const half = Math.tan(Math.PI / 5);
+  const rays = [];
+  for (let row = -rows; row <= rows; row++) {
+    for (let column = -columns; column <= columns; column++) {
+      const horizontal = (half * 4 * column) / (3 * (columns + 0.5));
+      const vertical = (half * row) / (rows + 0.5);
+      const steps = [];
+      let along = 0,
+        side = 0,
+        up = 1;
+      for (;;) {
+        // 沿相机正向的深度。零斜率永远不会跨过对应的格面。
+        const a = along + 0.5,
+          b = (Math.abs(side) + 0.5) / Math.abs(horizontal),
+          c = vertical === 0 ? Infinity : (up + Number(vertical > 0) - eye) / vertical;
+        const depth = Math.min(a, b, c);
+        // 正平视的九条射线向远墙延伸。高大空间的纵深不能误判为大片空白。
+        if (depth > (row === 0 ? 40 : 14)) break;
+        if (a === depth) along++;
+        if (b === depth) side += Math.sign(horizontal);
+        if (c === depth) up += Math.sign(vertical);
+        steps.push({ along, side, up, depth });
+      }
+      const horizon = Math.abs(row) <= rows / 3;
+      rays.push({ steps, horizon, central: Math.abs(column) <= columns / 2 && horizon });
+    }
+  }
+  return rays;
+}
+
+const standingRays = roomRays(1.6);
+const lowerRays = roomRays(1.1);
+
+// v4 对 25 × 19 个方向取最近的可见格。场景允许开放式操作区，屋顶只作偏好。
+const fullView = roomRays(1.6, 9, 12);
+const slabView = roomRays(1.1, 9, 12);
+const activityBlock =
+  /^(?:barrel|(?:trapped_|ender_)?chest|(?:crafting|cartography|smithing|enchanting|fletching)_table|(?:blast_)?furnace|smoker|lectern|loom|grindstone|stonecutter|brewing_stand|.+_bed|(?:chiseled_)?bookshelf|jukebox|(?:chipped_|damaged_)?anvil|(?:water_|powder_snow_|lava_)?cauldron|composter|(?:soul_)?campfire|bell|beehive|bee_nest|decorated_pot)$/u;
+
+function activityFraming(
+  sample: (along: number, side: number, up: number) => string | undefined,
+  lower: boolean,
+  roof: boolean,
+): number {
+  const areas = new Map<string, number>();
+  // 同一机位的相邻射线会反复穿过近处同一格。最远 40 格，三轴均落在 [-40, 40]。
+  const seen = new Map<number, string | undefined>();
+  let near = 0,
+    blank = 0,
+    dominant = 0,
+    mid = 0;
+  for (const ray of lower ? slabView : fullView) {
+    let hit = false;
+    for (const { along, side, up, depth } of ray.steps) {
+      const key = (along * 81 + side) * 81 + up;
+      if (!seen.has(key)) seen.set(key, sample(along, side, up));
+      const block = seen.get(key);
+      if (!block) continue;
+      hit = true;
+      if (depth < 1.5) near += ray.central ? 3 : 1;
+      else {
+        const area = (areas.get(block) ?? 0) + 1;
+        areas.set(block, area);
+        dominant = Math.max(dominant, area);
+        if (depth <= 8) mid++;
+      }
+      break;
+    }
+    if (!hit) blank += ray.central ? 2 : 1;
+  }
+  // 让两种能辨认的实物比成排同种设施、仅露一角的碎片更有价值。
+  let activity = 0;
+  for (const [name, area] of areas) {
+    if (activityBlock.test(name)) activity += Math.min(32, area * 4);
+  }
+  const openness = Math.min(mid, 250) / 16 - near / 8 - blank / 12;
+  const variety = Math.min(areas.size, 8) * 2 - Math.max(0, dominant - 205) / 6;
+  return Math.min(96, activity) + openness + variety + (roof ? 12 : 0);
+}
+
+// v5 只奖励视线第一次命中的活动线索，玻璃、门栅和栏杆不透视计分。
+// 射线按原版评审相机视场均匀取样。每条射线只贡献一次，避免给栅格小孔后的设施加分。
+const screenBlock = /(?:^iron_bars$|^glass$|_glass$|_pane$|_fence(?:_gate)?$|_wall$|_door$|_trapdoor$|_sign$)/u;
+
+function useFraming(
+  sample: (along: number, side: number, up: number) => string | undefined,
+  lower: boolean,
+  roof: boolean,
+): number {
+  const memo = new Map<number, string | undefined>();
+  const materials = new Map<string, number>();
+  const kinds = new Map<string, number>();
+  let objects = 0;
+  let near = 0,
+    blocked = 0,
+    dominant = 0,
+    central = 0,
+    blank = 0,
+    mid = 0;
+  for (const ray of lower ? slabView : fullView) {
+    let hit = false;
+    for (const { along, side, up, depth } of ray.steps) {
+      const key = (along * 81 + side) * 81 + up;
+      if (!memo.has(key)) memo.set(key, sample(along, side, up));
+      const name = memo.get(key);
+      if (!name) continue;
+      hit = true;
+      const weight = ray.central ? 3 : 1;
+      const activity = activityBlock.test(name);
+      if (
+        depth <= 6 &&
+        (name.startsWith('potted_') || name === 'flower_pot' || name.endsWith('_candle') || name.endsWith('_head'))
+      )
+        objects++;
+      if (depth < 1.5) {
+        near += weight;
+        break;
+      }
+      const area = (materials.get(name) ?? 0) + 1;
+      materials.set(name, area);
+      dominant = Math.max(dominant, area);
+      if (depth <= 8) mid++;
+      if (activity && depth <= 10) {
+        kinds.set(name, (kinds.get(name) ?? 0) + 1);
+        if (ray.central) central++;
+      } else if (depth <= 4.5 && screenBlock.test(name)) blocked += weight;
+      else if (depth <= 2.5 && up >= 0) blocked += weight / 2;
+      break;
+    }
+    if (!hit) blank += ray.central ? 2 : 1;
+  }
+  let activity = 0;
+  for (const n of kinds.values()) if (n >= 3) activity += Math.min(35, 8 + n * 1.8);
+  // 近处大块遮挡优先扣分，避免三种碎片压过唯一清楚的使用面。
+  const penalty = near / 4 + blocked / 3 + blank / 12 + Math.max(0, dominant - 190) / 6;
+  const use = Math.min(activity, 80) + Math.min(central * 2, 32) + Math.min(objects, 26);
+  return use + Math.min(mid, 250) / 14 + Math.min(materials.size, 9) * 2 + (roof ? 10 : 0) - penalty;
+}
+
+function alongRouteView(grid: Grid, path: readonly [number, number, number][]): ReturnType<typeof walkingView> {
+  let best: ReturnType<typeof walkingView>,
+    highest = -Infinity;
+  // 在已实走的同层相邻步上允许回头。offset 始终指向站位，绝不把逆向观察当成返程验证。
+  const count = Math.min(path.length - 1, 192);
+  for (let k = 0; k < count; k++) {
+    const i = Math.floor((k * (path.length - 2)) / Math.max(1, count - 1));
+    const p = path[i],
+      q = path[i + 1];
+    if (!p || !q || p[1] < 1 || p[1] !== q[1] || Math.abs(p[0] - q[0]) + Math.abs(p[2] - q[2]) !== 1) continue;
+    if (!grid.get(p[0], p[1] - 1, p[2]) || !grid.get(q[0], q[1] - 1, q[2])) continue;
+    for (const reverse of [false, true]) {
+      const at = reverse ? q : p,
+        next = reverse ? p : q;
+      const [x, y, z] = at,
+        dx = next[0] - x,
+        dz = next[2] - z;
+      const sample = (a: number, b: number, c: number) =>
+        y + c < 0 ? undefined : viewSample(grid, x + a * dx - b * dz, y + c, z + a * dz + b * dx);
+      if (sample(0, 0, 1) || sample(1, 0, 1)) continue;
+      const foot = sample(1, 0, 0);
+      if (foot && !foot.endsWith('_carpet')) continue;
+      const clear = sample(2, 0, 1) ? 2 : 3;
+      let roof = false;
+      for (let h = 2; h <= 64; h++)
+        if (sample(0, 0, h) && sample(1, 0, h)) {
+          roof = true;
+          break;
+        }
+      const support = grid.get(x, y - 1, z)?.state;
+      const lower = !!support?.name.endsWith('_slab') && (support.props['type'] ?? 'bottom') === 'bottom';
+      const merit = useFraming(sample, lower, roof) - (clear === 2 ? 60 : 0);
+      if (merit > highest) {
+        best = { at, next, offset: reverse ? i + 1 : i, clear };
+        highest = merit;
+      }
+    }
+  }
+  return best;
+}
+
+/** 视窗可读性，只奖励首先可见的使用线索。近处遮挡、迎面大色块和望向空域的视线扣分。 */
+function roomFraming(
+  sample: (along: number, side: number, up: number) => string | undefined,
+  lower: boolean,
+  uses: RegExp,
+): number {
+  const materials = new Map<string, number>();
+  const fixtures = new Set<string>();
+  let visible = 0,
+    horizon = 0,
+    near = 0,
+    dominant = 0,
+    useArea = 0;
+  for (const ray of lower ? lowerRays : standingRays) {
+    for (const { along, side, up, depth } of ray.steps) {
+      const block = sample(along, side, up);
+      if (!block) continue;
+      if (depth < 1.75) {
+        near += ray.central ? 3 : 1;
+        break;
+      }
+      visible++;
+      if (ray.horizon) horizon++;
+      const area = (materials.get(block) ?? 0) + 1;
+      materials.set(block, area);
+      dominant = Math.max(dominant, area);
+      if (uses.test(block)) {
+        fixtures.add(block);
+        useArea++;
+      }
+      break;
+    }
+  }
+  const activity = Math.min(3, fixtures.size) * 14 + Math.min(6, useArea) * 2;
+  const variety = Math.min(8, materials.size) * 2 - Math.max(0, dominant - 25);
+  // 让狭窄但有真实活动线索的房间保有机会。达到约三分之二覆盖后，
+  // 更封闭不再加分，避免把大空间尽端的一扇门选成主视图。
+  return activity + variety + Math.min(42, visible) / 4 + Math.min(18, horizon) - (near * 3) / 5;
+}
+
+/** 只从已验证的相邻脚步中选机位。沿线均匀采样，偏好看得见使用设施的开阔室内。
+ * 室外路线和遮挡严重的路径保留入口机位。观察值只影响镜头，不参与方案评分。 */
+export function interiorWalkingView(
+  grid: Grid,
+  path: readonly [number, number, number][],
+  version: Exclude<RouteView, 'entry'> = CURRENT_ROOM_VIEW,
+): ReturnType<typeof walkingView> {
+  if (version === 'room-v5') return alongRouteView(grid, path);
+  const fallback = walkingView(
+    grid,
+    path.slice(0, 65).map(([x, y, z]) => ({ x, y, z })),
+  );
+  // 等距取相邻步的起点，长路线同样覆盖最后一步，最多核对 384 个视场。
+  const count = Math.min(path.length - 1, 384);
+  const uses =
+    /^(?:barrel|(?:trapped_)?chest|(?:crafting|cartography|smithing|enchanting|fletching)_table|(?:blast_)?furnace|smoker|lectern|loom|grindstone|stonecutter|brewing_stand|.+_bed|(?:chiseled_)?bookshelf|jukebox|anvil|flower_pot|potted_.+)$/u;
+  let best = fallback,
+    highest = version === 'room-v3' || version === 'room-v4' ? -Infinity : -1;
+  for (let k = 0; k < count; k++) {
+    const i = Math.floor((k * (path.length - 2)) / Math.max(1, count - 1));
+    const at = path[i],
+      next = path[i + 1];
+    if (!at || at[1] !== next?.[1] || at[1] < 1) continue;
+    const [x, y, z] = at;
+    const dx = next[0] - x,
+      dz = next[2] - z;
+    if (Math.abs(dx) + Math.abs(dz) !== 1) continue;
+    const sample = (along: number, side: number, up: number) => {
+      const u = x + along * dx - side * dz,
+        v = z + along * dz + side * dx;
+      return viewSample(grid, u, y + up, v);
+    };
+    let depth = 0;
+    while (depth < 8 && !sample(depth, 0, 1)) depth++;
+    // 只允许在已核实可走的下一个脚点铺地毯。门、灯、迎面遮挡仍按原规则排除。
+    const foot = sample(1, 0, 0);
+    if (depth < 3 || (foot && (version === 'room-v1' || !foot.endsWith('_carpet')))) continue;
+    let roof = false;
+    for (let h = 2; h <= 64; h++) {
+      if (sample(0, 0, h) && sample(1, 0, h)) {
+        roof = true;
+        break;
+      }
+    }
+    if (!roof && version !== 'room-v4') continue;
+    if (version === 'room-v3' || version === 'room-v4') {
+      const support = grid.get(x, y - 1, z)?.state;
+      const lower = !!support?.name.endsWith('_slab') && (support.props['type'] ?? 'bottom') === 'bottom';
+      // 与网格渲染一致，普通沿线镜头不显示 y < 0 的地下格。
+      const inFrame = (a: number, b: number, c: number) => (y + c < 0 ? undefined : sample(a, b, c));
+      const merit =
+        version === 'room-v4'
+          ? activityFraming(inFrame, lower, roof)
+          : roomFraming(inFrame, lower, uses) + Math.min(depth, 6) * 2;
+      if (merit > highest) {
+        highest = merit;
+        best = { at, next, offset: i, clear: 3 };
+      }
+      continue;
+    }
+    // 视场内的近景。仅统计射线首次遇到的实物，控制单一材料和成排设施的影响。
+    const fixtures = new Set<string>(),
+      states = new Set<string>();
+    let rays = 0;
+    for (const side of [-3, -2, -1, 0, 1, 2, 3]) {
+      for (const vert of [-1, 0, 1]) {
+        for (let d = 1; d <= 8; d++) {
+          const block = sample(d, Math.round((side * d) / 5), Math.max(0, 1 + Math.round((vert * d) / 4)));
+          if (!block) continue;
+          states.add(block);
+          if (uses.test(block)) fixtures.add(block);
+          rays++;
+          break;
+        }
+      }
+    }
+    const merit =
+      Math.min(3, fixtures.size) * 8 + Math.min(7, states.size) * 2 + Math.min(12, rays) / 3 + Math.min(6, depth);
+    if (merit > highest) {
+      highest = merit;
+      best = { at, next, offset: i, clear: 3 };
+    }
   }
   return best;
 }

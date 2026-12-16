@@ -34,17 +34,24 @@ export function originalBrief(task: string, id: Original): string {
 export function contestBudget(
   cny: number,
   count: 2 | 3,
-): { candidate: number; critic: number; revision: number; total: number } {
-  const cents = Math.round(cny * 100);
+  blind = false,
+): { candidate: number; critic: number; revision: number; total: number; look?: number } {
+  const total = Math.round(cny * 100);
+  const reserve = blind ? (count + 1) * 12 : 0;
+  const cents = total - reserve;
   const basis = count * 185 + 165 + 40;
   if (
     !Number.isFinite(cny) ||
-    Math.abs(cny * 100 - cents) > 1e-7 ||
+    Math.abs(cny * 100 - total) > 1e-7 ||
     cents < count * 110 + 120 + 30 ||
     cents > basis * 1.8
   )
     throw new Error(
-      '总预算需精确到分，范围为 ¥' + String((count * 110 + 150) / 100) + '–' + String((basis * 1.8) / 100) + '。',
+      '总预算需精确到分，范围为 ¥' +
+        String((count * 110 + 150 + reserve) / 100) +
+        '–' +
+        String((basis * 1.8 + reserve) / 100) +
+        '。',
     );
   const critic = Math.max(15, Math.floor((cents * 20) / basis));
   const candidate = Math.floor(((cents - 2 * critic) * 185) / (basis - 40));
@@ -52,6 +59,7 @@ export function contestBudget(
     candidate: candidate / 100,
     critic: critic / 100,
     revision: (cents - 2 * critic - candidate * count) / 100,
-    total: cents / 100,
+    total: total / 100,
+    ...(blind ? { look: 0.12 } : {}),
   };
 }

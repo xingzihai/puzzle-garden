@@ -12,9 +12,10 @@
 import { extractAsBuiltObjects } from '@pg/analysis/as-built';
 import { diagnoseInterfaces, formatInterfaces, interfaceSpecsSchema } from '@pg/analysis/block-interface';
 import type { InterfaceResult, InterfaceSpec } from '@pg/analysis/block-interface';
+import { measureRetention, retentionHint } from '@pg/analysis/retention';
 import { measureFloating } from '@pg/analysis/floating';
 import { measurePlacementRisks, placementHint } from '@pg/analysis/placement';
-import { joineryHints } from '@pg/analysis/joinery';
+import { interactionHints, joineryHints } from '@pg/analysis/joinery';
 import { assemblyGapHint } from '@pg/analysis/assembly-gaps';
 import { elevationToReview, measureElevations, type Elevation } from '@pg/analysis/elevations';
 import { measureQualityFacts } from '@pg/analysis/quality-facts';
@@ -65,6 +66,12 @@ export interface ArchiveFeedback {
 export interface CheckDeps {
   /** 针对 Studio 自由造型的断层定位，只追加可核实的信息。 */
   readonly inspectAssembly?: boolean;
+  readonly requireWallSupport?: boolean;
+  readonly requireRetention?: boolean;
+  readonly strictBell?: boolean;
+  readonly fixtureAudit?: boolean;
+  readonly refill?: boolean;
+  readonly conciseHints?: boolean;
   /** signal 透传给沙箱预检/执行；旧依赖忽略第二参数仍兼容。 */
   readonly prechecker: {
     readonly check: (code: string, options?: PrecheckCallOptions) => Promise<PrecheckResult>;
@@ -136,6 +143,7 @@ export interface CheckResult {
   /** Studio 给下一轮看图的朝向建议。未加入数值硬门槛。 */
   readonly elevation?: Elevation;
   readonly placementWarning?: string;
+  readonly unstableSupport?: string;
   /** 本次 check_code 的墙钟（宿主侧计时，给工具结果事件）。 */
   readonly wallMs: number;
 }
@@ -574,6 +582,37 @@ function formatFurnitureCheck(items: readonly DiffItem[]): string {
   return [header, ...details].join('\n');
 }
 
+// PGAR 已合并同坐标的写入，必须从合成时的源记录核对被空气整组吞掉的设施。
+function fixtureFeedback(report: ChildReport, grid: Grid): { warning?: string; blocker?: string } {
+  if (!report.overlapSummary) return { blocker: '缺少完整合成记录，无法核实功能件保留。' };
+  const masked = report.overlapSummary.maskedFixtures;
+  if (!masked) return {};
+  const counts = new Map<string, number>();
+  for (const cell of grid.cells()) counts.set(cell.state.name, (counts.get(cell.state.name) ?? 0) + 1);
+  const lineOf = (n: number) => (n > 0 ? '第' + String(n) + '行' : '行号未知');
+  const samples = masked.samples.map(
+    ({ block, point, line, carveLine }) =>
+      block +
+      ' ' +
+      JSON.stringify(point) +
+      ' ' +
+      lineOf(line) +
+      ' 被 ' +
+      lineOf(carveLine) +
+      ' 的挖空覆盖，全稿同种剩 ' +
+      String(counts.get(block) ?? 0) +
+      ' 格。',
+  );
+  const warning =
+    '实物保留检查发现 ' +
+    String(masked.cells) +
+    ' 格后写的功能件仍是空气。\n' +
+    samples.join('\n') +
+    '\n保留必要用途，避开挖空范围，或只让回填处最后的 set/box 也显式使用 "opening" 层。先修生成逻辑，再核对通行和使用面。不要删掉功能来过检。';
+  // 同类仍存在时，裁切可能出于设计意图。仅拦截有明确写入且最终连一格都没留下的样本。
+  return masked.samples.some((item) => !counts.has(item.block)) ? { blocker: warning } : { warning };
+}
+
 function successText(
   version: number,
   grid: Grid,
@@ -842,14 +881,57 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
   }
   let elevation: Elevation | undefined;
   let placementWarning: string | undefined;
+  let unstableSupport: string | undefined;
+  if (deps.requireRetention) {
+    const report = measureRetention(grid, deps.strictBell, deps.refill);
+    if (report.count) {
+      unstableSupport = retentionHint(report);
+      provenanceLines = [unstableSupport, ...provenanceLines];
+    }
+  }
+  const cleared = deps.refill ? result.report.overlapSummary?.clearedFixtures : undefined;
+  if (cleared) {
+    const examples = cleared.samples.map(
+      (x) => x.block + ' ' + JSON.stringify(x.point) + ' 写入行 ' + String(x.line) + '，清除行 ' + String(x.carveLine),
+    );
+    provenanceLines = [
+      '同层复查。' +
+        String(cleared.cells) +
+        ' 格 opening 功能件随后被同层空气清除。核对是否有意移除，交付只描述实际留下的物品。若应保留，先完成所有挖空，最后写入回填件。行号 0 表示未知。\n' +
+        examples.join('\n'),
+      ...provenanceLines,
+    ];
+  }
+  if (deps.fixtureAudit) {
+    const feedback = fixtureFeedback(result.report, grid);
+    if (feedback.blocker) {
+      unstableSupport = [feedback.blocker, ...(unstableSupport ? [unstableSupport] : [])].join('\n');
+      provenanceLines = [feedback.blocker, ...provenanceLines];
+    } else if (feedback.warning) provenanceLines = [feedback.warning, ...provenanceLines];
+  }
   if (deps.inspectAssembly) {
     try {
-      const risks = placementHint(measurePlacementRisks(grid));
+      const placement = measurePlacementRisks(grid, {
+        separateDetachedWalls: deps.requireWallSupport === true,
+        checkControls: deps.conciseHints === true,
+      });
+      unstableSupport ??= placementHint(
+        placement.filter(
+          (r) =>
+            r.kind === 'gravity' || r.kind === 'scaffold' || r.kind === 'detachedWall' || r.kind === 'detachedControl',
+        ),
+      );
+      const risks = placementHint(deps.requireRetention ? placement.filter((r) => r.kind !== 'pair') : placement);
+      if (deps.conciseHints && placement.some((r) => r.kind === 'lid'))
+        provenanceLines = [
+          '请在拍照前修正箱盖上方的阻挡格，确认从操作侧能打开。若委托明确要求封闭，请记录未能打开。',
+          ...provenanceLines,
+        ];
       if (risks) placementWarning = risks;
       if (risks) provenanceLines = [...provenanceLines, '空地试放风险，按最终格检查。优先修复。\n' + risks];
       const hint = assemblyGapHint(grid);
       if (hint) provenanceLines = [...provenanceLines, hint];
-      provenanceLines = [...provenanceLines, ...joineryHints(grid)];
+      provenanceLines = [...provenanceLines, ...interactionHints(grid, deps.registry), ...joineryHints(grid)];
     } catch (error) {
       provenanceLines = [...provenanceLines, '上下构件连接检查不可用。' + errorReason(error)];
     }
@@ -860,6 +942,14 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
     }
   }
   throwIfAborted(deps.signal);
+  if (deps.conciseHints && gates?.passed) {
+    gateLines = [
+      ...gateLines.slice(0, 1),
+      unstableSupport
+        ? '当前稿有构件留存风险，先修复并重查，不能提交。'
+        : '骨架达标。仍须复核真实去程、使用位、远景与近景。',
+    ];
+  }
   // 测量 / 门槛异常仍是可审计的执行结果（run / archive / 文本保留），但不能当成功检查通过 submit。
   const status: CheckStatus = measureError !== null ? 'measurement-error' : gateError !== null ? 'gates-error' : 'ok';
   return {
@@ -885,6 +975,7 @@ export async function checkCode(input: CheckInput, deps: CheckDeps): Promise<Che
     ...(conformance === undefined ? {} : { conformance }),
     ...(elevation === undefined ? {} : { elevation }),
     ...(placementWarning ? { placementWarning } : {}),
+    ...(unstableSupport ? { unstableSupport } : {}),
     wallMs: deps.clock() - started,
   };
 }

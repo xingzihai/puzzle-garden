@@ -248,6 +248,9 @@ export interface ReplayRunInputs {
   readonly initialBuildSheet?: string;
   readonly requireDesign?: boolean;
   readonly requireRoute?: boolean | 'built';
+  /** 新运行缺省采用现行版本，旧记录回放时显式指定原版本。 */
+  readonly visualProtocol?: NonNullable<RunnerInput['visualProtocol']>;
+  readonly routeView?: NonNullable<RunnerInput['routeView']>;
   readonly gates?: GateConfig;
   readonly designAuthority?: DesignAuthority;
   readonly initialImages?: readonly { readonly name: string; readonly png: Uint8Array }[];
@@ -404,6 +407,8 @@ export function restoreReplayInputs(
   let initialBuildSheet: string | undefined;
   let requireDesign: boolean | undefined;
   let requireRoute: boolean | 'built' | undefined;
+  let visualProtocol: RunnerInput['visualProtocol'];
+  let routeView: RunnerInput['routeView'];
   let gates: GateConfig | undefined;
   let designAuthority: DesignAuthority | undefined;
   let initialImages: { readonly name: string; readonly png: Uint8Array }[] | undefined;
@@ -437,6 +442,45 @@ export function restoreReplayInputs(
       if (buildSheet !== undefined) initialBuildSheet = buildSheet;
       if (typeof inputs['requireRoute'] === 'boolean' || inputs['requireRoute'] === 'built')
         requireRoute = inputs['requireRoute'];
+      if (requireRoute === 'built') {
+        const protocol = inputs['visualProtocol'];
+        if (
+          protocol !== undefined &&
+          protocol !== 'selection-v1' &&
+          protocol !== 'selection-v2' &&
+          protocol !== 'selection-v3' &&
+          protocol !== 'selection-v4' &&
+          protocol !== 'selection-v5' &&
+          protocol !== 'selection-v6' &&
+          protocol !== 'selection-v7' &&
+          protocol !== 'selection-v8' &&
+          protocol !== 'selection-v9' &&
+          protocol !== 'selection-v10' &&
+          protocol !== 'selection-v11' &&
+          protocol !== 'selection-v12' &&
+          protocol !== 'selection-v13' &&
+          protocol !== 'selection-v14' &&
+          protocol !== 'selection-v15' &&
+          protocol !== 'selection-v16' &&
+          protocol !== 'selection-v17' &&
+          protocol !== 'selection-v18' &&
+          protocol !== 'selection-v19' &&
+          protocol !== 'selection-v20'
+        )
+          throw new Error('未知的回放竞案版本');
+        visualProtocol = protocol;
+        const saved = inputs['routeView'];
+        if (
+          saved !== undefined &&
+          saved !== 'room-v1' &&
+          saved !== 'room-v2' &&
+          saved !== 'room-v3' &&
+          saved !== 'room-v4' &&
+          saved !== 'room-v5'
+        )
+          throw new Error('未知的回放取景版本');
+        routeView = saved ?? 'entry';
+      }
       if (typeof inputs['requireDesign'] === 'boolean') requireDesign = inputs['requireDesign'];
       if (inputs['designAuthority'] === 'free' || inputs['designAuthority'] === 'fixed') {
         designAuthority = inputs['designAuthority'];
@@ -490,6 +534,8 @@ export function restoreReplayInputs(
     ...(initialDesign === undefined ? {} : { initialDesign }),
     ...(initialBuildSheet === undefined ? {} : { initialBuildSheet }),
     ...(requireRoute === undefined ? {} : { requireRoute }),
+    ...(visualProtocol ? { visualProtocol } : {}),
+    ...(routeView ? { routeView } : {}),
     ...(gates === undefined ? {} : { gates }),
     ...(requireDesign === undefined ? {} : { requireDesign }),
     ...(designAuthority === undefined ? {} : { designAuthority }),
@@ -773,6 +819,19 @@ export function buildRunnerInput(
     mode: model.mode,
     variant,
     ...(requireRoute ? { requireRoute } : {}),
+    ...((model.mode === 'live' || restored?.visualProtocol) &&
+    variant === 'studio' &&
+    requireRoute === 'built' &&
+    !draft &&
+    !design &&
+    !restored?.initialBuildSheet &&
+    restored?.designAuthority !== 'fixed'
+      ? {
+          visualProtocol: restored?.visualProtocol ?? ('selection-v20' as const),
+          ...(model.mode === 'live' ? { routeView: 'room-v5' as const } : {}),
+        }
+      : {}),
+    ...(restored?.routeView ? { routeView: restored.routeView } : {}),
     ...(requireDesign ? { requireDesign: true } : {}),
     ...(draft === undefined ? {} : { initialDraft: draft }),
     ...(design === undefined ? {} : { initialDesign: design }),

@@ -1,7 +1,7 @@
 # 第三方声明 / Third-Party Notices
 
 本仓库包含以下第三方软件或数据。各组件仍归其原作者所有，并按其原始许可证提供。
-本文件不修改 `LICENSE`（Apache-2.0）的条款。
+[项目的个人使用许可](LICENSE)不取代第三方条款。关于已按 Apache-2.0 公开的项目历史版本，请参阅[历史授权边界](COMMERCIAL.md#历史授权边界)和[旧版声明](LICENSES/NOTICE-alpha.2.txt)。
 
 ## 运行时依赖（通过 npm 安装，不随源码树直接分发）
 
@@ -59,10 +59,7 @@ relicensing and remain available under those terms. The original MIT license
 text is retained in LICENSE-MIT.
 ```
 
-> 注意：上游把该 MIT 文本放在上游仓库的 `LICENSE-MIT` 里；本仓库只分发
-> `.opencode/skills/graphify/` 与 `.opencode/plugins/graphify.js` 两个文件，没有另行复制那份文本。
-> 若你要再分发这些文件，请同时附带上游 `LICENSE` 与 `LICENSE-MIT`。
-> 本仓库的构建与测试不依赖这两个文件，删除 `.opencode/` 不影响任何门禁。
+Graphify 的上述两个路径沿用上游条款。随仓库保留 [Apache-2.0 全文](LICENSES/Apache-2.0.txt)、[上游早期 MIT 许可](LICENSES/Graphify-MIT.txt)与上方的原始声明。MIT 文本取自 [Graphify 上游](https://github.com/Graphify-Labs/graphify/blob/v8/LICENSE-MIT)。
 
 ## 当前源码树未分发的内容
 

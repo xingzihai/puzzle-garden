@@ -113,6 +113,7 @@ test('独立 JSON 请求逐视角绑定原图、编号及哈希，保留原文�
   assert.deepEqual(parts.shift(), { type: 'text', text: JSON.stringify({ task: input.task }) });
   const reminder = parts.pop();
   assert.ok(reminder?.type === 'text' && reminder.text.includes('winner 必填'));
+  assert.match(reminder.text, /格式如下 \{"winner":/u);
   const log = read(input.out, 'request.json');
   const manifest = JSON.parse(log) as {
     requestSha256: string;

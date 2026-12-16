@@ -400,3 +400,28 @@ it('玩家机位只用于同一稿的 interior，缓存隔离自动室内与不�
     [undefined, walk, { at, next: [-1, 2, 0] }],
   );
 });
+
+it('光照模式与默认渲染分开缓存，回执须逐图匹配', async () => {
+  const cache = mapCache();
+  const base = okResult(['iso-se', 'iso-nw']);
+  const test = depsOf(base, cache.cache);
+  await viewBuilding(input(), test.deps);
+  const bad = await viewBuilding(input({ illumination: true }), test.deps);
+  assert.equal(bad.kind, 'failed');
+  assert.deepEqual(test.calls()[1]?.conditions, ['day', 'night']);
+  const light = depsOf(
+    {
+      ...base,
+      images: [
+        { ...image('iso-se'), lighting: 'day' },
+        { ...image('iso-nw'), lighting: 'night' },
+      ],
+    },
+    cache.cache,
+  );
+  const result = await viewBuilding(input({ illumination: true }), light.deps);
+  assert.ok(result.kind === 'ok');
+  assert.match(result.images[1]?.description ?? '', /夜景/u);
+  await viewBuilding(input({ illumination: true }), light.deps);
+  assert.equal(light.calls().length, 1);
+});

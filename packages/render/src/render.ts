@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { cpus } from 'node:os';
 
+import { buildLightField } from '@pg/blocks/optics';
 import type { BlockRegistry } from '@pg/blocks/registry';
 import { readArchive } from '@pg/core/archive';
 import { CoreError, XZ_MIN, XZ_MAX, Y_MIN, Y_MAX } from '@pg/core/coord';
@@ -27,7 +28,9 @@ import { inferInterior } from './interior.ts';
 import { countFaces, PROTOCOL_VERSION } from './mesh.ts';
 import type { RenderModelPack } from './model-pack.ts';
 import { decodeModelPack } from './model-pack.ts';
-import { buildScene } from './scene-buffer.ts';
+import { buildScene, packSceneLights } from './scene-buffer.ts';
+import { LIGHTING_MODES, type LightingMode } from './exposure.ts';
+export { lightExposure, type LightingMode } from './exposure.ts';
 
 export type { ViewFocus, ViewName } from './camera.ts';
 
@@ -44,6 +47,12 @@ export interface RendererOptions {
 }
 
 export interface RenderRequest {
+  /** 有光场的统一曝光。省略本项和 conditions 时保留原有画面。 */
+  readonly lighting?: LightingMode;
+  /** 按 views 的先后顺序逐帧指定，同一机位可在不同时段复用。与 lighting 互斥。 */
+  readonly conditions?: readonly LightingMode[];
+  /** 同时段关灯对照。只切换自发光及传播项，night 关灯与 blackout 完全等效。 */
+  readonly suppressEmission?: true;
   readonly views: readonly ViewName[];
   readonly width: number;
   readonly height: number;
@@ -56,6 +65,8 @@ export interface RenderRequest {
 }
 
 export interface RenderedView {
+  readonly lighting?: LightingMode;
+  readonly suppressEmission?: true;
   readonly view: ViewName;
   /** 仅 interior 提供。geometry 是推测的围合空间，unavailable 只提供正交参考。 */
   readonly interiorSource?: 'walls' | 'geometry' | 'unavailable' | 'route';
@@ -159,13 +170,20 @@ const framingBoundsSchema = z.object({ min: pointSchema, max: pointSchema }).sup
   }
 });
 
+const lightingSchema = z.enum(LIGHTING_MODES);
 const requestSchema = z
   .object({
     views: z
       .array(viewNameSchema)
       .min(1)
-      .max(VIEW_NAMES.length)
-      .refine((views) => new Set(views).size === views.length, { error: 'views 不能重复' }),
+      .max(VIEW_NAMES.length * LIGHTING_MODES.length),
+    lighting: lightingSchema.optional(),
+    suppressEmission: z.literal(true).optional(),
+    conditions: z
+      .array(lightingSchema)
+      .min(1)
+      .max(VIEW_NAMES.length * LIGHTING_MODES.length)
+      .optional(),
     width: z.number().int().min(256).max(4096),
     height: z.number().int().min(256).max(4096),
     framingBounds: framingBoundsSchema.optional(),
@@ -173,6 +191,19 @@ const requestSchema = z
     walk: z.strictObject({ at: pointSchema, next: pointSchema }).optional(),
   })
   .superRefine((request, ctx) => {
+    const hasLighting = request.conditions !== undefined || request.lighting !== undefined;
+    if (request.suppressEmission && !hasLighting)
+      ctx.addIssue({ code: 'custom', path: ['suppressEmission'], message: '关灯对照必须指定 lighting 或 conditions' });
+    if (
+      request.conditions !== undefined &&
+      (request.lighting !== undefined || request.conditions.length !== request.views.length)
+    )
+      ctx.addIssue({ code: 'custom', path: ['conditions'], message: '逐帧光照必须与视角一一对应且与 lighting 互斥' });
+    if (hasLighting && request.width * request.height * request.views.length > 64 * 1024 * 1024)
+      ctx.addIssue({ code: 'custom', path: ['views'], message: '单批光照预览最多输出 64 Mi 像素' });
+    const pairs = request.views.map((view, i) => view + '/' + (request.conditions?.[i] ?? request.lighting ?? ''));
+    if (new Set(pairs).size !== pairs.length)
+      ctx.addIssue({ code: 'custom', path: ['views'], message: 'views 不能重复相同机位与光照的组合' });
     if (request.walk) {
       const { at, next } = request.walk;
       if (
@@ -368,15 +399,34 @@ export function createRenderer(registry: BlockRegistry, options: RendererOptions
         pose,
       );
     });
+    let lights: Uint8Array | undefined;
+    if (request.conditions !== undefined || request.lighting !== undefined) {
+      // 裁剪只改变可见物。关灯对照和近景仍从未裁剪的同一原稿取光。
+      const field = buildLightField(grid, registry);
+      if (field.status !== 'ok') return { kind: 'unsupported', reason: '无法建立光场，' + field.status };
+      lights = packSceneLights(built.buffer, field);
+      if (!lights) return { kind: 'unsupported', reason: '地面光照纹理超出上限' };
+    }
+    const conditions = request.views.map((_, index) => {
+      const lighting = request.conditions?.[index] ?? request.lighting;
+      return lighting === undefined
+        ? {}
+        : { lighting, ...(request.suppressEmission ? { suppressEmission: true as const } : {}) };
+    });
     host.setModelPack(pack?.bytes);
     let views: Awaited<ReturnType<BrowserHost['renderViews']>>;
     try {
       views = await host.renderViews(
         built.buffer,
-        frames.map((frame, index) => ({ view: request.views[index] ?? 'south', camera: frame.camera })),
+        frames.map((frame, index) => ({
+          view: request.views[index] ?? 'south',
+          camera: frame.camera,
+          ...conditions[index],
+        })),
         request.width,
         request.height,
         deadline,
+        lights,
       );
     } catch (error) {
       return failureResult(
@@ -398,6 +448,7 @@ export function createRenderer(registry: BlockRegistry, options: RendererOptions
       images = frames.map((frame, index) => {
         const png = decodePng(views.dataUrls[index] ?? '');
         return {
+          ...conditions[index],
           view: request.views[index] ?? 'south',
           ...(request.views[index] === 'interior' ? { interiorSource } : {}),
           png,

@@ -1,6 +1,8 @@
 /** 可离线打开的评选记录。所有外部文本都只进 HTML 文本节点，脚本不接收模型 JSON。 */
 import { createHash } from 'node:crypto';
 
+import type { Impression } from './studio-impression.ts';
+
 interface Entry {
   id: string;
   parent: string | null;
@@ -9,6 +11,7 @@ interface Entry {
   eligible: boolean;
   issues: readonly string[];
   hash: string | null;
+  impression?: Impression;
 }
 interface Review {
   id: string;
@@ -31,6 +34,7 @@ export interface ContestPageData {
   reason: string;
   costCny: number;
   budgetCny: number;
+  extraCny?: number;
   entries: readonly Entry[];
   rounds: readonly Round[];
 }
@@ -86,6 +90,35 @@ function entryCard(e: Entry, selected?: Entry): string {
     ${proof}<div class="links">${links(e)}</div></article>`;
 }
 
+function impressions(entries: readonly Entry[]): string {
+  if (!entries.some((e) => e.impression)) return '';
+  const cards = entries.map((entry) => {
+    const title = `<h3>${nameOf(entry)}</h3>`;
+    const item = entry.impression;
+    if (!item)
+      return `<article>${title}<p class="notice">未记录八图第一印象。<a href="#entry-${entry.id}">查看提交记录</a></p></article>`;
+    const confidence =
+      Number.isInteger(item.confidence) && item.confidence >= 0 && item.confidence <= 4
+        ? String(item.confidence) + ' / 4'
+        : '未记录';
+    const details = [
+      ['外形联想', item.identity],
+      ['入口判断', item.entrance],
+      ['使用者与活动', item.inhabitant],
+      ['玩家视角的故事线索', item.story],
+      ['容易误读之处', item.weakness],
+    ] as const;
+    return `<article class="review">
+      <div class="row">${title}<span class="meta">${fee(item.costCny)}</span></div>
+      <p>辨认信心 ${confidence}</p>
+      <dl>${details.map(([label, text]) => `<dt>${label}</dt><dd>${text.trim() ? esc(text) : '未记录'}</dd>`).join('')}</dl>
+    </article>`;
+  });
+  return `<section id="impressions"><h2>八图第一印象</h2>
+    <p class="notice">同一 DeepSeek 模型为每稿另开新会话，只看八张图，未提供原题。这里保留模型的误读和疑点，非独立玩家盲评。辨认信心仅表示模型有多大把握认出建筑，不计入评审得分。</p>
+    <div class="cards">${cards.join('')}</div></section>`;
+}
+
 function pitch(r: Review, winner: string, head: string): string {
   const valid = r.scores.length === 5 && Array.from(r.scores).every((n) => Number.isInteger(n) && n >= 0 && n <= 4);
   const total = valid ? String(r.scores.reduce((a, b) => a + b, 0)) + '<small> / 20</small>' : '评分不完整';
@@ -116,7 +149,7 @@ function ballot(round: Round, index: number, entries: readonly Entry[]): string 
     return item ? nameOf(item) : esc(id);
   };
   const revision = round.reviews.some((r) => entries.some((e) => e.id === r.id && e.parent !== null));
-  return `<section class="round"><div class="row"><h3>第 ${String(index + 1)} 轮 · ${revision ? '精修复评' : '独立盲评'}</h3><span class="meta">评审费用 ${fee(round.costCny)}</span></div>
+  return `<section class="round"><div class="row"><h3>第 ${String(index + 1)} 轮 · ${revision ? '精修复评' : '匿名对照'}</h3><span class="meta">评审费用 ${fee(round.costCny)}</span></div>
   <p class="why"><b>推荐${label(round.winner)}</b>&emsp;${esc(round.why)}</p>
   <div class="cards">${round.reviews.map((r) => pitch(r, round.winner, label(r.id))).join('')}</div></section>`;
 }
@@ -173,8 +206,14 @@ function comparison(entries: readonly Entry[], selected?: Entry): string {
 function spend(data: ContestPageData, selected?: Entry): string {
   const rows = [
     ...data.entries.map((e) => ({ label: nameOf(e), value: e.costCny })),
+    ...data.entries.flatMap((e) =>
+      e.impression ? [{ label: nameOf(e) + ' · 八图第一印象', value: e.impression.costCny }] : [],
+    ),
     ...data.rounds.map((r, i) => ({ label: '第 ' + String(i + 1) + ' 轮评审', value: r.costCny })),
   ];
+  if (data.extraCny !== undefined && data.extraCny !== 0) {
+    rows.push({ label: '中断请求费用或预留', value: data.extraCny });
+  }
   const subtotal = rows.reduce((n, r) => n + r.value, 0);
   const unmatched =
     !validCost(data.costCny) || rows.some((r) => !validCost(r.value)) || Math.abs(data.costCny - subtotal) > 0.00005;
@@ -228,9 +267,10 @@ ${selected ? '<div class="links">' + links(selected) + '</div>' : ''}
 ${spend(data, selected)}</aside></section>
 ${comparison(entries, selected)}
 ${data.rounds.some((r) => r.focus) ? '<section><h2>局部变化</h2><p class="notice">同一位置剖开对照。部分动态方块可能只显示支架。</p><div class="pair closeup"><a href="focus/before.png">原稿<img alt="精修前局部" src="focus/before.png"></a><a href="focus/after.png">精修稿<img alt="精修后局部" src="focus/after.png"></a></div></section>' : ''}
+${impressions(entries)}
 <section id="jury">
 <h2>评审依据</h2>
-<p class="notice">盲评意见来自模型。每项 0–4 分，合计 20 分。模型推荐仅作参考，最终采用结果见页首。存档渲染无法替代真人试玩与游戏内验证。</p>
+<p class="notice">对照评委知道原题，评语来自模型。每项 0–4 分，合计 20 分。模型推荐仅作参考，最终采用结果见页首。存档渲染无法替代真人试玩与游戏内验证。</p>
 ${data.rounds.map((round, i) => ballot(round, i, entries)).join('') || '<p>暂无有效评审记录。</p>'}
 </section>
 <section id="archive">

@@ -6,7 +6,14 @@ import { loadRegistry } from '@pg/blocks/load';
 import { parseState } from '@pg/core/block-state';
 import { createGrid } from '@pg/core/grid';
 
-import { studioCritique, studioRepairs, STUDIO_WORKFLOW } from './studio.ts';
+import {
+  placementReview,
+  studioCritique,
+  studioRepairs,
+  visualPredictions,
+  STUDIO_REFINEMENT,
+  STUDIO_WORKFLOW,
+} from './studio.ts';
 
 it('开放任务从自主设计开始，复审提示定位最终方块，测量缺失仍可看图', () => {
   assert.match(STUDIO_WORKFLOW, /write_design/);
@@ -44,4 +51,35 @@ it('立面复核区分本轮实图与建议机位，提示重复位置和范围'
   const advice = studioCritique(undefined, undefined, east);
   assert.match(advice, /重点复核 east/u);
   assert.match(advice, /进深/u);
+});
+
+it('自主设计与精修都复核视角证据，避免给小建筑预设商铺用途', () => {
+  for (const workflow of [STUDIO_WORKFLOW, STUDIO_REFINEMENT]) {
+    assert.doesNotMatch(workflow, /两条街|商品|陈列为街面主角/u);
+    assert.match(workflow, /若收到独立第一印象.*支持和反驳/u);
+    assert.match(workflow, /最弱立面.*负空间.*真实动线看 interior.*同一角度/u);
+  }
+});
+
+it('复审区分外观推测与沿线视角，避免用入口画面断言室内空缺', () => {
+  const outside = studioCritique(undefined, undefined, undefined, ['iso-nw']);
+  assert.match(outside, /主入口.*确认完整路线再看 interior/u);
+  assert.doesNotMatch(outside, /实际站位/u);
+  const inside = studioCritique(undefined, undefined, undefined, ['iso-se', 'interior']);
+  assert.match(inside, /实际站位.*实物.*只看到入口/u);
+  assert.doesNotMatch(inside, /确认完整路线再看 interior/u);
+});
+
+it('建造前的视觉预测只摘指定三行，限制长度并保留自由设计兼容', () => {
+  assert.equal(visualPredictions('自由写作'), '');
+  const design = '## 【远认】甲\n【远认】后写\n**【近读】**乙\r\n【误认】' + '丙'.repeat(1024) + '\n其他';
+  assert.deepEqual(JSON.parse(visualPredictions(design)), ['【远认】甲', '【近读】乙', '【误认】' + '丙'.repeat(90)]);
+});
+
+it('动线完成也保留试放风险，窗口不足时不再建议失去终稿回执的改动', () => {
+  assert.equal(placementReview(undefined, null), '');
+  assert.match(placementReview('缺少配对', 3), /edit_code.*重测.*\n缺少配对/u);
+  const late = placementReview('缺少配对', 2);
+  assert.match(late, /提交时写明.*\n缺少配对/u);
+  assert.doesNotMatch(late, /edit_code/u);
 });

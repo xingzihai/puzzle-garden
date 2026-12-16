@@ -1,0 +1,6 @@
+{
+  "extent": { "maxX": 168, "maxZ": 136, "maxHeight": 104, "minBodySpan": 120, "minBodyHeight": 38 },
+  "maxBlocks": 148000,
+  "lanternSupport": true,
+  "potSupport": true
+}

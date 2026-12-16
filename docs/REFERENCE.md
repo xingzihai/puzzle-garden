@@ -172,7 +172,7 @@ tools/                     CLI、生成器、检查、fixture
 
 ## 8. 许可证与声明
 
-- 代码：Apache-2.0（`LICENSE`）。
+- [拼图花园个人使用许可 1.0](../LICENSE)仅对自然人私人非商业使用免费。[商业授权指南](../COMMERCIAL.md)说明商业使用、机构使用、生成成果和此前 Apache-2.0 授权的边界。
 - 版权与第三方：`NOTICE`、`THIRD_PARTY_NOTICES.md`。
 - Minecraft 是 Mojang Synergies AB 的商标；本项目非官方产品，无隶属或背书。
 - DeepSeek 是杭州深度求索人工智能基础技术研究有限公司的商标；本项目无隶属或背书。

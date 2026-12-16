@@ -141,6 +141,10 @@ describe('工具参数 schema', () => {
     const focus = { min: [-4, 0, 3], max: [1, 2048, 4] };
     assert.equal(ViewBuildingArgs.safeParse({ focus }).success, true);
     assert.equal(ViewBuildingArgs.safeParse({ focus, views: ['east', 'top', 'iso-nw'] }).success, true);
+    assert.equal(
+      ViewBuildingArgs.safeParse({ focus: { min: [-4, -5, 3], max: [1, 0, 4] }, views: ['top'] }).success,
+      true,
+    );
     for (const view of ['interior', 'cutaway'])
       assert.equal(ViewBuildingArgs.safeParse({ focus, views: ['top', view] }).success, false);
     for (const bad of [
@@ -150,7 +154,7 @@ describe('工具参数 schema', () => {
       { ...focus, min: [2, 0, 3] },
       { ...focus, min: [-1.5, 0, 3] },
       { ...focus, min: [-65535, 0, 3] },
-      { ...focus, min: [-4, -1, 3] },
+      { ...focus, min: [-4, -2049, 3] },
       { ...focus, extra: true },
     ])
       assert.equal(ViewBuildingArgs.safeParse({ focus: bad }).success, false);

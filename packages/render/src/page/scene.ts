@@ -7,7 +7,8 @@
 
 import * as THREE from 'three';
 
-import { meshScene, PAINT, parseScene, SURFACE } from '../mesh.ts';
+import { sceneLighting, type SceneLighting } from './lighting.ts';
+import { LIGHT_STRIDE, meshScene, PAINT, parseScene, SURFACE } from '../mesh.ts';
 import type { FaceGroup, MeshModelPack } from '../mesh.ts';
 
 const BACKGROUND = 0xeeeae2;
@@ -20,6 +21,7 @@ const TEXTURED_TRANSPARENT_OPACITY = 0.92;
 export interface BuiltScene {
   readonly scene: THREE.Scene;
   readonly faceCount: number;
+  readonly illuminate?: SceneLighting['set'];
 }
 
 function byteColor(hex: number): THREE.Color {
@@ -42,12 +44,13 @@ function geometryOf(group: FaceGroup): THREE.BufferGeometry {
   geometry.setAttribute('position', new THREE.BufferAttribute(group.positions, 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(group.colors, 3, true));
   geometry.setAttribute('uv', new THREE.BufferAttribute(group.uvs, 2));
+  if (group.light) geometry.setAttribute('pgLight', new THREE.BufferAttribute(group.light, 3, true));
   geometry.setIndex(new THREE.BufferAttribute(group.indices, 1));
   return geometry;
 }
 
 /** 无外部资源时用世界坐标绘制接缝、木纹与书脊。按像素足迹淡出细纹，避免远景闪烁。 */
-function addSurfaceDetail(material: THREE.MeshLambertMaterial): void {
+function addSurfaceDetail(material: THREE.MeshLambertMaterial, field: boolean): void {
   material.onBeforeCompile = (shader) => {
     const varyings = 'varying vec3 pgPoint;\nvarying vec3 pgNormal;\nvarying vec2 pgSurface;\n';
     shader.vertexShader =
@@ -111,7 +114,7 @@ function addSurfaceDetail(material: THREE.MeshLambertMaterial): void {
           factor+=pick*0.47-0.25*pgSeam(book,aa*vec2(8.0,2.0));
           if (abs(fract(book.y)-0.33)<0.055) diffuseColor.rgb=vec3(0.82,0.66,0.35);
         }
-      } else if (kind==${String(SURFACE.light)}) {
+      } else if (${field ? 'false' : 'true'} && kind==${String(SURFACE.light)}) {
         diffuseColor.rgb *= 0.46;
         totalEmissiveRadiance += vec3(0.85,0.60,0.24);
       } else if (kind==${String(SURFACE.foliage)}) {
@@ -124,29 +127,40 @@ function addSurfaceDetail(material: THREE.MeshLambertMaterial): void {
   };
 }
 
-function addGround(scene: THREE.Scene, minX: number, minZ: number, sx: number, sz: number): void {
+function addGround(
+  scene: THREE.Scene,
+  minX: number,
+  minY: number,
+  minZ: number,
+  sx: number,
+  sz: number,
+  lighting?: SceneLighting,
+): void {
   const width = 6 * Math.max(sx, sz) + 24;
   const depth = width;
   const geometry = new THREE.PlaneGeometry(width, depth);
   const material = new THREE.MeshLambertMaterial({ color: byteColor(GROUND_COLOR) });
+  lighting?.add(material, true);
   const mesh = new THREE.Mesh(geometry, material);
   mesh.receiveShadow = true;
   mesh.rotation.x = -Math.PI / 2;
-  mesh.position.set(minX + sx / 2, 0.99, minZ + sz / 2);
+  // 负坐标来自显式地下剖面。投影面必须降到最低格以下，否则会遮住坑内实物。
+  mesh.position.set(minX + sx / 2, minY < 0 ? minY - 0.01 : 0.99, minZ + sz / 2);
   scene.add(mesh);
 }
 
 /** 从紧凑格表建立完整场景：背景、地面、不透明网格（含描边）、半透明网格。 */
-export function buildSceneFromBuffer(buffer: Uint8Array, pack?: MeshModelPack): BuiltScene {
+export function buildSceneFromBuffer(buffer: Uint8Array, pack?: MeshModelPack, lights?: Uint8Array): BuiltScene {
   const parsed = parseScene(buffer);
-  const mesh = meshScene(parsed, pack);
+  const mesh = meshScene(parsed, pack, lights?.subarray(0, parsed.cellCount * LIGHT_STRIDE));
   const scene = new THREE.Scene();
   scene.background = byteColor(BACKGROUND);
-  addGround(scene, parsed.origin[0], parsed.origin[2], parsed.size[0], parsed.size[2]);
+  const sun = new THREE.DirectionalLight(0xfff3df, Math.PI * 0.36);
+  const lighting = lights ? sceneLighting(scene, sun, parsed, lights) : undefined;
+  addGround(scene, parsed.origin[0], parsed.origin[1], parsed.origin[2], parsed.size[0], parsed.size[2], lighting);
   const [w, h, d] = parsed.size;
   const [x, y, z] = parsed.origin;
   const radius = 0.56 * Math.hypot(w, h, d) + 2;
-  const sun = new THREE.DirectionalLight(0xfff3df, Math.PI * 0.36);
   sun.target.position.set(x + w / 2, y + h / 2, z + d / 2);
   sun.position.copy(sun.target.position).addScaledVector(new THREE.Vector3(-0.55, 1, 0.45), radius * 2);
   Object.assign(sun.shadow.camera, {
@@ -164,17 +178,18 @@ export function buildSceneFromBuffer(buffer: Uint8Array, pack?: MeshModelPack): 
   sun.castShadow = true;
   scene.add(sun, sun.target, new THREE.AmbientLight(0xf6f8ff, Math.PI * 0.93));
   // 只给存档中真正存在的灯加暖光，限制光源数以控制软件渲染成本。
-  let lights = 0;
-  for (const cell of parsed.cells) {
-    const entry = parsed.palette[cell.palette];
-    if (entry?.surface !== SURFACE.light) continue;
-    // 近处木梁距离灯芯仅约半格，控制高光，同时保留桌面暖色渐变。
-    const lamp = new THREE.PointLight(0xffc27a, 7, 6, 1.5);
-    const center = entry.paint === PAINT.lantern ? (entry.params[0] === 1 ? 7.5 : 4.5) / 16 : 0.4;
-    lamp.position.set(x + cell.dx + 0.5, y + cell.dy + center, z + cell.dz + 0.5);
-    scene.add(lamp);
-    if (++lights >= 6) break;
-  }
+  let count = 0;
+  if (!lighting)
+    for (const cell of parsed.cells) {
+      const entry = parsed.palette[cell.palette];
+      if (entry?.surface !== SURFACE.light) continue;
+      // 近处木梁距离灯芯仅约半格，控制高光，同时保留桌面暖色渐变。
+      const lamp = new THREE.PointLight(0xffc27a, 7, 6, 1.5);
+      const center = entry.paint === PAINT.lantern ? (entry.params[0] === 1 ? 7.5 : 4.5) / 16 : 0.4;
+      lamp.position.set(x + cell.dx + 0.5, y + cell.dy + center, z + cell.dz + 0.5);
+      scene.add(lamp);
+      if (++count >= 6) break;
+    }
   const texture = pack === undefined ? undefined : packTexture(pack);
 
   if (mesh.opaque.indices.length > 0) {
@@ -185,7 +200,8 @@ export function buildSceneFromBuffer(buffer: Uint8Array, pack?: MeshModelPack): 
       side: THREE.DoubleSide,
       ...(texture === undefined ? {} : { map: texture, alphaTest: 0.01 }),
     });
-    if (texture === undefined) addSurfaceDetail(material);
+    if (texture === undefined) addSurfaceDetail(material, !!lighting);
+    lighting?.add(material);
     const solid = new THREE.Mesh(geometry, material);
     solid.castShadow = true;
     solid.receiveShadow = true;
@@ -208,9 +224,10 @@ export function buildSceneFromBuffer(buffer: Uint8Array, pack?: MeshModelPack): 
       depthWrite: false,
       ...(texture === undefined ? {} : { map: texture, alphaTest: 0.01 }),
     });
+    lighting?.add(material);
     const translucent = new THREE.Mesh(geometry, material);
     translucent.renderOrder = 1;
     scene.add(translucent);
   }
-  return { scene, faceCount: mesh.faces };
+  return { scene, faceCount: mesh.faces, ...(lighting ? { illuminate: lighting.set } : {}) };
 }

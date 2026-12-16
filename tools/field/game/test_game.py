@@ -149,12 +149,19 @@ class Reports(unittest.TestCase):
 
     def test_contact_keeps_the_full_block_state(self):
         touch = 'side@4,5,8:minecraft:lantern[hanging=true,waterlogged=false]'
+        head = 'head@3,7,8:minecraft:stone_slab[type=bottom,waterlogged=false]|' + touch
         text = self.sample().replace('blocked=0', 'blocked=1', 1).replace(
-            'WALK ', 'BLOCKED pg_001122334455 dir=0 step=1 touch=' + touch + '\nWALK ', 1)
+            'WALK ', 'BLOCKED pg_001122334455 dir=0 step=1 touch=' + touch +
+            ' headFrame=1 headTouch=' + head + '\nWALK ', 1)
         with TemporaryDirectory() as workspace:
             log = Path(workspace) / 'test.log'
             log.write_text(text)
-            self.assertEqual(read(log)[0]['blocked'][0]['touch'], touch)
+            event = read(log)[0]['blocked'][0]
+            self.assertEqual(event['touch'], touch)
+            self.assertEqual(event['headFrame'], 1)
+            self.assertEqual(event['headTouch'], head)
+            log.write_text(text.replace(' headFrame=1 headTouch=' + head, ''))
+            self.assertNotIn('headFrame', read(log)[0]['blocked'][0])
 
     def test_flooding_requires_review_even_when_passable(self):
         report = self.parse(self.sample().replace('blocked=0', 'blocked=0 flooded=3', 1))

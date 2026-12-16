@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalJson } from '@pg/store/canonical-json';
 
-import { joineryHints } from '@pg/analysis/joinery';
+import { interactionHints, joineryHints } from '@pg/analysis/joinery';
 import { loadRegistry } from '@pg/blocks/load';
 import { readArchive } from '@pg/core/archive';
 import { formatState } from '@pg/core/block-state';
@@ -156,6 +156,7 @@ export async function inspectEntry(
       ...structure.placement.map(
         (r) => r.kind + ' 风险 ' + String(r.count) + ' 处 ' + r.examples.slice(0, 3).join('，'),
       ),
+      ...interactionHints(grid, registry),
       ...joineryHints(grid),
       ...(route?.risks ?? []),
     ];

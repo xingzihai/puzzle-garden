@@ -63,6 +63,19 @@ export interface OverlapSummary {
   readonly lostDecor: number;
   readonly groups: readonly OverlapGroup[];
   readonly groupsOmitted: number;
+  /** 合成时仍被更早的 opening 空气遮掉的手写设施。按坐标计，旧版 lostDecor 独立统计。 */
+  readonly maskedFixtures?: FixtureReport;
+  /** 同层手写设施随后被 opening 空气清掉，末态仍为空气。可能是主动移除，仅供复查。 */
+  readonly clearedFixtures?: FixtureReport;
+}
+interface FixtureReport {
+  readonly cells: number;
+  readonly samples: readonly {
+    readonly block: string;
+    readonly point: readonly [number, number, number];
+    readonly line: number;
+    readonly carveLine: number;
+  }[];
 }
 export interface Composition {
   readonly grid: Grid;
@@ -80,7 +93,108 @@ export type CommitContext = Omit<ConflictContext, 'api' | 'roofTops'> & {
 interface IndexedCell extends Cell {
   readonly api: string;
   readonly role: WriteRole;
+  /** 仅在同层设施被清空的格上分配。指向已被覆盖的实体，重复空气复用记录，不形成历史链。 */
+  cleared?: MaskedSample;
   readonly writeLayer: WriteLayer;
+}
+
+const workstations = new Set([
+  'crafting_table',
+  'smithing_table',
+  'cartography_table',
+  'fletching_table',
+  'enchanting_table',
+  'anvil',
+  'chipped_anvil',
+  'damaged_anvil',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+  'stonecutter',
+  'grindstone',
+  'loom',
+  'brewing_stand',
+  'lectern',
+  'composter',
+  'cauldron',
+]);
+const fixtures = new Set([
+  'barrel',
+  'chest',
+  'trapped_chest',
+  'ender_chest',
+  'shulker_box',
+  'hopper',
+  'dispenser',
+  'dropper',
+  'chiseled_bookshelf',
+  'bookshelf',
+  'bell',
+  'note_block',
+  'jukebox',
+  'cake',
+  'candle_cake',
+  'campfire',
+  'soul_campfire',
+  'flower_pot',
+  'decorated_pot',
+  'beehive',
+  'bee_nest',
+]);
+const lights = new Set([
+  'lantern',
+  'soul_lantern',
+  'sea_lantern',
+  'candle',
+  'torch',
+  'wall_torch',
+  'soul_torch',
+  'soul_wall_torch',
+  'redstone_torch',
+  'redstone_wall_torch',
+  'redstone_lamp',
+  'end_rod',
+  'glowstone',
+  'shroomlight',
+  'jack_o_lantern',
+  'beacon',
+  'light',
+]);
+
+// 仅按注册表中的方块 ID 归类。结构层先于装饰层合成，同坐标只报告一个实际样例。
+function fixturePriority(name: string): number {
+  if (name.endsWith('_bed') || name.endsWith('_door')) return 1;
+  if (workstations.has(name) || name.endsWith('_cauldron')) return 2;
+  if (
+    fixtures.has(name) ||
+    name.endsWith('_shulker_box') ||
+    name.endsWith('_candle_cake') ||
+    name.startsWith('potted_')
+  )
+    return 3;
+  if (lights.has(name) || name.endsWith('_candle') || name.endsWith('_froglight')) return 4;
+  return 0;
+}
+
+function maskedPriority(winner: IndexedCell, cell: IndexedCell): number {
+  if (cell.call <= winner.call || (cell.api !== 'set' && cell.api !== 'box')) return 0;
+  return fixturePriority(cell.state.name);
+}
+
+interface MaskedSample {
+  readonly priority: number;
+  readonly cell: IndexedCell;
+  readonly carveCall: number;
+}
+
+function compareMasked(a: MaskedSample, b: MaskedSample): number {
+  return (
+    a.priority - b.priority ||
+    (a.cell.state.name < b.cell.state.name ? -1 : a.cell.state.name > b.cell.state.name ? 1 : 0) ||
+    a.cell.y - b.cell.y ||
+    a.cell.z - b.cell.z ||
+    a.cell.x - b.cell.x
+  );
 }
 interface CallMeta {
   readonly roofTops?: readonly RoofTop[];
@@ -347,17 +461,26 @@ export class Writer {
         if (resolved === undefined) throw new Error(`写入的部件序号 ${String(w.part)} 不在本次调用的 parts 列表内`);
         part = resolved;
       }
-      layer.set(id, {
+      const air = isAir(w.state);
+      const current: IndexedCell = {
         x: w.x,
         y: w.y,
         z: w.z,
         state: w.state,
         call,
-        part: isAir(w.state) ? 0 : part,
+        part: air ? 0 : part,
         api,
         role,
         writeLayer: w.writeLayer,
-      });
+      };
+      if (air && w.writeLayer === 'opening' && previous) {
+        if (previous.cleared) current.cleared = previous.cleared;
+        else if (previous.call < call && (previous.api === 'set' || previous.api === 'box')) {
+          const priority = fixturePriority(previous.state.name);
+          if (priority) current.cleared = { priority, cell: previous, carveCall: call };
+        }
+      }
+      layer.set(id, current);
     }
     return call;
   }
@@ -430,10 +553,24 @@ export class Writer {
     const overlaps = new Map(this.#overlaps);
     const winners = new Map<string, IndexedCell>();
     const groups = new Map<string, OverlapGroup>();
-    const source = (cell: IndexedCell): OverlapSource => {
+    // 每种 ID 只暂存一个引用，空间上限由原版设施种类决定，不复制整片开洞或材料状态。
+    const masked = new Map<string, MaskedSample>();
+    const cleared = new Map<string, MaskedSample>();
+    let maskedCells = 0;
+    let clearedCells = 0;
+    const remember = (map: Map<string, MaskedSample>, current: MaskedSample): void => {
+      const name = current.cell.state.name;
+      const previous = map.get(name);
+      if (!previous || compareMasked(current, previous) < 0) map.set(name, current);
+    };
+    const callAt = (id: number) => {
       // 私有记录表只由 defineCall 从 1 连续写入，calls() 已按编号升序排列。
-      const call = calls[cell.call - 1];
-      if (call?.id !== cell.call) throw new Error(`覆盖来源调用 ${String(cell.call)} 未登记`);
+      const call = calls[id - 1];
+      if (call?.id !== id) throw new Error(`覆盖来源调用 ${String(id)} 未登记`);
+      return call;
+    };
+    const source = (cell: IndexedCell): OverlapSource => {
+      const call = callAt(cell.call);
       return { api: call.api, line: call.line, writeLayer: cell.writeLayer };
     };
     // 手写装饰被盖（决策 #92）：只对 cross-layer 项累计，key 与 count 的 id 相同。
@@ -450,12 +587,27 @@ export class Writer {
       for (const [id, cell] of layer) {
         const winner = winners.get(id);
         if (winner === undefined) {
+          if (cell.cleared) {
+            clearedCells++;
+            remember(cleared, cell.cleared);
+          }
           winners.set(id, cell);
           continue;
         }
         const overlapId = count(overlaps, 'cross-layer', winner.call, cell.call);
-        // 性能：只在跨层败方分支里判断，不额外遍历。败方是装饰层的 set / box 实体格才算手写装饰。
-        if (overlapId === undefined || !isDecoration) continue;
+        if (overlapId === undefined) continue;
+        if (winner.writeLayer === 'opening' && isAir(winner.state)) {
+          const priority = maskedPriority(winner, cell);
+          if (priority) {
+            const structure = isDecoration ? this.#layers.structure.get(id) : undefined;
+            if (!structure || !maskedPriority(winner, structure)) {
+              maskedCells++;
+              remember(masked, { priority, cell, carveCall: winner.call });
+            }
+          }
+        }
+        // 旧版手写装饰统计独立保留，不能把跨层的结构损失计入。
+        if (!isDecoration) continue;
         if ((cell.api !== 'set' && cell.api !== 'box') || isAir(cell.state)) continue;
         const point: readonly [number, number, number] = [cell.x, cell.y, cell.z];
         const previous = lostDecor.get(overlapId);
@@ -486,9 +638,26 @@ export class Writer {
       const lost = lostDecor.get(`${o.kind}:${String(o.winner)}:${String(o.loser)}`);
       return lost === undefined ? o : { ...o, lostDecor: lost.lost, sample: lost.sample, sampleDetail: lost.detail };
     });
+    const summary = summarizeOverlaps(items, groups);
+    const report = (cells: number, samples: ReadonlyMap<string, MaskedSample>): FixtureReport => ({
+      cells,
+      samples: [...samples.values()]
+        .sort(compareMasked)
+        .slice(0, 8)
+        .map(({ cell, carveCall }) => ({
+          block: cell.state.name,
+          point: [cell.x, cell.y, cell.z] as const,
+          line: callAt(cell.call).line,
+          carveLine: callAt(carveCall).line,
+        })),
+    });
     return {
       grid,
-      overlapSummary: summarizeOverlaps(items, groups),
+      overlapSummary: {
+        ...summary,
+        ...(maskedCells ? { maskedFixtures: report(maskedCells, masked) } : {}),
+        ...(clearedCells ? { clearedFixtures: report(clearedCells, cleared) } : {}),
+      },
       overlaps: items.sort(
         (a, b) => a.winner - b.winner || a.loser - b.loser || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0),
       ),

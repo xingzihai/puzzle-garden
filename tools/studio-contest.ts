@@ -7,19 +7,22 @@ import { loadConfigFromProcess } from '@pg/config';
 import { PRICING } from '@pg/llm/pricing';
 import { z } from 'zod';
 
-import { artifact, inspectEntry, save, sha, verifiedBytes, type Entry } from './studio-contest-evidence.ts';
+import { angles, artifact, inspectEntry, save, sha, verifiedBytes, type Entry } from './studio-contest-evidence.ts';
 import { improves, judge, revisionBrief, type Round } from './studio-contest-judge.ts';
 import { contestPage, type ContestPageData } from './studio-contest-page.ts';
 import { contestBudget, contestTask, originalBrief, type EntryId, type Original } from './studio-contest-plan.ts';
+import { firstImpression } from './studio-impression.ts';
 import { reserveStudioSlot, STUDIO_BUSY, type StudioSlot } from './studio-load-limit.ts';
 import { createStudioProject, runAgent } from './studio.ts';
 
-const help = `npm run studio:contest -- <任务.md 或 需求.txt> --max-cny <总预算> [--candidates 2|3] [--gates 文件] [--out 新目录]
+const help = `npm run studio:contest -- <任务.md 或 需求.txt> --max-cny <总预算> [--candidates 2|3] [--gates 文件] [--out 新目录] [--blind] [--serial]
 两案建议 ¥5.75，三案建议 ¥7.60。每案独立建造，另含两次独立视觉评审和一次局部精修的预算。
+--blind 对每份合格稿另开无题面八图评议，建议总额 ¥6.11 / ¥8.08。--serial 每次只用一个建造名额。
 需要 PG_LIVE_CONFIRM=1 和官方 DeepSeek 配置。会发送任务、原稿回图与实测摘要。不会自动重试失败的评审。
 默认使用本机渲染资源。结束后打开工程目录下的 index.html。仅供选稿，仍需人工复核和游戏验证。`;
 
 interface Plan {
+  serial: boolean;
   budget: ReturnType<typeof contestBudget>;
   task: string;
   gates: GateConfig | null;
@@ -37,6 +40,8 @@ export function parseContest(args: readonly string[]): Plan {
     tokens: true,
     options: {
       'max-cny': { type: 'string' },
+      blind: { type: 'boolean' },
+      serial: { type: 'boolean' },
       candidates: { type: 'string' },
       gates: { type: 'string' },
       out: { type: 'string' },
@@ -53,7 +58,7 @@ export function parseContest(args: readonly string[]): Plan {
     throw new Error('需要一份题目和 2 或 3 个独立方案，各选项不可重复。');
   const count = v.candidates === '3' ? 3 : 2;
   if (!/^\d+(?:\.\d{1,2})?$/u.test(v['max-cny'] ?? '')) throw new Error('请明确提供以元为单位的总预算。');
-  const budget = contestBudget(Number(v['max-cny']), count);
+  const budget = contestBudget(Number(v['max-cny']), count, v.blind);
   const task = contestTask(positionals[0]);
   let gates = null;
   if (v.gates !== undefined) {
@@ -63,7 +68,7 @@ export function parseContest(args: readonly string[]): Plan {
     gates = gatesSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
   }
   const ids: Original[] = count === 3 ? ['A', 'B', 'C'] : ['A', 'B'];
-  return { budget, task, gates, ids, out: v.out };
+  return { serial: !!v.serial, budget, task, gates, ids, out: v.out };
 }
 
 type Session = Pick<Plan, 'task' | 'gates' | 'budget'> & {
@@ -104,15 +109,29 @@ async function generate(s: Session, id: EntryId, brief: string, cap: number, par
     entry.eligible = false;
     entry.issues.push('建造进程未正常交付。');
   }
+  if (entry.eligible && s.budget.look) {
+    const out = join(dir, 'blind');
+    const images = angles.map((view) => ({
+      view,
+      png: verifiedBytes(join(artifact(s.root, id), view + '.png'), entry.images[view] ?? null),
+    }));
+    mkdirSync(out, { mode: 0o700 });
+    try {
+      entry.impression = await firstImpression({ images, budgetCny: s.budget.look, out });
+    } catch {
+      s.extraCny += failureCost(out, s.budget.look);
+      entry.issues.push('八图观察未取得有效结论，涉及本稿的对照不使用任何一方的第一印象。');
+    }
+  }
   save(join(dir, 'entry.json'), entry);
   return entry;
 }
 
-function failureCost(root: string, index: number, cap: number): number {
+function failureCost(root: string, cap: number): number {
   try {
     return z
       .object({ costCny: z.number().nonnegative() })
-      .parse(JSON.parse(readFileSync(join(root, 'round' + String(index), 'result.json'), 'utf8'))).costCny;
+      .parse(JSON.parse(readFileSync(join(root, 'result.json'), 'utf8'))).costCny;
   } catch {
     return cap;
   }
@@ -124,7 +143,11 @@ export function hasPlacementRisk(entry: Pick<Entry, 'risks'>): boolean {
 
 export function publish(s: Session, selected: Entry | null, reason: string): number {
   const costCny = Number(
-    (s.extraCny + [...s.entries, ...s.rounds].reduce((total, item) => total + item.costCny, 0)).toFixed(8),
+    (
+      s.extraCny +
+      s.entries.reduce((sum, e) => sum + (e.impression?.costCny ?? 0), 0) +
+      [...s.entries, ...s.rounds].reduce((total, item) => total + item.costCny, 0)
+    ).toFixed(8),
   );
   if (selected && (costCny > s.budget.total || hasPlacementRisk(selected))) {
     reason =
@@ -150,10 +173,11 @@ export function publish(s: Session, selected: Entry | null, reason: string): num
     selected: selected?.id ?? null,
     reason,
     costCny,
+    extraCny: s.extraCny,
     budgetCny: s.budget.total,
     rounds: s.rounds,
   };
-  save(join(s.root, 'contest.json'), { ...data, budget: s.budget, extraCny: s.extraCny });
+  save(join(s.root, 'contest.json'), { ...data, budget: s.budget });
   writeFileSync(join(s.root, 'index.html'), contestPage(data), { flag: 'wx' });
   console.log('评选报告 ' + join(s.root, 'index.html') + '。已记录费用及预留 ¥' + String(costCny) + '。' + reason);
   return selected ? 0 : 1;
@@ -164,7 +188,7 @@ async function review(s: Session, candidates: Entry[], index: 1 | 2) {
     s.rounds.push(round);
     return round;
   } catch {
-    s.extraCny += failureCost(s.root, index, s.budget.critic);
+    s.extraCny += failureCost(join(s.root, 'round' + String(index)), s.budget.critic);
     return null;
   }
 }
@@ -218,7 +242,7 @@ export async function contestCli(args: readonly string[]): Promise<number> {
       return 2;
     }
     if (process.platform === 'linux') {
-      while (slots.length < plan.ids.length) {
+      while (slots.length < (plan.serial ? 1 : plan.ids.length)) {
         const slot = reserveStudioSlot();
         if (!slot) break;
         slots.push(slot);

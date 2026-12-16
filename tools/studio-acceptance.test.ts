@@ -52,6 +52,136 @@ test('路径绕行的跨度按走到的格子统计，逐段平均步数没有�
   assert.equal(route.horizontalRatio, 1);
   assert.equal(route.visitedColumns, 7);
   assert.equal(route.risks.length, 0);
+  assert.equal('bedAccess' in route, false);
+});
+
+const foot = parseState(registry.table, 'red_bed[facing=south]');
+const head = parseState(registry.table, 'red_bed[part=head,facing=south]');
+const passage = [
+  [0, 1, 0],
+  [4, 1, 0],
+] as const;
+
+test('床的两格需完整配对，床旁支路可达时仅附独立静态证据，不改原路线', () => {
+  const grid = createGrid(registry.table);
+  for (let x = 0; x <= 4; x++) grid.set(x, 0, 0, stone, 0, 0);
+  grid.set(2, 0, 1, stone, 0, 0);
+  grid.set(2, 0, 2, stone, 0, 0);
+  grid.set(2, 1, 1, foot, 0, 0);
+  grid.set(2, 1, 2, parseState(registry.table, 'blue_bed[part=head,facing=south]'), 0, 0);
+  const mismatch = measureStudioRoute(grid, registry, passage);
+  assert.equal(mismatch.bedAccess?.pairs, 0);
+  assert.match(mismatch.risks.join(''), /床旁动线待核.*配对/u);
+  grid.set(2, 1, 2, head, 0, 0);
+  grid.set(6, 4, 1, foot, 0, 0);
+  grid.set(6, 4, 2, head, 0, 0);
+  const route = measureStudioRoute(grid, registry, passage);
+  assert.deepEqual(route.bedAccess, {
+    pairs: 2,
+    unsupportedPairs: 1,
+    unsupportedSample: [6, 4, 1],
+    stations: 1,
+    limited: false,
+    witness: {
+      bed: [2, 1, 1],
+      station: [2, 1, 0],
+      outwardSteps: 2,
+      returnSteps: 2,
+    },
+  });
+  assert.deepEqual(route.legs, mismatch.legs);
+  assert.deepEqual(route.returnLegs, mismatch.returnLegs);
+  assert.equal(route.steps, 4);
+  assert.match(route.risks.join(''), /床位承托待核.*1 组.*示例床脚 \(6, 4, 1\)/u);
+  assert.doesNotMatch(route.risks.join(''), /床旁动线待核/u);
+});
+
+test('兼容默认朝向和东西向完整床，仅两格下方均为空气时计数，存档底面以下不推断', () => {
+  const grid = createGrid(registry.table);
+  for (let x = 0; x <= 4; x++) grid.set(x, 0, 0, stone, 0, 0);
+  for (const [x, y, dx, dz, facing] of [
+    [0, 0, 0, 1, 'facing=south'],
+    [2, 2, 0, -1, ''],
+    [4, 2, 1, 0, 'facing=east'],
+    [7, 2, -1, 0, 'facing=west'],
+  ] as const) {
+    grid.set(x, y, 4, parseState(registry.table, facing ? 'red_bed[' + facing + ']' : 'red_bed'), 0, 0);
+    grid.set(
+      x + dx,
+      y,
+      4 + dz,
+      parseState(registry.table, 'red_bed[part=head' + (facing ? ',' + facing : '') + ']'),
+      0,
+      0,
+    );
+  }
+  grid.set(2, 1, 3, stone, 0, 0);
+  grid.set(4, 1, 4, stone, 0, 0);
+  const result = measureStudioRoute(grid, registry, passage);
+  assert.equal(result.bedAccess?.pairs, 4);
+  assert.equal(result.bedAccess.unsupportedPairs, 1);
+  assert.deepEqual(result.bedAccess.unsupportedSample, [7, 2, 4]);
+  grid.set(6, 1, 4, stone, 0, 0);
+  const supported = measureStudioRoute(grid, registry, passage);
+  assert.equal(supported.bedAccess?.unsupportedPairs, 0);
+  assert.equal(supported.bedAccess.unsupportedSample, null);
+  assert.doesNotMatch(supported.risks.join(''), /床位承托待核/u);
+});
+
+test('主路往返与床旁分开判断，隐式地面、摆件堵塞或只去不回都保留待核', () => {
+  for (const kind of ['gap', 'blocked', 'drop'] as const) {
+    const grid = createGrid(registry.table);
+    const y = kind === 'drop' ? 3 : 1;
+    for (let x = 0; x <= 4; x++) grid.set(x, y - 1, 0, stone, 0, 0);
+    grid.set(2, 1, 2, foot, 0, 0);
+    grid.set(2, 1, 3, head, 0, 0);
+    if (kind !== 'gap') grid.set(2, 0, 1, stone, 0, 0);
+    if (kind === 'blocked') grid.set(2, 1, 1, parseState(registry.table, 'lantern'), 0, 0);
+    const route = measureStudioRoute(grid, registry, [
+      [0, y, 0],
+      [4, y, 0],
+    ]);
+    assert.ok(route.passed && route.returnPassed);
+    assert.equal(route.bedAccess?.pairs, 1);
+    assert.equal(route.bedAccess.witness, null);
+    assert.match(route.risks.join(''), /床旁动线待核/u);
+    if (kind === 'drop') {
+      const legs = measureRoute(
+        grid,
+        registry,
+        [
+          { x: 0, y, z: 0 },
+          { x: 2, y: 1, z: 1 },
+          { x: 0, y, z: 0 },
+        ],
+        { builtOnly: true, clearPassage: 'v6' },
+      );
+      assert.deepEqual(
+        legs.map((leg) => leg.kind),
+        ['walk', 'unreachable'],
+      );
+    }
+  }
+});
+
+test('大型床组只作有限复查，超出上限不能推断全部不可达', () => {
+  const grid = createGrid(registry.table);
+  for (let x = 0; x <= 4; x++) grid.set(x, 0, 0, stone, 0, 0);
+  for (let x = 0; x < 150; x++) {
+    grid.set(x, 5, 2, foot, 0, 0);
+    grid.set(x, 5, 3, head, 0, 0);
+    grid.set(x, 4, 1, stone, 0, 0);
+  }
+  const route = measureStudioRoute(grid, registry, passage);
+  assert.deepEqual(route.bedAccess, {
+    pairs: 150,
+    unsupportedPairs: 150,
+    unsupportedSample: [0, 5, 2],
+    stations: 24,
+    limited: true,
+    witness: null,
+  });
+  assert.match(route.risks.join(''), /床旁动线待核.*已达上限/u);
 });
 
 test('断开的标记点不能跨隐式地面抄近路，失败段没有伪造平均步数或覆盖', () => {
@@ -233,4 +363,24 @@ test('命令行严格模式返回失败仍输出完整 Markdown 与独立 JSON�
     studioAcceptanceCli(['--markdown'], () => undefined),
     2,
   );
+});
+
+test('待核提示忽略旧稿的命中，不把模型评语原文当作界面内容', (t) => {
+  const { dir } = fixture(t, { route: 'passed', secondView: 'iso-nw' });
+  const report = analyzeAgentRuns([dir]);
+  const run = report.runs[0];
+  assert.ok(run?.code.finalVersion);
+  const row = {
+    turn: 1,
+    version: run.code.finalVersion - 1,
+    reading: null,
+    result: { exterior: '命中' as const, interior: '泛化' as const, gap: 'secret-marker', priority: 'other-marker' },
+  };
+  run.visual.pending = true;
+  run.visual.comparisons = [row];
+  assert.match(summarizeStudioAcceptance(report).rows[0]?.observations.join('') ?? '', /提交版缺少有效/u);
+  run.visual.comparisons.push({ ...row, version: run.code.finalVersion });
+  const text = summarizeStudioAcceptance(report).rows[0]?.observations.join('') ?? '';
+  assert.match(text, /外观为“命中”.*室内活动为“泛化”/u);
+  assert.doesNotMatch(text, /marker/u);
 });

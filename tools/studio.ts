@@ -195,7 +195,7 @@ async function runProject(
   try {
     const { buildStudioExhibition } = await import('./studio-gallery.ts');
     const { formatStudioAcceptance, summarizeStudioAcceptance } = await import('./studio-acceptance.ts');
-    const { evidence, gallery } = buildStudioExhibition(dirs, join(root, 'gallery'));
+    const { evidence, gallery, linkLighting } = buildStudioExhibition(dirs, join(root, 'gallery'));
     if (!evidence.runs.some((run) => run.runId)) {
       print('未找到可识别的运行记录。请核对目录中的 events.jsonl。');
       return 1;
@@ -204,6 +204,28 @@ async function runProject(
     const md = join(root, 'acceptance.md');
     writeFileSync(md, formatStudioAcceptance(report), { flag: 'wx' });
     writeFileSync(join(root, 'acceptance.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
+    if (
+      plan.mode === 'live' &&
+      gallery.runs === 1 &&
+      gallery.verified === 1 &&
+      (evidence.runs[0]?.visual.protocol === 'selection-v14' ||
+        evidence.runs[0]?.visual.protocol === 'selection-v15' ||
+        evidence.runs[0]?.visual.protocol === 'selection-v16' ||
+        evidence.runs[0]?.visual.protocol === 'selection-v17' ||
+        evidence.runs[0]?.visual.protocol === 'selection-v18' ||
+        evidence.runs[0]?.visual.protocol === 'selection-v19' ||
+        evidence.runs[0]?.visual.protocol === 'selection-v20')
+    ) {
+      const dir = join(root, 'lighting');
+      try {
+        const { buildLightingReport } = await import('./studio-light.ts');
+        await buildLightingReport(join(root, 'gallery', 'A001'), dir);
+        print('光环境报告 ' + pathToFileURL(join(dir, 'index.html')).href);
+        linkLighting();
+      } catch {
+        print('光环境报告或画廊链接未完成。原始交付已保留，可用 npm run studio:light 单独重试。');
+      }
+    }
     print('实体支承复核报告 ' + md);
     print('打开本地画廊 ' + pathToFileURL(gallery.file).href);
     print(

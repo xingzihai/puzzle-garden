@@ -5,11 +5,24 @@
 import type { BlockState } from '@pg/core/block-state';
 import { XZ_MAX, XZ_MIN, Y_MAX, Y_MIN } from '@pg/core/coord';
 import data from './support-1.20.1.json' with { type: 'json' };
-import type { Grid } from '@pg/core/grid';
+import type { Cell, Grid } from '@pg/core/grid';
 
 export interface PlacementRisk {
   readonly kind:
-    'gravity' | 'soil' | 'candle' | 'plant' | 'attachment' | 'pair' | 'flow' | 'cover' | 'jump' | 'coral' | 'lid';
+    | 'gravity'
+    | 'soil'
+    | 'candle'
+    | 'plant'
+    | 'attachment'
+    | 'detachedControl'
+    | 'detachedWall'
+    | 'pair'
+    | 'flow'
+    | 'cover'
+    | 'jump'
+    | 'coral'
+    | 'lid'
+    | 'scaffold';
   readonly count: number;
   readonly examples: readonly string[];
 }
@@ -36,6 +49,14 @@ function supports(grid: Grid, state: BlockState | undefined, bit: number): boole
 
 export function supportsLight(grid: Grid, support: BlockState | undefined, hanging: boolean): boolean | undefined {
   return supports(grid, support, hanging ? bits['lantern[hanging=true,waterlogged=false]'] : bits.lantern);
+}
+
+export function chestClear(grid: Grid, cover: BlockState | undefined): boolean | undefined {
+  return supports(grid, cover, bits.chestClear);
+}
+
+export function supportsDoor(grid: Grid, support: BlockState | undefined): boolean | undefined {
+  return supports(grid, support, bits.oak_door);
 }
 
 const offsets = { north: [0, 1], east: [-1, 0], south: [0, -1], west: [1, 0] } as const;
@@ -71,16 +92,20 @@ const bush = new Set([
   'cherry_sapling',
 ]);
 const label: Record<PlacementRisk['kind'], string> = {
+  scaffold:
+    '脚手架缺少有效支承，更新后可能脱落。请从稳固顶面起柱，沿脚手架向上可传力，沿四个水平方向累计最多伸出 6 格，手填 distance 不能替代支点',
   lid: '箱盖正上方的方块会阻止开箱。请留出开盖空间，双箱两格都需检查',
   coral: '活珊瑚自身与六面邻格均不含水，更新后可能变成失色的死珊瑚。若要保色，请核对贴面的水体和防漏，干区可换稳定材质',
   jump: '台阶正上方的悬灯只留两格净空，逆向上跳或水流中可能被卡，请移开灯具或加高',
   cover: '上方覆盖会使土径或耕地退化，检查上方构件或换用稳定地面',
-  flow: '液体紧邻空格或易损摆件，更新后可能漫流。确认有意水景的去向，核对下方和侧边围挡，干燥摆件应显式 waterlogged=false',
+  flow: '检查水下作用和流体边界。开放出口或易损摆件附近可能漫流。确认有意水景的去向，核对下方和侧边围挡，干燥摆件应显式 waterlogged=false',
   pair: '两半无法配对，可能整件消失。床从 foot 沿 facing 到同色同向 head，门和双格植物下半正上方要有匹配的上半',
   gravity: '缺少底托的重力方块（含最低层），请自带稳定基底或改用不会下落的材料',
   soil: '杜鹃根部缺土，请核实土壤或黏土承托',
   plant: '直接种植缺合适土壤，请核实土壤或使用已有盆栽方块',
   candle: '蜡烛底部缺落脚面，请检查半砖面和支点',
+  detachedControl: '上下安装的按钮或拉杆缺少支承。核对 face 指定的安装面，吊装应紧贴顶板，落地应有实际底托',
+  detachedWall: '壁挂件背后是空气。背面必须紧贴可支承的实墙，核对 facing 反方向一格，不要悬挂在开口里',
   attachment: '安装处支承不合适，请检查朝向、贴合面与下方基础',
 };
 
@@ -103,16 +128,25 @@ function facingOffset(grid: Grid, state: BlockState) {
     ? offsets[facing]
     : undefined;
 }
-function brokenPair(grid: Grid, state: BlockState, x: number, y: number, z: number): string | undefined {
+export interface PairMismatch {
+  readonly coords: readonly [number, number, number];
+  readonly required: 'head' | 'foot' | 'upper' | 'lower';
+  readonly other: BlockState | undefined;
+}
+
+/** 旧版回执与留存诊断共用同一配对规则。超出坐标域的邻格不可能出现在原稿中。 */
+export function brokenPair(grid: Grid, cell: Cell): PairMismatch | undefined {
+  const { x, y, z, state } = cell;
   const bed = state.name.endsWith('_bed');
+  if (!bed && !state.name.endsWith('_door') && !tallPlants.has(state.name) && state.name !== 'small_dripleaf') return;
   const key = bed ? 'part' : 'half';
-  const dir = facingOffset(grid, state);
+  const dir = bed ? facingOffset(grid, state) : undefined;
   const first = prop(grid, state, key) === (bed ? 'foot' : 'lower');
   const sign = first ? 1 : -1;
   const coords: [number, number, number] = bed
     ? [x - sign * (dir?.[0] ?? 0), y, z - sign * (dir?.[1] ?? 0)]
     : [x, y + sign, z];
-  const other = grid.get(...coords)?.state;
+  const other = nearby(grid, ...coords);
   const required = bed ? (first ? 'head' : 'foot') : first ? 'upper' : 'lower';
   if (
     other?.name === state.name &&
@@ -120,6 +154,10 @@ function brokenPair(grid: Grid, state: BlockState, x: number, y: number, z: numb
     (!bed || prop(grid, other, 'facing') === prop(grid, state, 'facing'))
   )
     return;
+  return { coords, required, other };
+}
+function pairExample(cell: Cell, { required, coords, other }: PairMismatch): string {
+  const { x, y, z, state } = cell;
   return (
     '[' +
     [x, y, z].join(',') +
@@ -146,6 +184,34 @@ function nearby(grid: Grid, x: number, y: number, z: number): BlockState | undef
   return grid.get(x, y, z)?.state;
 }
 
+type Scaffold = readonly [number, number, number];
+
+/** Java 1.20.1 的脚手架与下半扇门都查询下方方块的 isFaceSturdy(UP)。
+ * 从所有支点按横跨距离逐层扩散，向上不增加距离，不能向下吊挂。
+ * 只报告稳态仍不可能得到支承的格子，不用稿中 distance 或推测放置顺序判错。 */
+function removeSupportedScaffolds(grid: Grid, pending: Map<string, Scaffold>): void {
+  let frontier = new Set<Scaffold>();
+  for (const site of pending.values()) {
+    const [x, y, z] = site;
+    const under = nearby(grid, x, y - 1, z);
+    if (under?.name !== 'scaffolding' && supports(grid, under, bits.oak_door) !== false) frontier.add(site);
+  }
+  const sides = Object.values(offsets);
+  for (let span = 0; span <= 6 && frontier.size; span++) {
+    const next = new Set<Scaffold>();
+    for (const [x, y, z] of frontier) {
+      for (let h = y; pending.delete([x, h, z].join(',')); h++) {
+        if (span === 6) continue;
+        for (const [dx, dz] of sides) {
+          const neighbor = pending.get([x + dx, h, z + dz].join(','));
+          if (neighbor) next.add(neighbor);
+        }
+      }
+    }
+    frontier = next;
+  }
+}
+
 // Java 1.20.1 CoralBlock 与 BaseCoralPlantTypeBlock.scanForWater 查询水流体标签。
 // 珊瑚、扇与墙扇也能靠自身含水存活。海草等自带水流体，装水的炼药锅不提供水流体。
 const liveCoral = /^(?:brain|bubble|fire|horn|tube)_coral(?:_block|_fan|_wall_fan)?$/;
@@ -163,6 +229,14 @@ function flowHint(grid: Grid, state: BlockState, x: number, y: number, z: number
   const contains = prop(grid, state, 'waterlogged') === 'true';
   if (!liquid && !contains) return;
   const openings = [];
+  // 只报柱底直接接触的水源，不把向上传播的高度当作已知事实。
+  if (
+    state.name === 'water' &&
+    prop(grid, state, 'level') === '0' &&
+    nearby(grid, x, y - 1, z)?.name === 'magma_block'
+  ) {
+    openings.push('底部 magma_block 可能形成向下的气泡柱，请核对水中站位');
+  }
   for (const [dx, dy, dz, side] of possibleLeaks) {
     const neighbor = nearby(grid, x + dx, y + dy, z + dz);
     if (
@@ -186,8 +260,12 @@ function flowHint(grid: Grid, state: BlockState, x: number, y: number, z: number
     openings.join('/')
   );
 }
-export function measurePlacementRisks(grid: Grid): PlacementRisk[] {
+export function measurePlacementRisks(
+  grid: Grid,
+  options?: { separateDetachedWalls?: boolean; checkControls?: boolean },
+): PlacementRisk[] {
   const risks = new Map<PlacementRisk['kind'], { count: number; examples: string[] }>();
+  const scaffolds = new Map<string, Scaffold>();
   function record(kind: PlacementRisk['kind'], example: string) {
     let risk = risks.get(kind);
     if (!risk) {
@@ -201,16 +279,45 @@ export function measurePlacementRisks(grid: Grid): PlacementRisk[] {
       risk.examples.length = Math.min(risk.examples.length, 3);
     }
   }
-  for (const { x, y, z, state } of grid.cells()) {
+  for (const cell of grid.cells()) {
+    const { x, y, z, state } = cell;
     const name = state.name;
+    if (options?.checkControls && (name.endsWith('_button') || name === 'lever')) {
+      const face = prop(grid, state, 'face');
+      if ((face === 'floor' || face === 'ceiling') && !nearby(grid, x, face === 'floor' ? y - 1 : y + 1, z)) {
+        record(
+          'detachedControl',
+          '[' + [x, y, z].join(',') + '] ' + state.canonical + (face === 'floor' ? ' 下方' : ' 上方') + '为空气',
+        );
+      }
+    }
+    if (name === 'scaffolding') scaffolds.set([x, y, z].join(','), [x, y, z]);
     if (
       (name === 'lantern' || name === 'soul_lantern') &&
       prop(grid, state, 'hanging') === 'true' &&
-      grid.get(x, y - 3, z)?.state.name.endsWith('_stairs') &&
+      nearby(grid, x, y - 3, z)?.name.endsWith('_stairs') &&
       !grid.get(x, y - 2, z) &&
       !grid.get(x, y - 1, z)
     ) {
       record('jump', '[' + [x, y, z].join(',') + '] ' + name + ' 下方台阶 y=' + String(y - 3));
+    }
+    // 实机原位消失的两类薄层。只看地面扇形珊瑚，不对墙扇、整块雪或上半砖套用。
+    if (name === 'snow' || name.endsWith('_coral_fan')) {
+      const under = nearby(grid, x, y - 1, z);
+      const low = under?.name.endsWith('_slab') && prop(grid, under, 'type') === 'bottom';
+      const lid = under?.name === 'chest' || under?.name === 'trapped_chest' || under?.name === 'ender_chest';
+      if (!under || low || lid || (name === 'snow' && under.name === 'packed_ice')) {
+        record(
+          'attachment',
+          '[' +
+            [x, y, z].join(',') +
+            '] ' +
+            state.canonical +
+            ' 下方为 ' +
+            (under?.canonical ?? 'air') +
+            '，更新后可能消失',
+        );
+      }
     }
     const flow = flowHint(grid, state, x, y, z);
     if (flow) record('flow', flow);
@@ -218,8 +325,8 @@ export function measurePlacementRisks(grid: Grid): PlacementRisk[] {
       record('coral', '[' + [x, y, z].join(',') + '] ' + state.canonical + ' → dead_' + name);
     }
     if (name.endsWith('_bed') || name.endsWith('_door') || tallPlants.has(name)) {
-      const problem = brokenPair(grid, state, x, y, z);
-      if (problem) record('pair', problem);
+      const problem = brokenPair(grid, cell);
+      if (problem) record('pair', pairExample(cell, problem));
     }
     let kind: PlacementRisk['kind'] = 'attachment';
     let bit: number;
@@ -293,7 +400,20 @@ export function measurePlacementRisks(grid: Grid): PlacementRisk[] {
       state.canonical +
       (sy === y ? ' 背后 [' + [sx, sy, sz].join(',') + '] 为 ' : sy > y ? ' 上方为 ' : ' 下方为 ') +
       (support?.canonical ?? 'air');
+    // 只提升背面为空气、朝向已知的壁挂件。薄块、邻接状态不确定和其余附件仍为提醒。
+    if (
+      options?.separateDetachedWalls &&
+      sy === y &&
+      !support &&
+      kind === 'attachment' &&
+      (walls.has(name) || name.endsWith('_wall_sign') || name.endsWith('_wall_banner'))
+    )
+      kind = 'detachedWall';
     record(kind, example);
+  }
+  if (scaffolds.size) {
+    removeSupportedScaffolds(grid, scaffolds);
+    for (const key of scaffolds.keys()) record('scaffold', '[' + key + '] scaffolding');
   }
   return [...risks.keys()].sort().map((kind) => ({ kind, ...(risks.get(kind) ?? { count: 0, examples: [] }) }));
 }

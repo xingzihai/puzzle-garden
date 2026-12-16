@@ -1,0 +1,30 @@
+name: 商业授权与机构使用 / Licensing
+description: 申请商业许可或咨询个人免费范围外的使用
+title: '[授权咨询] '
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先阅读[授权指南](https://github.com/xingzihai/puzzle-garden/blob/HEAD/COMMERCIAL.md)。
+        这里的内容对所有人公开。请勿填写联系方式、客户信息、密钥、内部地址、报价或私有源码。
+        提交咨询不会自动获得授权。
+  - type: dropdown
+    id: purpose
+    attributes:
+      label: 拟议用途
+      options:
+        - 企业内部使用
+        - 对外部署或托管服务
+        - 产品集成或代码复用
+        - 为客户制作或交付
+        - 机构非商业使用
+        - 其他授权咨询
+    validations:
+      required: true
+  - type: textarea
+    id: overview
+    attributes:
+      label: 可公开的用途概述
+      description: 简述需要的版本、场景和授权范围，具体条款另行沟通。
+    validations:
+      required: true

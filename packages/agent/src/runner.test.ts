@@ -20,6 +20,7 @@ import { hashGrid } from '@pg/core/hash';
 import { API_VERSION, createWorld, rect } from '@pg/geometry';
 import { createClient } from '@pg/llm/client';
 import type { ChatClient } from '@pg/llm/client';
+import { costOf } from '@pg/llm/cost';
 import { createScriptedFetch, createVirtualTime, ScriptSchema } from '@pg/llm/mock';
 import type { Script } from '@pg/llm/mock';
 import { PRICING } from '@pg/llm/pricing';
@@ -33,7 +34,10 @@ import { createRunDir, openRunDir } from '@pg/store/run-dir';
 import type { RunWriter } from '@pg/store/run-dir';
 
 import { windowToolsFor } from './facts.ts';
+import { observationNote, observerMessages } from './prompt/observer.ts';
+import { screenMessages } from './prompt/screen.ts';
 import type { PromptVariant } from './prompt/system.ts';
+import { newContent } from './request-content.ts';
 import { runRun } from './runner.ts';
 import type { ExternalVersions, RunnerDeps, RunnerInput, RunOutcome } from './runner.ts';
 import type { RunnerTarget, TargetSession } from './target.ts';
@@ -193,6 +197,7 @@ interface RunOptions {
   readonly render?: RunnerDeps['render'];
   /** system 提示变体（决策 #84），缺省 base。 */
   readonly variant?: PromptVariant;
+  readonly route?: Pick<RunnerInput, 'requireRoute' | 'routeView' | 'visualProtocol'>;
   /** 种子稿：当前稿从这段代码开始（分段实验第 2 段）。 */
   readonly initialDraft?: { readonly code: string };
   /** 两层实验第 2 层：上一阶段的设计文档与渲染图（作为第三条 user 消息）。 */
@@ -220,6 +225,7 @@ async function runScript(name: string, limits: RunLimits = DEFAULT_LIMITS, optio
       limits,
       mode: 'script',
       variant: options.variant ?? 'base',
+      ...options.route,
       ...(options.initialDraft === undefined ? {} : { initialDraft: options.initialDraft }),
       ...(options.designAuthority === undefined ? {} : { designAuthority: options.designAuthority }),
       ...(options.initialDesign === undefined ? {} : { initialDesign: options.initialDesign }),
@@ -272,8 +278,8 @@ async function runScript(name: string, limits: RunLimits = DEFAULT_LIMITS, optio
   };
 }
 
-/** MODEL-SPEC §10 第 4 条 + 每轮消息序（AGENT-SPEC §3.2）。 */
-function assertRecord(ran: Ran): void {
+/** MODEL-SPEC §10 第 4 条。 */
+function assertStorage(ran: Ran): void {
   const { events, reader } = ran;
   assert.equal(events[0]?.type, 'run.start');
   assert.equal(events.at(-1)?.type, 'run.end');
@@ -289,6 +295,11 @@ function assertRecord(ran: Ran): void {
     turns.map((t) => t.turn),
     turns.map((_t, i) => i + 1),
   );
+}
+
+/** 单上下文作者每轮消息序（AGENT-SPEC §3.2）。 */
+function assertRecord(ran: Ran): void {
+  assertStorage(ran);
   // 每个请求里：tool 之间不插 user；每个 assistant 之后、下一个 assistant 之前恰好一条 user（事实行）
   const last = ran.request(ran.of('llm.request').length);
   const roles = last.messages.map((m) => m.role).join(',');
@@ -326,6 +337,139 @@ function assertDelivered(ran: Ran, codeVersion: number): void {
 }
 
 describe('runner 剧本（AGENT-SPEC §10）', () => {
+  it('selection-v3 单席和 v6 双席双退重提只评两轮，隔离票决约束作者，正确决选后才开放施工工具', async () => {
+    // 纯协议占位符。不运行任何建筑代码。
+    const proposal = '【甲形】形态甲\n【甲用】用途甲\n【乙形】形态乙\n【乙用】用途乙';
+    const revised = proposal.replaceAll('形态', '新形态').replaceAll('用途', '新用途');
+    const choose = (winner: '甲' | '乙') =>
+      '【淘汰】' +
+      (winner === '甲' ? '乙' : '甲') +
+      '理由一\n【保留】' +
+      winner +
+      '理由二\n【远认】依据一\n【近读】依据二\n【误认】依据三';
+    const author = (content: string) => ({
+      reply: {
+        kind: 'message' as const,
+        content: '作者私有上下文',
+        toolCalls: [{ name: 'write_design', arguments: { content } }],
+      },
+    });
+    const ballot = (choice: string) => ({
+      reply: {
+        kind: 'message' as const,
+        content: JSON.stringify({
+          甲: { 外形: '甲形依据', 活动: '甲用依据' },
+          乙: { 外形: '乙形依据', 活动: '乙用依据' },
+          取舍: '观察依据',
+          choice,
+        }),
+      },
+    });
+    const pairedScript = inline('selection-counterbalanced', [
+      author(proposal),
+      ballot('甲'),
+      ballot('甲'),
+      author(choose('甲')),
+      author(revised),
+      ballot('乙'),
+      ballot('甲'),
+      author(choose('甲')),
+      author(choose('乙')),
+      ...loadScript('no-tool').steps,
+    ]);
+    const paired = await runScript(pairedScript.name, DEFAULT_LIMITS, {
+      script: pairedScript,
+      variant: 'studio',
+      route: { requireRoute: 'built', visualProtocol: 'selection-v6' },
+    });
+    assertStorage(paired);
+    assert.equal(stopOf(paired), 'no-tool');
+    assert.deepEqual(
+      toolResults(paired).map((t) => t.status),
+      ['ok', 'rejected', 'ok', 'rejected', 'ok'],
+    );
+    for (const [turn, content, last, lens] of [
+      [2, proposal, false, 'form'],
+      [3, proposal, false, 'use'],
+      [6, revised, true, 'form'],
+      [7, revised, true, 'use'],
+    ] as const) {
+      const judge = paired.request(turn);
+      assert.deepEqual(judge.tools, []);
+      assert.deepEqual(judge.messages, screenMessages(pairedScript.task, content, last, lens));
+    }
+    assert.match(toolResults(paired)[1]?.text ?? '', /退回两案/u);
+    assert.match(toolResults(paired)[3]?.text ?? '', /选定乙案/u);
+    assert.ok(paired.request(10).tools.some((t) => t.function.name === 'write_code'));
+    const script = inline('selection-screen', [
+      author(proposal),
+      ballot('重提'),
+      author(proposal),
+      author(revised),
+      ballot('乙'),
+      author(choose('甲')),
+      author(choose('乙')),
+      ...loadScript('no-tool').steps,
+    ]);
+    const ran = await runScript(script.name, DEFAULT_LIMITS, {
+      script,
+      variant: 'studio',
+      route: { requireRoute: 'built', visualProtocol: 'selection-v3' },
+    });
+    assertStorage(ran);
+    assert.equal(stopOf(ran), 'no-tool');
+    assert.equal(ran.of('run.start')[0]?.body.replayInputs?.visualProtocol, 'selection-v3');
+    assert.deepEqual(
+      ran.of('llm.request').map((e) => e.turn),
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    );
+    for (const [turn, input, last] of [
+      [2, proposal, false],
+      [5, revised, true],
+    ] as const) {
+      const judge = ran.request(turn);
+      assert.deepEqual(judge.messages, screenMessages(script.task, input, last));
+      assert.deepEqual(judge.tools, []);
+      assert.deepEqual(judge.response_format, { type: 'json_object' });
+      assert.equal(judge.thinking?.type, 'disabled');
+      assert.equal(judge.max_tokens, 2000);
+      assert.doesNotMatch(JSON.stringify(judge.messages), /作者私有上下文/u);
+    }
+    for (const turn of [1, 3, 4, 6, 7]) {
+      const req = ran.request(turn);
+      assert.deepEqual(
+        req.tools.map((tool) => tool.function.name),
+        ['write_design'],
+      );
+      assert.equal(req.response_format, undefined);
+    }
+    assert.deepEqual(
+      toolResults(ran).map((t) => t.status),
+      ['ok', 'rejected', 'ok', 'rejected', 'ok'],
+    );
+    assert.match(toolResults(ran)[1]?.text ?? '', /退回两案/u);
+    assert.match(toolResults(ran)[3]?.text ?? '', /选定乙案/u);
+    const next = ran.request(8);
+    assert.ok(next.tools.some((t) => t.function.name === 'write_code'));
+    assert.deepEqual(next.messages.slice(0, 2), ran.request(1).messages);
+    assert.deepEqual(
+      next.messages.filter((m) => m.role === 'assistant').map((m) => m.content),
+      Array<string>(5).fill('作者私有上下文'),
+    );
+    // 上次主线只发过设计工具，首次恢复完整工具集须把定义字节一起预留。
+    const previous = ran.of('llm.response')[6]?.body;
+    assert.ok(previous?.outcome === 'ok');
+    const added = next.messages.slice(ran.request(7).messages.length);
+    assert.equal(
+      ran.of('llm.request')[7]?.body.reserve.inputUpper,
+      previous.usage.prompt_tokens +
+        newContent(added).bytes +
+        32 * added.length +
+        Buffer.byteLength(JSON.stringify(next.tools)),
+    );
+    assert.equal(ran.of('code.version').length, 0);
+  });
+
   it('Studio 将推理留给已展示的画面，空回复后回到快速调用，保持请求可复核', async () => {
     const script = inline('studio-review', [
       {
@@ -360,6 +504,22 @@ describe('runner 剧本（AGENT-SPEC §10）', () => {
     assert.match(facts[0] ?? '', /write_code/);
     assert.match(facts[1] ?? '', /两个对角全景/u);
     assert.match(facts[2] ?? '', /已返回双视角全景/u);
+  });
+
+  it('Studio 实体动线将机位版本写入 run.start，回放旧记录不升级版本', async () => {
+    for (const [id, route, expected] of [
+      ['plain', {}, undefined],
+      ['current', { requireRoute: 'built' }, 'room-v2'],
+      ['old', { requireRoute: 'built', routeView: 'room-v1' }, 'room-v1'],
+      ['entry', { requireRoute: 'built', routeView: 'entry' }, undefined],
+    ] as const) {
+      const name = 'camera-' + id;
+      const script = { ...loadScript('no-tool'), name };
+      const ran = await runScript(name, DEFAULT_LIMITS, { script, variant: 'studio', route });
+      const start = ran.of('run.start')[0];
+      assert.ok(start?.body.replayInputs);
+      assert.equal(start.body.replayInputs.routeView, expected);
+    }
   });
 
   it('variant：缺省 base，craft 记进 run.start.versions 且 system 含范例（决策 #84）', async () => {
@@ -1534,6 +1694,114 @@ describe('runner 重试快照与生命周期兜底', () => {
     variant: 'base' as const,
     config: null,
   };
+
+  it('selection-v3 隔离看图单独预留、共同结算，失效回执和越权工具均不污染主线', async () => {
+    const encoded = Buffer.from(PNG).toString('base64');
+    const images = ['iso-se', 'north', 'interior'].map((view) => ({ view, url: 'data:image/png;base64,' + encoded }));
+    const isolated = observerMessages(images);
+    const tool = {
+      type: 'function' as const,
+      function: { name: 'model_step', description: '主线私有工具', parameters: {} },
+    };
+    let checks = 0;
+    const target = lifecycleTarget({
+      tools: [tool],
+      create: () => ({
+        ...lifecycleSession(),
+        observer: () => (++checks === 2 ? { messages: isolated, note: observationNote } : undefined),
+        runTools: (calls, invalid, context) => {
+          assert.equal(calls.length, 0, '隔离请求的工具调用不得送入目标');
+          return lifecycleSession().runTools(calls, invalid, context);
+        },
+      }),
+    });
+    const script = inline('isolated-vision', [
+      { reply: { kind: 'message', content: '作者私有历史' } },
+      {
+        reply: {
+          kind: 'message',
+          content: '观察原文不可透传',
+          toolCalls: [{ name: 'model_step', arguments: { secret: 777 } }],
+        },
+      },
+      { reply: { kind: 'message', content: '继续' } },
+      { reply: { kind: 'message', content: '结束' } },
+    ]);
+    const time = createVirtualTime();
+    const client = createClient({
+      config: { baseUrl: 'https://mock.invalid', apiKey: 'test-key', timeoutMs: 600_000 },
+      fetch: createScriptedFetch(script, 11),
+      sleep: time.sleep,
+      clock: time.clock,
+    });
+    const outcome = await runRun(
+      { ...lifecycleInput, variant: 'studio', visualProtocol: 'selection-v3', limits: DEFAULT_LIMITS },
+      {
+        target,
+        client,
+        store: createRunDir(ROOT, script.name),
+        clock: time.clock,
+        countTokens: (text) => text.length,
+        versions: LIFECYCLE_VERSIONS,
+      },
+    );
+    const reader = openRunDir(outcome.dir);
+    const events = reader.events();
+    const requests = events.filter((e) => e.type === 'llm.request');
+    const bodies = requests.map((e) => JSON.parse(new TextDecoder().decode(reader.request(e.seq))) as ChatRequest);
+    assert.equal(outcome.stopReason, 'no-tool');
+    // 只有三轮作者回复触发 no-tool，观察轮既不累加也不重置连续次数。
+    assert.equal(outcome.turns, 4);
+    assert.deepEqual(
+      requests.map((e) => e.body.images),
+      [0, 3, 0, 0],
+    );
+    const observer = requests[1]?.body;
+    assert.ok(observer);
+    assert.equal(observer.imageBytes, encoded.length * 3);
+    const observerRequest = bodies[1];
+    assert.ok(observerRequest);
+    assert.deepEqual(observerRequest.messages, isolated);
+    assert.deepEqual(observerRequest.tools, []);
+    assert.deepEqual(observerRequest.response_format, { type: 'json_object' });
+    const author = bodies[2];
+    assert.ok(author);
+    assert.deepEqual(author.tools, [tool]);
+    assert.equal(author.response_format, undefined);
+    assert.deepEqual(author.messages.slice(0, 2), bodies[0]?.messages);
+    assert.match(JSON.stringify(author.messages), /作者私有历史/u);
+    assert.match(JSON.stringify(author.messages), /隔离观察结果格式无效/u);
+    assert.doesNotMatch(JSON.stringify(author.messages), /观察原文不可透传|secret|data:image|iso-se/u);
+
+    const responses = events.filter((e) => e.type === 'llm.response');
+    const first = responses[0]?.body;
+    assert.ok(first?.outcome === 'ok');
+    const added = author.messages.slice(2);
+    const fresh = newContent(added);
+    assert.equal(requests[2]?.body.reserve.inputUpper, first.usage.prompt_tokens + fresh.bytes + 32 * added.length);
+    assert.equal(observerRequest.max_tokens, 2000);
+    assert.equal(observer.reserve.maxTokens, 2000);
+    const isolatedInput = newContent(isolated);
+    assert.equal(
+      observer.reserve.inputUpper,
+      isolatedInput.bytes + 32 * isolated.length + 1024 * isolatedInput.images + 2048,
+    );
+    assert.equal(
+      observer.reserve.cny,
+      costOf({
+        prompt_cache_hit_tokens: 0,
+        prompt_cache_miss_tokens: observer.reserve.inputUpper,
+        completion_tokens: 2000,
+      }),
+    );
+    const costs = responses.map((e) => {
+      assert.ok(e.body.outcome === 'ok');
+      return Math.round(costOf(e.body.usage) * 1e8);
+    });
+    assert.ok((costs[1] ?? 0) > 0);
+    assert.equal(outcome.costCny, costs.reduce((sum, c) => sum + c, 0) / 1e8);
+    assert.equal(deriveTrace(events).totals.costCny, outcome.costCny);
+  });
 
   function trackedStore(inner: RunWriter, failOn?: EventType): RunWriter & { readonly closedCount: number } {
     let closed = 0;

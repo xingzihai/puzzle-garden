@@ -54,7 +54,80 @@ def verify_interactions(row, required):
         check(barrel.get("outcome") == "exchange_failed", "unexpected barrel exchange")
 
 
-def verify(row, require_ticks, require_interactions):
+def parse_light(words):
+    _, _, kind, index, tick, pos, block, sky, emission, state, before_block, before_sky = words
+    check(re.fullmatch(r"-?\d+,-?\d+,-?\d+", pos) and re.fullmatch(r"minecraft:[a-z0-9_]+(?:\[[-a-z0-9_,=]+\])?", state),
+          "invalid light sample")
+    sample = dict(kind=kind, index=int(index), tick=int(tick), at=list(map(int, pos.split(","))),
+                  block=int(block), sky=int(sky), emission=int(emission), state=state)
+    if (before_block, before_sky) != ("-", "-"):
+        sample.update(beforeBlock=int(before_block), beforeSky=int(before_sky))
+    check(all(0 <= sample.get(k, 0) <= 15 for k in ("block", "sky", "emission", "beforeBlock", "beforeSky")),
+          "brightness outside 0..15")
+    return sample
+
+
+def verify_lighting(row, required):
+    data = row.get("lighting")
+    if data is None:
+        check(not required and not row.get("lightSteps"), "missing lighting evidence")
+        return
+    check(data["schema"] == 2 and 240 <= data["tick"] <= 1040 and data["tick"] % 20 == 0 and
+          data["baseline"] == 140, "unknown lighting protocol")
+    history = row.pop("lightSteps", [])
+    check([s["tick"] for s in history] == list(range(160, data["tick"] + 1, 20)) and
+          all(0 <= s[k] <= data["points"] for s in history for k in ("changed", "dim")) and
+          all(s["changed"] == s["dim"] == 0 for s in history[-3:]), "incomplete light settlement")
+    data["history"] = history
+    check(0 < data["points"] <= 8192 and 0 <= data["sources"] <= row["start"]["cells"], "bad light counts")
+    samples = data["samples"]
+    static = samples[:data["points"]]
+    kinds = {"edge1", "edge6", "edge14", "near", "source", "adjacent"}
+    check(len({tuple(s["at"]) for s in static}) == data["points"] and
+          all(s["kind"] in kinds and s["tick"] == data["tick"] and s["index"] == i and "beforeBlock" in s
+              for i, s in enumerate(static)), "incomplete or duplicate static light samples")
+    stride = 1 + max(0, data["sources"] - 1) // 256
+    check(all(s["block"] >= s["emission"] for s in static), "unsettled light sources")
+    check(sum(s["kind"] == "source" for s in static) == (data["sources"] + stride - 1) // stride,
+          "missing source samples")
+    data["changed"] = sum((s["block"], s["sky"]) != (s["beforeBlock"], s["beforeSky"]) for s in static)
+    # Include every scheduled step in the ledger. An obstructed step cannot
+    # supply a reading, even if the diagnostic walker later resumes by warp.
+    moving = samples[data["points"]:]
+    misses = {(m["dir"], m["step"]): m for m in data["misses"]}
+    check(len(misses) == len(data["misses"]), "duplicate failed light sample")
+    offset = 0
+    start_tick = data["tick"]
+    for direction, w in enumerate(row["walks"]):
+        check(w["dir"] == direction < 2 and w["ticks"] == w["frames"], "lighting requires ticked walks")
+        steps = w["steps"]
+        stride = 1 + (steps - 1) // 2048
+        count = 0
+        prior = start_tick
+        schedule = list(range(stride, steps, stride)) + [steps]
+        for step in schedule:
+            miss = misses.pop((direction, step), None)
+            if miss:
+                observed = miss["tick"]
+                count += 1
+            else:
+                check(offset + 2 <= len(moving), "missing player light observation")
+                a, b = moving[offset:offset + 2]
+                offset += 2
+                check((a["kind"], b["kind"]) == (f"feet{direction}", f"eyes{direction}") and
+                      a["tick"] == b["tick"] and a["index"] == b["index"] == step and
+                      a["at"][::2] == b["at"][::2] and b["at"][1] - a["at"][1] in (1, 2) and
+                      "beforeBlock" not in a and "beforeBlock" not in b, "invalid player light pair")
+                observed = a["tick"]
+            check(prior < observed <= start_tick + w["ticks"], "bad light observation tick")
+            prior = observed
+        start_tick += w["ticks"]
+        check(prior == start_tick and count <= w["blocked"] and (stride > 1 or count == w["blocked"]),
+              "light observations do not match walk")
+    check(not misses and offset == len(moving), "unexpected light observations")
+
+
+def verify(row, require_ticks, require_interactions, require_lighting=False):
     check(row.get("placed", {}).get("result", 0) > 0 and row.get("done"), "missing command result")
     check([g["tick"] for g in row["grids"]] == [0, 160], "missing epoch")
     for grid in row["grids"]:
@@ -72,11 +145,12 @@ def verify(row, require_ticks, require_interactions):
     row["roundTrip"] = [w["dir"] for w in walks] == [0, 1] and all(w["passed"] for w in walks)
     row["occupancy"] = all(g["absent"] == g["changed"] == g["unstable"] == 0 for g in row["grids"])
     verify_interactions(row, require_interactions)
+    verify_lighting(row, require_lighting)
     row["review"] = (not (row["roundTrip"] and row["occupancy"]) or any(w.get("flooded") for w in walks)
                      or any(a["outcome"] != "passed" for a in row["access"]))
 
 
-def read(path, require_ticks=False, require_interactions=False):
+def read(path, require_ticks=False, require_interactions=False, require_lighting=False):
     runs = {}
     completed = 0
     lines = path.read_text().splitlines()
@@ -99,6 +173,17 @@ def read(path, require_ticks=False, require_interactions=False):
             check(re.fullmatch("clientSha1=[0-9a-f]{40}", client), "invalid client digest")
             check("source" not in runs[ns], "duplicate source")
             runs[ns]["source"] = dict(v.split("=") for v in (manifest, client))
+        if tag == "LIGHT_STEP":
+            runs[words[1]].setdefault("lightSteps", []).append(fields(line))
+        if tag in {"LIGHTS", "LIGHT", "LIGHT_MISS"}:
+            row = runs[words[1]]
+            if tag == "LIGHTS":
+                check("lighting" not in row, "duplicate light header")
+                row["lighting"] = dict(**fields(line), samples=[], misses=[])
+            elif tag == "LIGHT":
+                row["lighting"]["samples"].append(parse_light(words))
+            else:
+                row["lighting"]["misses"].append(fields(line))
         if tag in {"SERVICES", "ACCESS", "MENU_HIT", "EXCHANGE"}:
             row = runs[words[1]]
             if tag == "SERVICES":
@@ -129,7 +214,7 @@ def read(path, require_ticks=False, require_interactions=False):
     check(any("required tests passed" in line for line in lines), "server did not finish")
     check(any("Game test server shutting down" in line for line in lines), "server did not shut down")
     for row in runs.values():
-        verify(row, require_ticks, require_interactions)
+        verify(row, require_ticks, require_interactions, require_lighting)
     return list(runs.values())
 
 
@@ -182,6 +267,11 @@ def paired(reports):
         for key in ("controller", "closed"):
             check(a["start"].get(key) == b["start"].get(key), "different movement settings")
         check([w["steps"] for w in a["walks"]] == [w["steps"] for w in b["walks"]], "different route lengths")
+        check(("lighting" in a) == ("lighting" in b), "different lighting settings")
+        if "lighting" in a:
+            def perimeter(row):
+                return [(s["kind"], s["at"]) for s in row["lighting"]["samples"] if s["kind"].startswith("edge")]
+            check(perimeter(a) == perimeter(b), "different perimeter positions")
         check(a.get("services") == b.get("services"), "different interaction settings")
         check({s["kind"]: s["targets"] for s in a.get("access", [])} ==
               {s["kind"]: s["targets"] for s in b.get("access", [])}, "different interaction samples")
@@ -198,6 +288,7 @@ if __name__ == "__main__":
     parser.add_argument("source", nargs="+", type=Path)
     parser.add_argument("--require-ticks", action="store_true", help="require one world tick per frame")
     parser.add_argument("--require-interactions", action="store_true", help="require complete survival menu probe logs")
+    parser.add_argument("--require-lighting", action="store_true", help="require native light measurements")
     parser.add_argument("--cases", type=Path, help="write paired ground/lifted receipts to a new directory")
     parser.add_argument("--strict", action="store_true",
                         help="fail on missing, blocked or flooded routes, changed block types or unsupported states")
@@ -207,8 +298,13 @@ if __name__ == "__main__":
     for path in options.source:
         if path.suffix != ".log":
             parser.error("expected a .log file")
-        rows = read(path, options.require_ticks, options.require_interactions)
+        rows = read(path, options.require_ticks, options.require_interactions, options.require_lighting)
         stats = summary(rows)
+        if options.require_lighting:
+            stats["lightSamples"] = sum(len(row["lighting"]["samples"]) for row in rows)
+            stats["lightMisses"] = sum(len(row["lighting"]["misses"]) for row in rows)
+            stats["lightSettledBy"] = max(row["lighting"]["tick"] for row in rows)
+            stats["lightChanged"] = sum(row["lighting"]["changed"] for row in rows)
         result = {"logSha256": hashlib.sha256(path.read_bytes()).hexdigest(), "summary": stats, "results": rows}
         reports.append(result)
         print(path.name, stats)

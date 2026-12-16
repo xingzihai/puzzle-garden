@@ -2,6 +2,8 @@
 
 本目录收录当前工程和使用文档。
 
+[个人使用与商业授权](../COMMERCIAL.md) · [建筑光环境报告](STUDIO-LIGHT.md) · [Studio 实测与开放条件](STUDIO-BEACON.md)
+
 ## 建议阅读路径
 
 | 你的目标                 | 从这里开始                                                                          |

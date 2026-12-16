@@ -27,7 +27,10 @@ import { abortError, isAbortError, raceWithAbort } from './abort.ts';
 import { checkRiskOf, checkRiskText } from './facts.ts';
 import type { CheckOutcome, MeasureInput } from './facts.ts';
 import type { GateOutcome } from './gates.ts';
-import { studioCritique, studioRepairs, type StudioRepairs } from './prompt/studio.ts';
+import { aligned, alignmentHint, type Alignment } from './prompt/observer.ts';
+import { conceptHint, conceptStep, type ConceptStage } from './prompt/concepts.ts';
+import { parseInspection, INSPECTION_PROMPT } from './prompt/inspection.ts';
+import { studioCritique, studioRepairs, visualPredictions, type StudioRepairs } from './prompt/studio.ts';
 import { createProgressState, recordProgress } from './progress.ts';
 import type { ProgressState } from './progress.ts';
 import type { ToolCallSummary } from './guards/types.ts';
@@ -38,9 +41,10 @@ import type { MassingRunState } from './massing/tool.ts';
 import type { TargetBudget } from './target.ts';
 import { checkCode } from './tools/check.ts';
 import type { CheckDeps, CheckResult, CheckStatus } from './tools/check.ts';
+import { mentionsNight } from './tools/lighting.ts';
 import { editCode, lineCount, readCode, writeCode } from './tools/code-edit.ts';
 import type { Draft, Edit } from './tools/code-edit.ts';
-import { probeBuilding } from './tools/probe.ts';
+import { PREFLIGHT_PROMPT, probeBuilding, routePreflight } from './tools/probe.ts';
 import type { ProbeBox, ProbeInput, ProbePoint, ProbeSection } from './tools/probe.ts';
 import { applyPlanAction, initialPlanState } from './tools/plan.ts';
 import type { PlanAction, PlanState } from './tools/plan.ts';
@@ -102,6 +106,7 @@ export interface CachedCheckResult {
   readonly gates: GateOutcome | undefined;
   readonly elevation: CheckResult['elevation'];
   readonly placementWarning: CheckResult['placementWarning'];
+  readonly unstableSupport?: string;
 }
 
 /** 可复用的稳定检查结果：代码级确定性结果；超时 / 崩溃 / 宿主 / 测量 / 门槛异常不缓存，允许重试。 */
@@ -123,12 +128,27 @@ export interface ToolState {
   lastCheckResult: CachedCheckResult | null;
   lastOk: OkArchive | null;
   lastViewVersion: number | null;
+  walkSeenVersion?: number;
+  predictions?: string;
+  concept?: ConceptStage;
+  ballot?: '甲' | '乙' | '重提';
+  revisions?: number;
+  mayDefer?: boolean;
+  /** v8 独立核对只对同稿和同一沿线取景有效。 */
+  requireAlignment?: boolean;
+  alignment?: { version: number; result: Alignment | undefined };
+  /** 外景随稿失效。室内还必须绑定同一次有效的实际机位。 */
+  shots?: { version: number; turns: Map<string, number>; urls: Map<string, string> };
+  verdict?: { version: number; decision: 'keep' | 'revise' | 'pending'; report: string };
   repairs?: StudioRepairs;
+  /** 仅为开工前输入，严禁用作通行凭据。 */
+  preflight?: { turn: number; points: readonly ProbePoint[]; text: string };
   /** 模型明确走通过的路径，供改稿后提前检查回归。不能充当新稿的提交凭据。 */
   itinerary?: readonly ProbePoint[];
   /** 上次实测路线在哪一稿仍走得通。跨稿保留失败次数，避免把新支线误当必达目标。 */
   itineraryVersion?: number;
   failedItineraries?: number;
+  accessIntervention?: number;
   inspections?: { readonly version: number; readonly count: number };
   routeHint?: { readonly turn: number; readonly version: number; readonly text: string };
   /** 仅记录当前模型最后一次成功的有向行走检查。 */
@@ -177,7 +197,20 @@ export function initialToolState(seedCode?: string): ToolState {
 
 export interface ToolContext {
   readonly studio?: boolean;
+  readonly selection?: boolean;
+  readonly observer?: boolean;
+  readonly legacyPassage?: boolean;
+  readonly sweepPassage?: boolean;
+  readonly diagonal?: boolean;
+  readonly illumination?: boolean;
+  readonly nightReview?: boolean;
+  readonly waypointLight?: boolean;
+  readonly identityReview?: boolean;
+  readonly preflight?: boolean;
+  readonly requireStableSupport?: boolean;
   readonly requireRoute?: boolean | 'built';
+  /** 新运行缺省采用现行版本，旧记录回放时显式指定原版本。 */
+  readonly routeView?: NonNullable<ProbeInput['routeView']>;
   readonly store: RunWriter;
   readonly turn: number;
   readonly seed: number;
@@ -306,6 +339,12 @@ function checkCacheKey(state: ToolState, ctx: ToolContext): string {
     massingDocuments: state.massingDocuments,
     checkContext: {
       inspectAssembly: check.inspectAssembly ?? false,
+      requireRetention: check.requireRetention ?? false,
+      strictBell: check.strictBell ?? false,
+      fixtureAudit: check.fixtureAudit ?? false,
+      refill: check.refill ?? false,
+      conciseHints: check.conciseHints ?? false,
+      requireWallSupport: check.requireWallSupport ?? false,
       gates: check.gates ?? null,
       interfaces: check.interfaces ?? null,
       expectedObjects: check.expectedObjects ?? null,
@@ -326,6 +365,7 @@ function cachedResult(cached: CachedCheckResult): CheckResult {
     apiCalls: cached.apiCalls,
     measures: cached.measures,
     ...(cached.gates === undefined ? {} : { gates: cached.gates }),
+    ...(cached.unstableSupport ? { unstableSupport: cached.unstableSupport } : {}),
     ...(cached.placementWarning ? { placementWarning: cached.placementWarning } : {}),
     ...(cached.elevation === undefined ? {} : { elevation: cached.elevation }),
     wallMs: 0,
@@ -376,6 +416,7 @@ async function runCheck(state: ToolState, ctx: ToolContext, out: Mutable): Promi
     run: r.run,
     ...(archiveRef === undefined ? {} : { archive: archiveRef }),
     ...(r.apiCalls === undefined ? {} : { apiCalls: { ...r.apiCalls } }),
+    ...(ctx.check.fixtureAudit && r.status === 'ok' ? { retentionClear: !r.unstableSupport } : {}),
   });
   if (out.stop !== null) return { status: r.status, text: r.text };
   if (ctx.studio) state.repairs = studioRepairs(state.repairs, draft.version, r.status, r.text);
@@ -393,7 +434,8 @@ async function runCheck(state: ToolState, ctx: ToolContext, out: Mutable): Promi
           draftVersion: draft.version,
           route,
           builtOnly: ctx.requireRoute === 'built',
-          clearPassage: ctx.requireRoute === 'built',
+          clearPassage: ctx.requireRoute === 'built' && (ctx.legacyPassage ? 'v4' : ctx.sweepPassage ? 'v6' : true),
+          ...(ctx.routeView ? { routeView: ctx.routeView } : {}),
         },
         { registry: ctx.check.registry, ...(ctx.signal === undefined ? {} : { signal: ctx.signal }) },
       );
@@ -436,6 +478,7 @@ async function runCheck(state: ToolState, ctx: ToolContext, out: Mutable): Promi
         gates: r.gates,
         elevation: r.elevation,
         placementWarning: r.placementWarning,
+        ...(r.unstableSupport ? { unstableSupport: r.unstableSupport } : {}),
       };
     } else {
       state.lastCheckResult = null;
@@ -457,6 +500,24 @@ async function runView(
   }
   const ok = state.lastOk;
   if (ok === null) return { status: 'no-archive', text: '还没有执行成功的版本，先 check_code。' };
+  // 首次发现设施风险，在消耗图片和盲评预算前让作者先查看具体位置。
+  // 同一轮运行只中断一次，近似视线不能证明游戏里一定不可用。
+  if (
+    ctx.identityReview &&
+    !state.mayDefer &&
+    state.accessIntervention === undefined &&
+    state.route?.version === ok.version &&
+    draftVersion(state) === ok.version
+  ) {
+    const risk = state.route.proof.split('\n').find((line) => line.startsWith('设施复查 '));
+    if (risk) {
+      state.accessIntervention = ok.version;
+      return {
+        status: 'rejected',
+        text: risk + '\n先核对并调整操作位。重走必经点，保留原有功能。若仅作陈设或判断不准，允许再次看图并保留待核。',
+      };
+    }
+  }
   let r: Awaited<ReturnType<typeof viewBuilding>>;
   try {
     r = await viewBuilding(
@@ -464,6 +525,7 @@ async function runView(
         archive: ok.archive,
         archiveVersion: ok.version,
         archiveHash: ok.hash,
+        ...(ctx.illumination ? { illumination: true } : {}),
         ...(state.route?.version === ok.version && state.route.walk ? { walk: state.route.walk } : {}),
         draftVersion: draftVersion(state),
         ...(views === undefined ? {} : { views }),
@@ -501,6 +563,7 @@ async function runView(
       png: blob(ctx.store, im.png),
       pixelsPerCell: im.pixelsPerCell,
       frameFill: im.frameFill,
+      ...(im.lighting ? { lighting: im.lighting } : {}),
     })),
     wallMs: Math.max(0, Math.round(r.wallMs)),
   });
@@ -508,9 +571,36 @@ async function runView(
   for (const im of r.images) state.imageBytes += im.imageBytes;
   state.images += r.images.length;
   state.lastViewVersion = ok.version;
+  if (
+    ctx.studio &&
+    focus === undefined &&
+    state.route?.version === ok.version &&
+    state.route.walk &&
+    r.images.some((im) => im.view === 'interior')
+  )
+    state.walkSeenVersion = ok.version;
+  if (ctx.selection && focus === undefined && ok.version === draftVersion(state)) {
+    if (state.shots?.version !== ok.version) state.shots = { version: ok.version, turns: new Map(), urls: new Map() };
+    for (const im of r.images) {
+      if (
+        im.view === 'cutaway' ||
+        (im.view === 'interior' && (state.route?.version !== ok.version || !state.route.walk))
+      )
+        continue;
+      if (ctx.observer) state.shots.urls.set(im.view, im.dataUrl);
+      if (!state.shots.turns.has(im.view)) state.shots.turns.set(im.view, ctx.turn);
+    }
+  }
   if (ctx.studio && focus === undefined && state.panorama?.version !== ok.version) {
     const angles = new Set(r.images.map((image) => image.view).filter((v) => v !== 'cutaway' && v !== 'interior'));
-    if (angles.size >= 2 && [...angles].some((angle) => angle.startsWith('iso-'))) {
+    const times = new Set(
+      r.images.filter((im) => im.view !== 'interior' && im.view !== 'cutaway').map((im) => im.lighting),
+    );
+    if (
+      (!ctx.illumination || (times.has('day') && times.has('night'))) &&
+      angles.size >= 2 &&
+      [...angles].some((angle) => angle.startsWith('iso-'))
+    ) {
       state.panorama = { version: ok.version, turn: ctx.turn };
     }
   }
@@ -569,6 +659,15 @@ function runSubmit(
           : '当前稿缺少最终全景复查。请调用一次不带参数的 view_building，收到两个对角视图并验看后再提交。',
     };
   }
+  if (r.accepted && ctx.requireStableSupport && state.lastCheckResult?.unstableSupport) {
+    r = {
+      accepted: false,
+      text:
+        (ctx.check.requireWallSupport
+          ? '支承未通过。修复后再测。'
+          : '当前稿存在无支承的重力方块或脚手架。修复源头再测。') + state.lastCheckResult.unstableSupport,
+    };
+  }
   if (r.accepted && ctx.requireRoute) {
     if (state.route?.version !== version) {
       r = {
@@ -578,6 +677,14 @@ function runSubmit(
     } else {
       state.note += '\n\n## 当前稿动线检查\n' + state.route.proof;
     }
+  }
+  if (r.accepted && ctx.selection && version !== null) {
+    if (state.verdict?.version === version && state.verdict.decision === 'pending')
+      state.note += '\n\n## 视觉承诺待核（未通过展示验收）\n' + state.verdict.report;
+    if (ctx.identityReview && state.verdict?.decision === 'keep' && state.route?.proof.includes('\n设施复查 '))
+      r = { accepted: false, text: '当前路线存在未复核设施。请恢复核对过的操作位置并重新 probe.route。' };
+    const issue = inspectionRequest(state, version, ctx.turn);
+    if (issue) r = { accepted: false, text: issue };
   }
   if (version !== null) {
     ctx.store.append('submit', ctx.turn, {
@@ -591,6 +698,92 @@ function runSubmit(
   return { status: r.accepted ? 'accepted' : 'rejected', text: r.text };
 }
 
+function shotsReady(state: ToolState, version: number, turn: number): boolean {
+  return (
+    state.route?.version === version &&
+    !!state.route.walk &&
+    state.panorama?.version === version &&
+    state.panorama.turn < turn &&
+    state.shots?.version === version &&
+    (state.shots.turns.get('interior') ?? Infinity) < turn
+  );
+}
+
+export function inspectionRequest(state: ToolState, version: number, turn: number): string {
+  if (state.verdict?.version === version && state.verdict.decision === 'revise')
+    return '本稿已决定返工。请 edit_code 修改最弱处，重测动线、重拍和复核。';
+  if (!shotsReady(state, version, turn))
+    return '先 probe.route 走通，再用 view_building({"views":["iso-se","iso-nw","interior"]})，等实际图像返回后才可复核。';
+  if (state.verdict?.version === version) return '';
+  return (
+    '本稿尚未复核。现在只调用一次 write_design，收到复核回执前不改稿。' +
+    INSPECTION_PROMPT +
+    (state.mayDefer
+      ? '\n已到收尾阶段。四行格式不变。若仍有视觉缺口，用【复核】待核，三项中明确写出缺口，保留实测状态并提交给玩家核查。切勿将未解决的问题写成通过。'
+      : '')
+  );
+}
+
+function registerDesign(content: string, state: ToolState, ctx: ToolContext): Done {
+  const version = draftVersion(state);
+  if (version === null) {
+    const result = conceptStep(content, ctx.turn, state.concept);
+    if (!result.ok) return { status: 'rejected', text: result.message };
+    if (
+      state.ballot === '重提' &&
+      (result.stage.winner || result.stage.proposals.trim() === state.concept?.proposals.trim())
+    )
+      return { status: 'rejected', text: '评委已退回两案。重新构思后再提。' + conceptHint() };
+    if (state.ballot && state.ballot !== '重提' && result.stage.winner !== state.ballot)
+      return { status: 'rejected', text: '独立评委已选定' + state.ballot + '案，请按票决完成决选，另一案淘汰。' };
+    delete state.ballot;
+    delete state.preflight;
+    state.concept = result.stage;
+    state.design = content;
+    state.predictions = result.stage.winner ? visualPredictions(content) : '';
+    blob(ctx.store, content);
+    return { status: 'ok', text: result.message };
+  }
+  if (!shotsReady(state, version, ctx.turn) || state.verdict?.version === version) {
+    return { status: 'rejected', text: inspectionRequest(state, version, ctx.turn) || '本稿已复核，确认后 submit。' };
+  }
+  const views = Array.from(state.shots?.turns ?? [])
+    .filter(([, turn]) => turn < ctx.turn)
+    .map(([view]) => view);
+  const review = parseInspection(content, views, state.predictions, state.mayDefer, ctx.check.conciseHints);
+  if (!review.ok) return { status: 'rejected', text: review.error + '\n' + INSPECTION_PROMPT };
+  if (ctx.nightReview && !mentionsNight(content))
+    return {
+      status: 'rejected',
+      text:
+        '在【近读】行保留两个箭头，写出“夜景”中实际亮起的部位或看不清的暗处。不得用预想代替实物。' + INSPECTION_PROMPT,
+    };
+  if (state.requireAlignment) {
+    if (ctx.identityReview && review.decision === 'keep' && state.route?.proof.includes('\n设施复查 '))
+      return {
+        status: 'rejected',
+        text: '设施使用仍有待核项，请调整路线或操作面后复测。收尾时明确写待核。' + INSPECTION_PROMPT,
+      };
+    const result = state.alignment?.version === version ? state.alignment.result : undefined;
+    if (review.decision === 'keep' && !aligned(result))
+      return { status: 'rejected', text: alignmentHint(result, !!state.mayDefer) + '\n' + INSPECTION_PROMPT };
+    if (review.decision === 'revise' && state.mayDefer && (state.revisions ?? 0) >= 2)
+      return {
+        status: 'rejected',
+        text: '已完成两次视觉返工。请用【复核】待核记录仍然存在的缺口，保留实图供核查，不再重复返工。',
+      };
+  }
+  if (review.decision === 'revise') state.revisions = (state.revisions ?? 0) + 1;
+  state.verdict = { version, decision: review.decision, report: content };
+  if (review.decision === 'pending')
+    return { status: 'pending-review', text: '已记录未验证的视觉承诺。严禁声称达标。提交时写明缺口。' };
+  // 区分复核与写入设计。原始调用已按内容寻址保留，不能用事后解释替换决选稿。
+  return {
+    status: 'reviewed',
+    text: inspectionRequest(state, version, ctx.turn) || '复核记录已保存，确认功能与余留问题后 submit。',
+  };
+}
+
 /** 参数已通过 schema 的一次调用。 */
 async function execute(
   name: ToolName,
@@ -601,6 +794,20 @@ async function execute(
   ctx: ToolContext,
   out: Mutable,
 ): Promise<Done> {
+  if (ctx.selection && (name === 'write_code' || name === 'edit_code' || name === 'massing')) {
+    if (!state.concept?.winner || state.concept.turn >= ctx.turn)
+      return { status: 'rejected', text: conceptHint(state.concept) };
+    const version = draftVersion(state);
+    if (version === null && ctx.preflight && (!state.preflight || state.preflight.turn >= ctx.turn))
+      return { status: 'rejected', text: PREFLIGHT_PROMPT };
+    if (
+      !(ctx.requireStableSupport && state.lastCheckResult?.unstableSupport) &&
+      version !== null &&
+      shotsReady(state, version, ctx.turn) &&
+      state.verdict?.version !== version
+    )
+      return { status: 'rejected', text: inspectionRequest(state, version, ctx.turn) };
+  }
   switch (name) {
     case 'write_code': {
       // schema 已校验 code 为 string
@@ -654,6 +861,20 @@ async function execute(
       return { status: 'ok', text: result.text };
     }
     case 'probe': {
+      if (
+        ctx.preflight &&
+        draftVersion(state) === null &&
+        state.concept?.winner &&
+        state.concept.turn < ctx.turn &&
+        args['route']
+      ) {
+        const points = args['route'] as readonly ProbePoint[];
+        const text = routePreflight(points);
+        if (!text)
+          return { status: 'invalid-input', text: '至少要有两个不同且在坐标范围内的脚点。' + PREFLIGHT_PROMPT };
+        state.preflight = { turn: ctx.turn, points, text };
+        return { status: 'preflight', text };
+      }
       const ok = state.lastOk;
       if (ok === null) return { status: 'no-archive', text: '还没有执行成功的版本，先 check_code。' };
       // schema 已校验 points / box / section / route 恰好一个。
@@ -662,7 +883,18 @@ async function execute(
         archiveVersion: ok.version,
         draftVersion: draftVersion(state),
         builtOnly: ctx.requireRoute === 'built',
-        clearPassage: ctx.studio === true && ctx.requireRoute === 'built',
+        clearPassage:
+          ctx.studio === true &&
+          ctx.requireRoute === 'built' &&
+          (ctx.legacyPassage ? 'v4' : ctx.sweepPassage ? 'v6' : true),
+        ...(ctx.routeView ? { routeView: ctx.routeView } : {}),
+        ...(ctx.observer ? { reviewAccess: true } : {}),
+        ...(ctx.identityReview ? { identityReview: true } : {}),
+        ...(ctx.waypointLight ? { waypointLight: true } : {}),
+        ...(ctx.check.refill ? { refill: true } : {}),
+        ...(ctx.nightReview ? { nightReview: true } : {}),
+        ...(ctx.diagonal ? { diagonal: true } : {}),
+        ...(ctx.illumination ? { illumination: true } : {}),
         ...(args['route'] === undefined ? {} : { route: args['route'] as readonly ProbePoint[] }),
         ...(args['points'] === undefined ? {} : { points: args['points'] as readonly ProbePoint[] }),
         ...(args['box'] === undefined ? {} : { box: args['box'] as ProbeBox }),
@@ -681,6 +913,18 @@ async function execute(
         else state.routeHint = { turn: ctx.turn, version: ok.version, text: r.routeHint };
       }
       if (input.route !== undefined && ctx.requireRoute) {
+        if (
+          ctx.selection &&
+          state.shots?.version === ok.version &&
+          (!r.routePassed || canonicalJson(r.walk ?? null) !== canonicalJson(state.route?.walk ?? null))
+        ) {
+          state.shots.turns.delete('interior');
+          state.shots.urls.delete('interior');
+          delete state.walkSeenVersion;
+          delete state.alignment;
+          if (state.verdict?.decision === 'keep' || (state.requireAlignment && state.verdict?.decision === 'pending'))
+            delete state.verdict;
+        }
         if (r.routePassed === true) {
           state.route = { version: ok.version, proof: r.text, ...(r.walk ? { walk: r.walk } : {}) };
           if (ctx.studio && ok.version === draftVersion(state)) {
@@ -703,6 +947,8 @@ async function execute(
         return { status: 'rejected', text: '已确认的设计文档只读。请用 read_design 核对，施工记录写入 plan。' };
       // schema 已校验 content 为非空字符串
       const content = args['content'] as string;
+      if (ctx.selection) return registerDesign(content, state, ctx);
+      if (ctx.studio && draftVersion(state) === null) state.predictions = visualPredictions(content);
       state.design = content;
       blob(ctx.store, content); // 存 blob 留痕（事件里不再单独记设计文档）
       return { status: 'ok', text: `已写入设计文档，${String(content.length)} 字符。` };

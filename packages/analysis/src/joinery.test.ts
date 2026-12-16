@@ -5,7 +5,8 @@ import { XZ_MAX, XZ_MIN, Y_MAX } from '@pg/core/coord';
 import type { Grid } from '@pg/core/grid';
 
 import { gridOf } from './fixtures.test.ts';
-import { joineryHints } from './joinery.ts';
+import { loadRegistry } from '@pg/blocks/load';
+import { interactionHints, joineryHints } from './joinery.ts';
 
 test('测量相邻模型间的竖向留空，提供各自状态、方位和坐标', () => {
   const [hint] = joineryHints(
@@ -129,4 +130,42 @@ test('同类聚合，限制两条，交换写入顺序仍确定，世界边界�
   assert.match(hints[1] ?? '', /15\/16 格/);
   assert.deepEqual(joineryHints(gridOf([])), []);
   assert.deepEqual(joineryHints({ size: 500_001, cells: () => assert.fail('超限不遍历') } as unknown as Grid), []);
+});
+
+test('操作面提示只取六面都是整格模型的设施，排除开口、半格与普通墙心', () => {
+  const registry = loadRegistry();
+  for (const [center, cap, expected] of [
+    ['barrel', 'stone', 1],
+    ['barrel', 'oak_slab', 0],
+    ['crafting_table', 'stone', 1],
+    ['stone', 'stone', 0],
+  ] as const) {
+    const grid = gridOf([
+      [0, 2, 0, center],
+      [0, 3, 0, cap],
+      [0, 1, 0, 'stone'],
+      [1, 2, 0, 'stone'],
+      [-1, 2, 0, 'stone'],
+      [0, 2, -1, 'stone'],
+      [0, 2, 1, 'stone'],
+    ]);
+    const hints = interactionHints(grid, registry);
+    assert.equal(hints.length, expected);
+    if (expected) assert.match(hints[0] ?? '', /\[0,2,0\].*六面.*站位/u);
+  }
+  assert.deepEqual(
+    interactionHints(
+      gridOf([
+        [XZ_MAX, 2, 0, 'barrel'],
+        [XZ_MAX, 3, 0, 'stone'],
+        [XZ_MAX, 1, 0, 'stone'],
+        [XZ_MAX - 1, 2, 0, 'stone'],
+        [XZ_MAX, 2, -1, 'stone'],
+        [XZ_MAX, 2, 1, 'stone'],
+        [0, 3, 2, 'stone'],
+      ]),
+      registry,
+    ),
+    [],
+  );
 });

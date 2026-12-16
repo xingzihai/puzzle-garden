@@ -1,6 +1,6 @@
 {
   "name": "puzzle-garden",
-  "version": "0.4.0-alpha.2",
+  "version": "0.4.0-alpha.3",
   "private": true,
   "type": "module",
   "description": "一句自然语言需求 → 可施工的体素建筑：LLM agent、沙箱、几何 / 分析 / 渲染与建模截图。",
@@ -46,6 +46,7 @@
     "studio:contest": "node --env-file-if-exists=.env tools/studio-contest.ts",
     "studio:live": "node --env-file=.env packages/agent/src/cli.ts --live --prompt-variant studio",
     "studio:gallery": "node tools/studio-gallery.ts",
+    "studio:light": "node tools/studio-light.ts",
     "studio:load": "node tools/studio-load.ts",
     "studio:panel": "node tools/studio-panel.ts",
     "studio:acceptance": "node tools/studio-acceptance.ts",
@@ -64,7 +65,7 @@
     "typescript-eslint": "8.76.0",
     "zod": "4.6.7"
   },
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "xingzihai",
   "repository": {
     "type": "git",

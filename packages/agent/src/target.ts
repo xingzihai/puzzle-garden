@@ -65,6 +65,11 @@ export interface TargetTurn {
 }
 
 export interface TargetSession {
+  /** 同次空稿运行的最新施工记录。未通过检查或正在看图时禁止折叠。 */
+  readonly checkpoint?: () => string | undefined;
+  /** 独立看图占一轮，执行器统一计费。返回的数据只可作观察，不可触发工具。 */
+  readonly designOnly?: () => boolean;
+  readonly observer?: () => { messages: Message[]; note: (content: string) => string } | undefined;
   /** 目标可在实物可供评审、或反复施工报错时申请推理，预算与窗口仍由 runner 统一控制。 */
   readonly requestThinking?: () => boolean;
   /**

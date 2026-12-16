@@ -464,6 +464,32 @@ describe('checkCode 指定接口（离线事实，不作门槛）', () => {
 });
 
 describe('checkCode 门槛（AGENT-SPEC §5.1）', () => {
+  it('v16 在开洞覆盖后按最终格验门，骨架通过也保留失配诊断。v15 沿用配对提醒', async () => {
+    const host = createWorld(registry.table);
+    const w = host.world;
+    w.set(0, 0, 0, 'stone');
+    w.set(0, 2, 0, 'air', 'opening');
+    w.set(0, 1, 0, 'oak_door[half=lower]');
+    w.set(0, 2, 0, 'oak_door[half=upper]');
+    const { grid } = host.compose();
+    assert.equal(grid.get(0, 2, 0), undefined);
+    const build: Built = { grid, hash: hashGrid(grid), archive: writeArchive(grid, API_VERSION) };
+    const { deps } = depsOf({ run: () => Promise.resolve(okRun(build)), gates: { forbidApis: ['plinth'] } });
+    const input = { code: 'x', version: 1, seed: 0 };
+    const before = { ...deps, inspectAssembly: true, requireWallSupport: true };
+    const prior = await checkCode(input, before);
+    assert.equal(prior.unstableSupport, undefined);
+    assert.match(prior.placementWarning ?? '', /两半无法配对/u);
+    const current = await checkCode(input, { ...before, requireRetention: true });
+    assert.equal(current.status, 'ok');
+    assert.equal(current.gates?.passed, true);
+    assert.ok(current.unstableSupport);
+    assert.match(current.unstableSupport, /upper.*\[0,2,0\].*写为空气/u);
+    assert.ok(current.text.includes(current.unstableSupport));
+    assert.doesNotMatch(current.text, /两半无法配对/u);
+    assert.deepEqual(current.archive, prior.archive);
+  });
+
   it('配了 gates：门槛行插在首行之后、测量段之前，CheckResult.gates 正确', async () => {
     const build = built();
     const { deps } = depsOf({ run: () => Promise.resolve(okRun(build)), gates: { forbidApis: ['plinth'] } });
@@ -982,4 +1008,44 @@ describe('checkCode 质量事实（仅报告，不改 gates / submit / status）
     });
     assert.equal(submitted.accepted, true);
   });
+});
+
+describe('v19 实物保留', () => {
+  for (const keep of [false, true]) {
+    it(keep ? '同种仍有实物时提醒检查裁切' : '整组被先前空气覆盖时拦截提交且保留原稿', async () => {
+      const host = createWorld(registry.table);
+      host.world.set(0, 0, 0, 'stone');
+      host.world.set(0, 1, 0, 'air');
+      host.world.set(0, 1, 0, 'barrel');
+      if (keep) host.world.set(1, 1, 0, 'barrel');
+      const { grid, overlapSummary } = host.compose();
+      const base = okRun({ grid, hash: hashGrid(grid), archive: writeArchive(grid, API_VERSION) });
+      if (base.kind !== 'ok') throw new Error('需要成功的检查夹具');
+      const { deps } = depsOf({ run: () => Promise.resolve({ ...base, report: { ...base.report, overlapSummary } }) });
+      const input = { code: 'x', version: 1, seed: 0 };
+      const legacy = await checkCode(input, deps);
+      assert.doesNotMatch(legacy.text, /后写的功能件/u);
+      const result = await checkCode(input, { ...deps, fixtureAudit: true });
+      assert.match(result.text, /barrel \[0,1,0\].*挖空覆盖/u);
+      assert.equal(Boolean(result.unstableSupport), !keep);
+      assert.deepEqual(result.archive, legacy.archive);
+    });
+  }
+});
+it('同层先回填再清除会反馈具体写入，允许主动移除，旧协议不变', async () => {
+  const host = createWorld(registry.table);
+  host.world.set(0, 0, 0, 'stone');
+  host.world.set(0, 1, 0, 'barrel', 'opening');
+  host.world.set(0, 1, 0, 'air');
+  const { grid, overlapSummary } = host.compose();
+  const base = okRun({ grid, hash: hashGrid(grid), archive: writeArchive(grid, API_VERSION) });
+  if (base.kind !== 'ok') throw new Error('需要成功的检查夹具');
+  const { deps } = depsOf({ run: () => Promise.resolve({ ...base, report: { ...base.report, overlapSummary } }) });
+  const input = { code: 'x', version: 1, seed: 0 };
+  const prior = await checkCode(input, { ...deps, fixtureAudit: true });
+  const fresh = await checkCode(input, { ...deps, fixtureAudit: true, refill: true });
+  assert.doesNotMatch(prior.text, /同层复查/u);
+  assert.match(fresh.text, /同层复查[\s\S]*barrel \[0,1,0\]/u);
+  assert.equal(fresh.unstableSupport, undefined);
+  assert.deepEqual(fresh.archive, prior.archive);
 });

@@ -273,7 +273,7 @@ function digest(content: string): string {
   return "'sha256-" + createHash('sha256').update(content).digest('base64') + "'";
 }
 
-function walk(grid: Grid, registry: BlockRegistry, points: readonly Point[]) {
+function walk(grid: Grid, registry: BlockRegistry, points: readonly Point[], clearPassage: true | 'v6') {
   const path: Point[] = [],
     stops = [0];
   let up = 0,
@@ -286,7 +286,7 @@ function walk(grid: Grid, registry: BlockRegistry, points: readonly Point[]) {
     points.map(([x, y, z]) => ({ x, y, z })),
     {
       builtOnly: true,
-      clearPassage: true,
+      clearPassage,
       onPath: (walk, leg) => {
         for (const [i, { x, y, z }] of walk.entries()) {
           if (i === 0 && leg > 0) continue;
@@ -315,11 +315,12 @@ export function studioRouteTour(
   grid: Grid,
   registry: BlockRegistry,
   points: readonly Point[],
+  clearPassage: true | 'v6' = true,
 ): { html: string; returnPassed: boolean } | undefined {
   if (points.length < 2 || points.length > 8 || !Array.from(points).every(valid)) return;
-  const outward = walk(grid, registry, points);
+  const outward = walk(grid, registry, points, clearPassage);
   if (outward.failure) return;
-  const back = walk(grid, registry, [...points].reverse());
+  const back = walk(grid, registry, [...points].reverse(), clearPassage);
   const routes = back.failure ? [outward] : [outward, back];
   const steps = String(outward.path.length - 1);
   const { up, down } = outward;

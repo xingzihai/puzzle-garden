@@ -16,6 +16,7 @@
     "./quality-facts": "./src/quality-facts.ts",
     "./reach": "./src/reach.ts",
     "./reach-targets": "./src/reach-targets.ts",
+    "./retention": "./src/retention.ts",
     "./roof-profile": "./src/roof-profile.ts",
     "./seams": "./src/seams.ts",
     "./symmetry": "./src/symmetry.ts"

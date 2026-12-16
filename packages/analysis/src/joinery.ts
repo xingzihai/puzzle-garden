@@ -2,8 +2,9 @@
  * 稀疏扫描局部搭接。已有整层断面、悬空连通性分析，这里只找相邻格间的模型留空。
  * 只作看图提示，不判断设计意图、承重、可通行性或放置后会不会脱落。
  */
+import type { BlockRegistry } from '@pg/blocks/registry';
 import type { BlockState } from '@pg/core/block-state';
-import { XZ_MAX, XZ_MIN, Y_MAX } from '@pg/core/coord';
+import { XZ_MAX, XZ_MIN, Y_MAX, Y_MIN } from '@pg/core/coord';
 import type { Cell, Grid } from '@pg/core/grid';
 
 const MAX_CELLS = 500_000;
@@ -118,4 +119,46 @@ export function joineryHints(grid: Grid): string[] {
       const { a, b, side, view } = sample;
       return `搭接复核（同类 ${String(count)} 处）${at(a)} ${side}邻 ${at(b)}，${reason}。若需相连，请用 ${view} 核对。`;
     });
+}
+
+const SERVICES = new Set([
+  'barrel',
+  'chest',
+  'trapped_chest',
+  'ender_chest',
+  'crafting_table',
+  'smithing_table',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+  'cartography_table',
+  'loom',
+  'stonecutter',
+  'grindstone',
+  'brewing_stand',
+  'enchanting_table',
+]);
+
+/** 只提示相邻六面都被整格模型遮住的设施。既不能推断空面可用，也不替代游戏内交互。 */
+export function interactionHints(grid: Grid, registry: BlockRegistry): string[] {
+  if (grid.size < 7 || grid.size > MAX_CELLS) return [];
+  let count = 0;
+  let sample: Cell | undefined;
+  const covered = (cell: Cell | undefined) => !!cell && registry.info(cell.state).shape === 'cube';
+  for (const a of grid.cells()) {
+    if (!SERVICES.has(a.state.name) || a.y === Y_MIN || a.y === Y_MAX) continue;
+    if (!covered(grid.get(a.x, a.y - 1, a.z)) || !covered(grid.get(a.x, a.y + 1, a.z))) continue;
+    if (!SIDES.every(([dx, dz]) => covered(neighbor(grid, a, dx, dz)))) continue;
+    count++;
+    if (!sample || earlier(a, sample) < 0) sample = a;
+  }
+  return sample
+    ? [
+        '使用面复核（同类 ' +
+          String(count) +
+          ' 处）' +
+          at(sample) +
+          ' 六面相邻格均为整块模型。若要操作，需露出可瞄准的面并留出站位，按实际路线核对。仅作装饰时不要声称已可用。',
+      ]
+    : [];
 }

@@ -10,6 +10,7 @@
 
 import type { RenderRequest, RenderResult, RenderVersion, RenderedView, ViewFocus, ViewName } from '@pg/render/render';
 
+import { constructionLight } from './lighting.ts';
 import { IMAGE_BYTES_HARD, viewAllowed } from '@pg/agent/guards/image';
 import { VIEW_NAMES, ViewBuildingArgs } from '@pg/agent/tools/schemas';
 
@@ -47,6 +48,7 @@ export interface ViewImage {
   readonly pixelsPerCell: number;
   readonly frameFill: number;
   readonly description: string;
+  readonly lighting?: 'day' | 'night';
   /** data URL 中 base64 部分的字符数（不含前缀），用于当前保留图片预算。 */
   readonly imageBytes: number;
   readonly dataUrl: string;
@@ -67,6 +69,7 @@ export interface ViewInput {
   readonly archiveHash: string;
   /** 当前稿版本；与 archiveVersion 不同时说明图是旧版。 */
   readonly draftVersion: number | null;
+  readonly illumination?: boolean;
   readonly views?: readonly ViewName[];
   readonly walk?: RenderRequest['walk'];
   /** 指定时只看半开盒 [min,max) 中的方块，不算全景。 */
@@ -148,7 +151,7 @@ function focusLabel(focus: ViewFocus): string {
   return `局部裁剪（非全景），[${focus.min.join(',')}] ≤ [x,y,z] < [${focus.max.join(',')}]`;
 }
 
-function descriptionOf({ view, pixelsPerCell, camera, focus, interiorSource }: RenderedView): string {
+function descriptionOf({ view, pixelsPerCell, camera, focus, interiorSource, lighting }: RenderedView): string {
   const projection =
     camera.fov === undefined
       ? `正交，1 格 ≈ ${String(Math.round(pixelsPerCell))} 像素`
@@ -162,13 +165,14 @@ function descriptionOf({ view, pixelsPerCell, camera, focus, interiorSource }: R
           ? '沿本版已核对的路径向前看，近似玩家视高，不验证游戏内通行'
           : VIEW_LABELS[view];
   // 保留视角名前缀以便 retainViewImages 正常淘汰旧图。
-  return `${view}（${label}，${projection}）${focus === undefined ? '' : focusLabel(focus)}`;
+  return `${view}（${lighting === 'night' ? '夜景，' : lighting === 'day' ? '日景，' : ''}${label}，${projection}）${focus === undefined ? '' : focusLabel(focus)}`;
 }
 
 function toViewImage(view: RenderedView): ViewImage {
   const b64 = base64(view.png);
   return {
     view: view.view,
+    ...(view.lighting === 'day' || view.lighting === 'night' ? { lighting: view.lighting } : {}),
     ...(view.focus === undefined ? {} : { focus: view.focus }),
     png: view.png,
     sha256: view.sha256,
@@ -335,11 +339,12 @@ export async function viewBuilding(input: ViewInput, deps: ViewDeps): Promise<Vi
   const region = focusKey(focus);
   const walk =
     !focus && views.includes('interior') && input.archiveVersion === input.draftVersion ? input.walk : undefined;
-  const key = `${input.archiveHash}|${views.join(',')}|${String(ITERATE.width)}x${String(ITERATE.height)}${region}${walk ? '|walk=' + JSON.stringify(walk) : ''}`;
+  const conditions = input.illumination ? views.map(constructionLight) : undefined;
+  const key = `${conditions ? 'light1:' + conditions.join(',') + '|' : ''}${input.archiveHash}|${views.join(',')}|${String(ITERATE.width)}x${String(ITERATE.height)}${region}${walk ? '|walk=' + JSON.stringify(walk) : ''}`;
   const cached = deps.cache?.get(key);
   if (
     cached?.length === views.length &&
-    cached.every((im, i) => im.view === views[i] && focusKey(im.focus) === region)
+    cached.every((im, i) => im.view === views[i] && im.lighting === conditions?.[i] && focusKey(im.focus) === region)
   ) {
     throwIfAborted(deps.signal);
     if (cached.reduce((sum, im) => sum + im.imageBytes, 0) > remaining) return imageBudget(overBudget);
@@ -348,6 +353,7 @@ export async function viewBuilding(input: ViewInput, deps: ViewDeps): Promise<Vi
 
   const request: RenderRequest = {
     views: [...views],
+    ...(conditions ? { conditions } : {}),
     width: ITERATE.width,
     height: ITERATE.height,
     ...(walk ? { walk } : {}),
@@ -360,6 +366,17 @@ export async function viewBuilding(input: ViewInput, deps: ViewDeps): Promise<Vi
   const result = await raceWithAbort(renderPromise, deps.signal);
   throwIfAborted(deps.signal);
   if (result.kind !== 'ok') return failureFromRender(result, started, deps, focus);
+  if (
+    conditions &&
+    (result.images.length !== views.length ||
+      result.images.some((im, i) => im.lighting !== conditions[i] || im.view !== views[i]))
+  )
+    return failureFromRender(
+      { kind: 'page-error', detail: '昼夜机位或光照回执不符。', wallMs: result.wallMs },
+      started,
+      deps,
+      focus,
+    );
   if (result.images.some((im) => focusKey(im.focus) !== region))
     return failureFromRender(
       { kind: 'page-error', detail: '返回图像与请求的 focus 范围不符。', wallMs: result.wallMs },

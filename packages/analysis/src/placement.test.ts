@@ -1,11 +1,62 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { it } from 'node:test';
-import { XZ_MAX, XZ_MIN, Y_MAX } from '@pg/core/coord';
-import { gridOf, registry } from './fixtures.test.ts';
+import { XZ_MAX, XZ_MIN, Y_MAX, Y_MIN } from '@pg/core/coord';
+import { box, gridOf, registry } from './fixtures.test.ts';
 import { measureQualityFacts } from './quality-facts.ts';
 import { measurePlacementRisks, placementHint, supportsLight } from './placement.ts';
 import support from './support-1.20.1.json' with { type: 'json' };
+
+it('脚手架失去底托会连片脱落，伪造 distance 或贴墙、顶挂都不能传力', () => {
+  const grid = gridOf([
+    ...box(0, 1, 0, 1, 3, 0, 'scaffolding[distance=0]'),
+    [0, 4, 0, 'stone'],
+    [2, 3, 0, 'stone'],
+    [XZ_MIN, Y_MIN, XZ_MAX, 'scaffolding'],
+  ]);
+  const issues = measurePlacementRisks(grid);
+  assert.deepEqual(
+    issues.map((s) => [s.kind, s.count]),
+    [['scaffold', 7]],
+  );
+  assert.match(placementHint(issues), /脚手架.*6 格.*\[0,1,0\] scaffolding/u);
+});
+
+it('脚手架沿四向累计六格，转角和向上继承距离，合法跨度从另一端支承也可成立', () => {
+  const frame = [
+    ...box(0, 1, 0, 3, 1, 0, 'scaffolding'),
+    ...box(3, 2, 0, 3, 8, 0, 'scaffolding'),
+    ...box(3, 8, 1, 3, 8, 4, 'scaffolding'),
+  ];
+  const issues = measurePlacementRisks(gridOf([...frame, [0, 0, 0, 'stone']]));
+  assert.deepEqual(issues, [{ kind: 'scaffold', count: 1, examples: ['[3,8,4] scaffolding'] }]);
+  const twoSupports = gridOf([...frame.reverse(), [3, 7, 4, 'glass'], [0, 0, 0, 'stone']]);
+  assert.deepEqual(measurePlacementRisks(twoSupports), []);
+});
+
+it('脚手架检查顶面，斜接和向下悬挂不算支承，稳定脚手架的默认 distance 不误报', () => {
+  const problems = measurePlacementRisks(
+    gridOf([
+      [0, 0, 0, 'oak_slab[type=top]'],
+      [0, 1, 0, 'scaffolding'],
+      [1, 0, 1, 'oak_slab'],
+      [1, 1, 1, 'scaffolding'],
+      [0, 2, 0, 'scaffolding'],
+      [-1, 2, 0, 'scaffolding'],
+      [-1, 1, 0, 'scaffolding'],
+      [-1, 0, 0, 'scaffolding'],
+      [XZ_MAX, Y_MAX - 1, XZ_MIN, 'stone'],
+      [XZ_MAX, Y_MAX, XZ_MIN, 'scaffolding'],
+    ]),
+  );
+  assert.deepEqual(problems, [
+    {
+      kind: 'scaffold',
+      count: 2,
+      examples: ['[-1,0,0] scaffolding', '[1,1,1] scaffolding'],
+    },
+  ]);
+});
 
 it('从原版状态表逐格回放箱盖查询，完整重建 1.20.1 实测结果摘要', () => {
   const rows: string[] = [];
@@ -408,4 +459,95 @@ it('四向墙钮和拉杆核对背面，楼梯两格净空上悬灯提示跳跃�
     ],
   );
   assert.match(placementHint(risks), /stone_button.*背后 \[0,2,0\]/u);
+});
+
+it('浮冰上的雪层与岩浆块上方水源均可定位，完整雪块、流水与普通池底不误报', () => {
+  const risks = measurePlacementRisks(
+    gridOf([
+      [0, 0, 0, 'packed_ice'],
+      [0, 1, 0, 'snow'],
+      [1, 0, 0, 'packed_ice'],
+      [1, 1, 0, 'snow_block'],
+      [2, 0, 0, 'snow_block'],
+      [2, 1, 0, 'snow'],
+      [5, 0, 0, 'magma_block'],
+      [5, 1, 0, 'water'],
+      [5, 2, 0, 'water'],
+      [6, 0, 0, 'magma_block'],
+      [6, 1, 0, 'water[level=1]'],
+      [7, 0, 0, 'stone'],
+      [7, 1, 0, 'water'],
+    ]),
+  );
+  const hint = placementHint(risks);
+  assert.equal(risks.find((r) => r.kind === 'attachment')?.count, 1);
+  assert.match(hint, /\[0,1,0\] snow.*packed_ice/u);
+  assert.match(hint, /\[5,1,0\] water.*气泡柱/u);
+  assert.equal(hint.split('气泡柱').length, 2);
+});
+it('原版空地更新后脱落的薄层需要实物支点，整块、顶部半砖与墙扇分开处理', () => {
+  const risks = measurePlacementRisks(
+    gridOf([
+      [0, 1, 0, 'spruce_slab'],
+      [0, 2, 0, 'snow'],
+      [1, 1, 0, 'spruce_slab[type=top]'],
+      [1, 2, 0, 'snow'],
+      [2, 1, 0, 'chest'],
+      [2, 2, 0, 'dead_tube_coral_fan[waterlogged=false]'],
+      [3, 1, 0, 'dead_tube_coral_block'],
+      [3, 2, 0, 'dead_tube_coral_fan[waterlogged=false]'],
+      [4, 2, 0, 'dead_tube_coral_wall_fan[waterlogged=false]'],
+    ]),
+  );
+  assert.equal(risks.find((r) => r.kind === 'attachment')?.count, 2);
+  assert.match(placementHint(risks), /snow 下方为 spruce_slab.*dead_tube_coral_fan.*下方为 chest/u);
+});
+
+it('新版只单列悬空壁挂件。地面附件、非空气背衬和旧版回执不误入阻断项', () => {
+  const unsupported = gridOf([
+    [0, 1, 0, 'spruce_wall_sign'],
+    [1, 1, 0, 'wall_torch[facing=east]'],
+    [5, 1, 0, 'torch'],
+    [3, 1, 0, 'ladder[facing=west]'],
+    [7, 1, 0, 'wall_torch[facing=east]'],
+    [6, 1, 0, 'stone'],
+  ]);
+  const old = measurePlacementRisks(unsupported);
+  assert.equal(
+    old.some((r) => r.kind === 'detachedWall'),
+    false,
+  );
+  const next = measurePlacementRisks(unsupported, { separateDetachedWalls: true });
+  assert.equal(next.find((r) => r.kind === 'detachedWall')?.count, 2);
+  assert.equal(
+    next.find((r) => r.kind === 'attachment')?.count,
+    (old.find((r) => r.kind === 'attachment')?.count ?? 0) - 2,
+  );
+  const stable = gridOf([
+    [0, 1, 0, 'spruce_wall_sign'],
+    [0, 1, 1, 'stone'],
+    [3, 2, 0, 'wall_torch[facing=east]'],
+    [2, 2, 0, 'stone'],
+  ]);
+  assert.deepEqual(measurePlacementRisks(stable, { separateDetachedWalls: true }), []);
+});
+
+it('上下安装的开关只在指定支承为空时报告，兼容旧试放协议', () => {
+  const grid = gridOf([
+    [0, 1, 0, 'oak_button[face=ceiling]'],
+    [0, 0, 0, 'stone'],
+    [1, 1, 0, 'lever[face=floor]'],
+    [1, 2, 0, 'stone'],
+    [2, 1, 0, 'stone_button[face=ceiling]'],
+    [2, 2, 0, 'stone'],
+    [3, 1, 0, 'lever[face=floor]'],
+    [3, 0, 0, 'stone'],
+  ]);
+  assert.deepEqual(measurePlacementRisks(grid), []);
+  const r = measurePlacementRisks(grid, { checkControls: true });
+  assert.deepEqual(
+    r.map((x) => [x.kind, x.count]),
+    [['detachedControl', 2]],
+  );
+  assert.match(placementHint(r), /上方为空气.*下方为空气/u);
 });

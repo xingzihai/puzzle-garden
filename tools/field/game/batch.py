@@ -76,6 +76,7 @@ def main():
     parser.add_argument("sources", type=Path, nargs="+")
     parser.add_argument("--out", type=Path, required=True, help="new directory, must not exist")
     parser.add_argument("--interactions", action="store_true", help="include sampled menu probes in strict checks")
+    parser.add_argument("--lighting", action="store_true", help="include native light measurements")
     args = parser.parse_args()
     out = args.out
     labels = stage(args.sources, out)
@@ -85,6 +86,8 @@ def main():
         flags = ["--ticked"]
         if mode == "ground":
             flags.append("--ground")
+        if args.lighting:
+            flags.append("--lighting")
         if args.interactions:
             flags.append("--interactions")
         status[mode] = run(out / (mode + ".log"), "field.py", *flags, *folders)
@@ -92,6 +95,8 @@ def main():
             save(out / "status.json", status)
             return 2
     flags = ["--require-interactions"] if args.interactions else []
+    if args.lighting:
+        flags.append("--require-lighting")
     status["analysis"] = run(out / "analyze.log", "analyze.py", "--strict", "--require-ticks", *flags,
                              "--cases", out / "cases", out / "ground.log", out / "lifted.log")
     print((out / "analyze.log").read_text(), end="")

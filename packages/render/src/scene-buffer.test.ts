@@ -306,3 +306,24 @@ test('语义墙体包围盒独立于外挑景物，按首层最大完整墙组�
   assert.equal(scene.kind, 'ok');
   assert.deepEqual(scene.room, { min: [0, 1, 0], max: [8, 4, 8] });
 });
+
+test('负起点局部保留地下、被覆盖的基底和负坐标原点，不改变全景', () => {
+  const grid = gridOf([
+    [0, -5, 0, 'stone'],
+    [0, -1, 0, 'glass'],
+    [0, 0, 0, 'stone'],
+    [0, 1, 0, 'stone'],
+  ]);
+  const full = buildScene(grid, registry, 1);
+  assert.equal(full.kind, 'ok');
+  assert.equal(full.stats.belowGround, 3);
+  const cut = buildScene(grid, registry, 2, undefined, true, { min: [0, -5, 0], max: [1, 0, 1] });
+  assert.equal(cut.kind, 'ok');
+  assert.equal(cut.stats.cells, 2);
+  assert.deepEqual(cut.bbox, { min: [0, -5, 0], max: [0, -1, 0] });
+  const mixed = buildScene(grid, registry, 3, undefined, true, { min: [0, -1, 0], max: [1, 2, 1] });
+  assert.equal(mixed.kind, 'ok');
+  assert.equal(mixed.stats.cells, 3);
+  assert.equal(mixed.stats.belowGround, 0);
+  assert.deepEqual(buildScene(grid, registry, 1), full);
+});

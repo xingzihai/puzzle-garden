@@ -4,7 +4,13 @@
 
 拼图花园是一个面向体素建筑（Minecraft 1.20.1 方块体系）的多层系统：交互层把自然语言需求整理成需求图、设计意图与建筑方案；构建层把确认后的方案编译成施工简报，交给带工具循环的 LLM agent 在沙箱里写 TypeScript 建造代码；几何、分析、渲染与评审层负责把结果变成可测量、可看图、可交付的体素存档。
 
-当前版本：`0.4.0-alpha.2`（Apache-2.0，非 Mojang / DeepSeek 官方产品）。
+**0.4.0-alpha.3 · 源码公开，个人私用免费，商业使用须付费授权。**
+
+免费范围仅限自然人为本人私人、非商业目的使用。企业内部使用、商业部署、接单生成和商业代码复用须事先签订书面许可合同并按约付费。已按 Apache-2.0 授权的旧内容仍适用原条款。
+
+[个人使用许可](LICENSE) · [商业授权与申请](COMMERCIAL.md) · [历史版本与第三方声明](THIRD_PARTY_NOTICES.md)
+
+Source available for private, noncommercial use by individuals. [Commercial licensing and earlier versions](COMMERCIAL.md#english-summary).
 
 ## 让 DeepSeek 从文字独立建造
 
@@ -14,7 +20,11 @@
 PG_LIVE_CONFIRM=1 npm run studio -- benchmark/platform/sky.md --gates benchmark/platform/sky.json --max-cny 1.85
 ```
 
+默认从空稿建造时，DeepSeek 先提出两案，由两次隔离请求换序比较外形和人物活动。首轮意见不合就退回两案重新构思。决选后由作者预排必经点，估算高差和转折空间。施工后重新实走、拍摄全景和室内。隔离观察者先看图猜用途，封存后再由另一轮核对主题和活动。仍有缺口时，对照前后图提出修改意见，由 DeepSeek 自行返工。交付页标明待核项。看图和评选都计入同一预算。评委回执无效、预算不足或进入收尾阶段时，实际执行范围以[原稿验真记录](docs/STUDIO-FIELD.md)为准。
+
 打开输出目录的 `gallery/index.html` 查看原图、下载存档、逐步查看去程与返程。返程按路点倒序重新寻路，未走通会标出具体路段。阅读 `acceptance.md` 核对交付、步行和结构风险。默认要求实体步行路线。无步行要求的任务可加 `--no-route`，允许借用默认地表可加 `--require-route`。路线采用离线近似模型。
+
+新建的实体路线项目会在单件原稿核验后生成[建筑光环境报告](docs/STUDIO-LIGHT.md)。从画廊打开，可在日间、黄昏和夜间拖动同机位开关灯对照，沿去程查看脚下光级、遮挡和向外溢出的光。已有原稿也可离线评测，命令为 `npm run studio:light -- ./my-project/gallery/A001 --out ./my-light`。报告使用项目渲染器，服务端光级与画面观感分开验证。
 
 点画廊的“导入游戏”可下载由已核验原稿转换的 Java 版 1.20.1 数据包和方块统计。请在全新的空旷测试世界手动试放，命令会覆盖原有方块。详见[试放说明与限制](docs/WORKFLOWS.md#在测试世界试放)。
 
@@ -30,7 +40,9 @@ PG_LIVE_CONFIRM=1 npm run studio:contest -- benchmark/field/i.md --gates benchma
 npm run studio -- --review .work/studio/r1 .work/studio/r2
 ```
 
-要对多轮作品做匿名八视角评审、验证玩家动线或检查本机负载，请看[盲评与原版实测](docs/STUDIO-FIELD.md)和[并发压测](docs/STUDIO-LOAD.md)。
+最新[实测记录与开放条件](docs/STUDIO-BEACON.md)分别列出真实交付、原版实走、光照和盲评。当前仍需人工复核。
+
+要对多轮作品做匿名多视角评审、验证玩家动线或检查本机负载，请看[盲评与原版实测](docs/STUDIO-FIELD.md)和[并发压测](docs/STUDIO-LOAD.md)。
 
 严格验收、跨轮对照和原件校验见[自由建造与验真](docs/WORKFLOWS.md)，项目边界及上线标准见[建筑平台规划](docs/BUILDING-PLATFORM.md)。
 
@@ -195,4 +207,6 @@ graphify-out/    代码知识图谱（graphify query / path / explain）
 
 ## 许可证与声明
 
-代码以 Apache-2.0 发布，见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。Minecraft 是 Mojang Synergies AB 的商标，DeepSeek 是杭州深度求索人工智能基础技术研究有限公司的商标；本项目与二者无隶属或背书关系。
+本版新增的项目原创内容适用[拼图花园个人使用许可 1.0](LICENSE)。请查看[适用场景与旧版授权边界](COMMERCIAL.md)、[版权声明](NOTICE)和[第三方声明](THIRD_PARTY_NOTICES.md)。项目维护者保留在其享有权利的范围内自行商业化、部署和许可的权利。
+
+Minecraft 是 Mojang Synergies AB 的商标，DeepSeek 是杭州深度求索人工智能基础技术研究有限公司的商标；本项目与二者无隶属或背书关系。

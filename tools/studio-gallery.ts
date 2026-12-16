@@ -23,7 +23,13 @@ import { readArchive } from '@pg/core/archive';
 import { hashGrid } from '@pg/core/hash';
 import { parseEvent, type Ref, type StopReason } from '@pg/store/events';
 
-import { analyzeAgentRuns, type AgentEvidence, type EvidenceReport } from './agent-evidence.ts';
+import {
+  analyzeAgentRuns,
+  measuresAlignment,
+  pendingVisualNotice,
+  type AgentEvidence,
+  type EvidenceReport,
+} from './agent-evidence.ts';
 import { studioPack } from './studio-pack.ts';
 import { studioRouteTour } from './studio-route-map.ts';
 
@@ -179,6 +185,8 @@ function collect(run: AgentEvidence): Publication | undefined {
   if (!bounds) throw new Error('空存档');
   const { body, lanternSupport, potSupport } = measureQualityFacts(grid, registry) ?? {};
   const doubts = [];
+  const pending = verified ? pendingVisualNotice(run) : undefined;
+  if (pending) doubts.push(pending);
   if (lanternSupport) doubts.push('灯笼承托 ' + String(lanternSupport.count) + ' 处');
   if (potSupport) doubts.push('花盆承托 ' + String(potSupport.count) + ' 处');
   const placement = measurePlacementRisks(grid);
@@ -191,7 +199,7 @@ function collect(run: AgentEvidence): Publication | undefined {
   const responded = rounds.filter((v) => v.responded);
   let travel = '';
   if (verified && route?.builtPassed && run.route.finalBuiltPassed) {
-    const tour = studioRouteTour(grid, registry, route.points);
+    const tour = studioRouteTour(grid, registry, route.points, measuresAlignment(run.visual.protocol) ? 'v6' : true);
     if (tour) {
       travel = tour.returnPassed ? '往返复测通过' : '去程复测通过';
       if (!tour.returnPassed) doubts.push('返程未通过');
@@ -780,7 +788,7 @@ function options(entries: Entry[], key: 'topic' | 'round'): string {
 function compare(a: string, b: string): number {
   return a.localeCompare(b, 'zh-CN', { numeric: true });
 }
-function page(entries: Entry[], cards: ReturnType<typeof show>[]): string {
+function page(entries: Entry[], cards: ReturnType<typeof show>[], lighting = false): string {
   const csp =
     "default-src 'none'; img-src 'self' file:; script-src " +
     cspHash(script) +
@@ -794,7 +802,7 @@ function page(entries: Entry[], cards: ReturnType<typeof show>[]): string {
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <title>建造实测画廊 · 拼图花园</title><style>${css}</style></head>
 <body><main><header class="mast"><h1><span>拼图花园</span>建筑作品集</h1>
-<p>核验交付 ${String(verified)} / ${String(cards.length)}<a href="#collection">全部作品 ↓</a></p></header>
+<p>核验交付 ${String(verified)} / ${String(cards.length)}${lighting ? '<a href="../lighting/index.html">光环境对照 ↗</a>' : ''}<a href="#collection">全部作品 ↓</a></p></header>
 <div id="home"><section id="viewer" hidden aria-labelledby="title">
 <div class="visual" id="visual">
 <figure><a class="canvas" id="mainPhoto" target="_blank" rel="noopener" aria-label="切换大图"><img alt="" id="photo"></a>
@@ -841,6 +849,7 @@ export function buildStudioExhibition(
 ): {
   evidence: EvidenceReport;
   gallery: { runs: number; verified: number; file: string };
+  linkLighting: () => void;
 } {
   if (!dirs.length || !out.trim()) throw new Error(usage);
   const target = resolve(out);
@@ -873,6 +882,11 @@ export function buildStudioExhibition(
     renameSync(tmp, target);
     return {
       evidence,
+      linkLighting() {
+        const changed = join(target, '.lighting-index.tmp');
+        writeFileSync(changed, page(entries, cards, true), { flag: 'wx' });
+        renameSync(changed, join(target, 'index.html'));
+      },
       gallery: {
         runs: cards.length,
         verified: cards.filter((c) => c.state === 'verified').length,

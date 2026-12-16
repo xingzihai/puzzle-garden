@@ -2,10 +2,96 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { parseState } from '@pg/core/block-state';
+import { XZ_MAX, XZ_MIN, Y_MAX } from '@pg/core/coord';
 
 import { box, gridOf, ground, registry } from './fixtures.test.ts';
-import { MAX_DROP, measureReach, measureRoute, walkingView, standableTester, standingFailureTester } from './reach.ts';
+import {
+  MAX_DROP,
+  measureReach,
+  measureRoute,
+  interiorWalkingView,
+  walkingView,
+  standableTester,
+  standingFailureTester,
+} from './reach.ts';
 import type { RouteDiagnosis } from './reach.ts';
+
+describe('净空 v6 跨级时的低侧顶盖', () => {
+  const a = { x: 0, y: 1, z: 0 };
+  const b = { x: 1, y: 2, z: 0 };
+  const strict = { builtOnly: true, clearPassage: 'v6' } as const;
+
+  it('保留旧的楼梯和半级回执，v6 双向都报出被顶盖挡住的格', () => {
+    for (const step of ['oak_stairs[facing=east]', 'sandstone_stairs[facing=west]', 'stone_slab']) {
+      const grid = gridOf([
+        [0, 0, 0, 'stone'],
+        [0, 3, 0, 'stone_slab[type=bottom]'],
+        [1, 1, 0, step],
+      ]);
+      assert.equal(measureRoute(grid, registry, [a, b], { builtOnly: true, clearPassage: true })[0]?.kind, 'walk');
+      for (const [from, to] of [
+        [a, b],
+        [b, a],
+      ] as const) {
+        const hints: RouteDiagnosis[] = [];
+        const result = measureRoute(grid, registry, [from, to], { ...strict, onDiagnosis: (hint) => hints.push(hint) });
+        assert.deepEqual(result, [{ kind: 'unreachable', closest: from }]);
+        assert.ok(hints[0]?.kind === 'break');
+        assert.equal(hints[0].reason, 'no-headroom');
+        assert.deepEqual(hints[0].block, { x: 0, y: 3, z: 0 });
+      }
+    }
+  });
+
+  it('上半砖顶盖的半格空处足够跨下半砖，整级楼梯仍受阻', () => {
+    for (const step of ['stone_slab', 'stone_slab[type=top]', 'stone_stairs[facing=east]']) {
+      const grid = gridOf([
+        [0, 0, 0, 'stone'],
+        [0, 3, 0, 'stone_slab[type=top]'],
+        [1, 1, 0, step],
+      ]);
+      const expected = step === 'stone_slab' ? 'walk' : 'unreachable';
+      assert.deepEqual(
+        measureRoute(grid, registry, [a, b, a], strict).map((leg) => leg.kind),
+        [expected, expected],
+      );
+    }
+  });
+
+  it('连续受阻时只报告第一次碰头，不把旧规则的路径当作通路', () => {
+    const grid = gridOf([
+      [0, 0, 0, 'stone'],
+      [0, 3, 0, 'sandstone'],
+      [1, 1, 0, 'oak_stairs[facing=east]'],
+      [1, 4, 0, 'stone_slab'],
+      [2, 2, 0, 'oak_stairs[facing=east]'],
+    ]);
+    const hints: RouteDiagnosis[] = [];
+    const result = measureRoute(grid, registry, [a, { x: 2, y: 3, z: 0 }], {
+      ...strict,
+      onDiagnosis: (hint) => hints.push(hint),
+      onPath: () => assert.fail('受阻时不应输出路径'),
+    });
+    assert.equal(result[0]?.kind, 'unreachable');
+    assert.deepEqual(hints, [{ kind: 'break', from: a, to: b, reason: 'no-headroom', block: { x: 0, y: 3, z: 0 } }]);
+  });
+
+  it('搜索改走有净空的相邻列，直线没有顶盖时保留原来的一步', () => {
+    const grid = gridOf([
+      [0, 0, 0, 'stone'],
+      [1, 1, 0, 'sandstone_stairs[facing=east]'],
+      [0, 0, 1, 'stone'],
+      [1, 1, 1, 'sandstone_stairs[facing=east]'],
+    ]);
+    assert.deepEqual(measureRoute(grid, registry, [a, b], strict), [{ kind: 'walk', steps: 1, drops: 0 }]);
+    grid.set(0, 3, 0, parseState(registry.table, 'stone'), 0, 0);
+    const path: (typeof a)[] = [];
+    measureRoute(grid, registry, [a, b], { ...strict, onPath: (cells) => path.push(...cells) });
+    assert.deepEqual(path, [a, { ...a, z: 1 }, { ...b, z: 1 }, b]);
+    grid.set(0, 1, 1, parseState(registry.table, 'sea_pickle[waterlogged=false]'), 0, 0);
+    assert.equal(measureRoute(grid, registry, [a, b], strict)[0]?.kind, 'unreachable');
+  });
+});
 
 describe('measureRoute 诊断与原始动线分离', () => {
   it('下半砖出发的整格坐标爬升可能实际有 1.5 格。保留旧回执，现行动线另找平缓路径', () => {
@@ -170,6 +256,40 @@ describe('measureRoute 诊断与原始动线分离', () => {
       for (let x = 0; x <= 2; x++) grid.set(x, 0, 1, parseState(registry.table, 'stone'), 0, 0);
       const detour = measureRoute(grid, registry, [a, b], options)[0];
       assert.ok(detour?.kind === 'walk' && detour.steps === 4, key);
+    }
+  });
+  it('v5 不踩海泡菜也不把它当垫脚石，v4 仍按旧脚步回放', () => {
+    const from = { x: 0, y: 2, z: 0 };
+    const via = { ...from, x: 1 };
+    const to = { ...from, x: 2 };
+    for (const state of ['sea_pickle[pickles=1,waterlogged=false]', 'sea_pickle[pickles=4,waterlogged=true]']) {
+      const grid = gridOf([
+        [0, 1, 0, 'stone'],
+        [1, 1, 0, 'stone'],
+        [2, 1, 0, 'stone'],
+        [1, 2, 0, state],
+      ]);
+      const strict = { builtOnly: true, clearPassage: true };
+      const legacy: (typeof from)[] = [];
+      measureRoute(grid, registry, [from, to], {
+        builtOnly: true,
+        clearPassage: 'v4',
+        onPath: (cells) => legacy.push(...cells),
+      });
+      assert.deepEqual(legacy, [from, via, to]);
+      assert.equal(measureRoute(grid, registry, [from, to], strict)[0]?.kind, 'unreachable');
+      assert.equal(measureRoute(grid, registry, [from, via], strict)[0]?.kind, 'invalid');
+      assert.equal(measureRoute(grid, registry, [from, { ...via, y: 3 }], strict)[0]?.kind, 'invalid');
+      for (let x = 0; x <= 2; x++) grid.set(x, 1, 1, parseState(registry.table, 'stone'), 0, 0);
+      const detour: (typeof from)[][] = [];
+      measureRoute(grid, registry, [from, to, from], {
+        ...strict,
+        onPath: (cells, i) => {
+          detour[i] = [...cells];
+        },
+      });
+      const forward = [from, ...legacy.map((p) => ({ ...p, z: 1 })), to];
+      assert.deepEqual(detour, [forward, forward.toReversed()]);
     }
   });
   it('仅成功段报告路径，含首尾及原段序号，跳落路径不能反走', () => {
@@ -466,4 +586,291 @@ it('沿线视高避开紧贴的门板与迎面上坡，不增补路点，没有�
     undefined,
   );
   assert.equal(walkingView(grid, []), undefined);
+});
+
+it('实体步点合法但延长视线越界时，保留可用镜头', () => {
+  const grid = gridOf([]);
+  const step = interiorWalkingView(grid, [
+    [XZ_MAX - 1, Y_MAX - 1, XZ_MIN],
+    [XZ_MAX, Y_MAX - 1, XZ_MIN],
+  ]);
+  assert.equal(step?.offset, 0);
+  assert.equal(step.clear, 3);
+});
+
+it('超过采样预算的路线仍核对最后一个真实脚步，空旷路段不虚构机位', () => {
+  const path: [number, number, number][] = Array.from({ length: 1002 }, (_, i) => [i - 1, 1, 0]);
+  const grid = gridOf([
+    [999, 4, 0, 'stone'],
+    [1000, 4, 0, 'stone'],
+    [1003, 1, 0, 'barrel'],
+  ]);
+  assert.deepEqual(interiorWalkingView(grid, path), {
+    at: [999, 1, 0],
+    next: [1000, 1, 0],
+    offset: 1000,
+    clear: 3,
+  });
+  assert.equal(interiorWalkingView(grid, path.slice(0, -1))?.offset, 0);
+});
+
+it('room-v2 仅豁免下一脚的地毯，不放行其他脚部设施或眼高遮挡', () => {
+  const path: [number, number, number][] = Array.from({ length: 7 }, (_, i) => [i, 1, 0]);
+  const roof: [number, number, number, string][] = [
+    [4, 5, 0, 'stone'],
+    [5, 5, 0, 'stone'],
+  ];
+  const carpet: [number, number, number, string] = [5, 1, 0, 'red_carpet'];
+  const grid = gridOf([...roof, carpet]);
+  assert.equal(interiorWalkingView(grid, path, 'room-v1')?.offset, 0);
+  assert.equal(interiorWalkingView(grid, path, 'room-v2')?.offset, 4);
+  assert.equal(interiorWalkingView(gridOf([...roof, [5, 1, 0, 'lantern']]), path)?.offset, 0);
+  assert.equal(interiorWalkingView(gridOf([...roof, carpet, [6, 2, 0, 'lantern']]), path)?.offset, 0);
+});
+
+describe('room-v3 视场复核', () => {
+  type Point = [number, number, number];
+  type Voxel = [number, number, number, string];
+  const steps: Point[] = Array.from({ length: 11 }, (_, x) => [x, 1, 0]);
+  const samples: Voxel[] = [
+    ...steps.map(([x]): Voxel => [x, 0, 0, 'stone']),
+    ...[0, 1, 9, 10].map((x): Voxel => [x, 5, 0, 'stone']),
+  ];
+
+  it('正中均无遮挡时仍识别视场两侧的近遮挡，保持 v2 旧镜头及实测路径', () => {
+    const grid = gridOf([...samples, [1, 2, -1, 'stone'], [1, 2, 1, 'stone']]);
+    const path: Point[] = [];
+    measureRoute(
+      grid,
+      registry,
+      [
+        { x: 0, y: 1, z: 0 },
+        { x: 10, y: 1, z: 0 },
+      ],
+      {
+        builtOnly: true,
+        clearPassage: true,
+        onPath: (cells) => {
+          for (const { x, y, z } of cells) path.push([x, y, z]);
+        },
+      },
+    );
+    assert.deepEqual(path, steps);
+    assert.equal(interiorWalkingView(grid, path, 'room-v2')?.offset, 0);
+    const pick = interiorWalkingView(grid, path, 'room-v3');
+    assert.deepEqual(pick, { at: [9, 1, 0], next: [10, 1, 0], offset: 9, clear: 3 });
+    assert.deepEqual(interiorWalkingView(grid, path, 'room-v3'), pick);
+    assert.deepEqual(path, steps);
+  });
+
+  it('看向远处平面时，优先选择平视画幅中可见范围较大的真实脚步', () => {
+    const far = Array.from({ length: 13 }, (_, i): Voxel => [21, 2, i - 6, 'stone']);
+    const grid = gridOf([...samples, ...far]);
+    assert.equal(interiorWalkingView(grid, steps, 'room-v2')?.offset, 0);
+    assert.equal(interiorWalkingView(grid, steps, 'room-v3')?.offset, 9);
+  });
+
+  it('越界射线按空域处理，启用下半砖眼高，保留入口回退和路段约束', () => {
+    const grid = gridOf([
+      [XZ_MAX - 1, 0, XZ_MIN, 'stone_slab[type=bottom]'],
+      [XZ_MAX, 0, XZ_MIN, 'stone_slab[type=bottom]'],
+      [XZ_MAX - 1, 4, XZ_MIN, 'stone'],
+      [XZ_MAX, 4, XZ_MIN, 'stone'],
+    ]);
+    const path: Point[] = [
+      [XZ_MAX - 1, 1, XZ_MIN],
+      [XZ_MAX, 1, XZ_MIN],
+    ];
+    assert.deepEqual(interiorWalkingView(grid, path, 'room-v3'), {
+      at: path[0],
+      next: path[1],
+      offset: 0,
+      clear: 3,
+    });
+    assert.equal(interiorWalkingView(grid, [], 'room-v3'), undefined);
+    assert.equal(
+      interiorWalkingView(
+        grid,
+        [
+          [0, 1, 0],
+          [2, 1, 0],
+        ],
+        'room-v3',
+      ),
+      undefined,
+    );
+    assert.equal(interiorWalkingView(gridOf([]), steps, 'room-v3')?.offset, 0);
+  });
+});
+
+describe('room-v4 沿线实物取景', () => {
+  type Point = [number, number, number];
+  type Voxel = [number, number, number, string];
+  const path: Point[] = Array.from({ length: 10 }, (_, x) => [x, 1, 0]);
+  const floor: Voxel[] = path.map(([x]) => [x, 0, 0, 'stone']);
+
+  it('有屋顶的首段看不到侧面设施时，容许从同一条实走路线的开放段取景', () => {
+    const grid = gridOf([
+      ...floor,
+      [0, 4, 0, 'stone'],
+      [1, 4, 0, 'stone'],
+      [10, 1, 1, 'cauldron'],
+      [10, 1, -1, 'composter'],
+    ]);
+    const actual: Point[] = [];
+    measureRoute(
+      grid,
+      registry,
+      [
+        { x: 0, y: 1, z: 0 },
+        { x: 9, y: 1, z: 0 },
+      ],
+      {
+        builtOnly: true,
+        clearPassage: true,
+        onPath: (cells) => {
+          for (const { x, y, z } of cells) actual.push([x, y, z]);
+        },
+      },
+    );
+    assert.deepEqual(actual, path);
+    assert.equal(interiorWalkingView(grid, path, 'room-v3')?.offset, 0);
+    const pick = interiorWalkingView(grid, actual, 'room-v4');
+    assert.ok(pick && pick.offset > 0);
+    assert.deepEqual(pick.at, path[pick.offset]);
+    assert.deepEqual(pick.next, path[pick.offset + 1]);
+    assert.deepEqual(interiorWalkingView(grid, actual, 'room-v4'), pick);
+    assert.deepEqual(actual, path);
+  });
+
+  it('有实体遮挡时不因背墙后的物件而改变选择，空旷路段仍选最早有效步', () => {
+    const wall: Voxel[] = [];
+    for (let y = 0; y < 5; y++) for (let z = -4; z <= 4; z++) wall.push([11, y, z, 'stone']);
+    const look = (extra: Voxel[]) => interiorWalkingView(gridOf([...floor, ...wall, ...extra]), path, 'room-v4');
+    assert.deepEqual(
+      look([]),
+      look([
+        [12, 1, 0, 'lectern'],
+        [12, 1, 1, 'chest'],
+      ]),
+    );
+    assert.equal(interiorWalkingView(gridOf([]), path, 'room-v4')?.offset, 0);
+    assert.equal(interiorWalkingView(gridOf([]), [], 'room-v4'), undefined);
+  });
+
+  it('支持半砖、边界和地毯，过远或不相邻的脚步不能成为机位', () => {
+    const grid = gridOf([
+      [XZ_MAX - 1, 0, XZ_MIN, 'stone_slab[type=bottom]'],
+      [XZ_MAX, 0, XZ_MIN, 'stone'],
+      [XZ_MAX, 1, XZ_MIN, 'red_carpet'],
+    ]);
+    const pair: Point[] = [
+      [XZ_MAX - 1, 1, XZ_MIN],
+      [XZ_MAX, 1, XZ_MIN],
+    ];
+    assert.equal(interiorWalkingView(grid, pair, 'room-v4')?.clear, 3);
+    assert.equal(
+      interiorWalkingView(
+        grid,
+        [
+          [0, 1, 0],
+          [2, 1, 0],
+        ],
+        'room-v4',
+      ),
+      undefined,
+    );
+  });
+});
+
+describe('room-v5 实走观察方向和前景遮挡', () => {
+  type Point = [number, number, number];
+  type Voxel = [number, number, number, string];
+  const path: Point[] = Array.from({ length: 9 }, (_, x) => [x, 1, 0]);
+  const floor: Voxel[] = path.map(([x]) => [x, 0, 0, 'stone']);
+  it('可沿已走同层步回头观察使用面，偏移始终指真实站位，旧协议仍向前', () => {
+    const grid = gridOf([...floor, [-1, 1, 0, 'crafting_table'], [-1, 1, 1, 'barrel']]);
+    const pick = interiorWalkingView(grid, path, 'room-v5');
+    assert.ok(pick);
+    assert.deepEqual(pick.at, path[pick.offset]);
+    assert.deepEqual(pick.next, path[pick.offset - 1]);
+    assert.deepEqual(interiorWalkingView(grid, path, 'room-v5'), pick);
+    const legacy = interiorWalkingView(grid, path, 'room-v4');
+    assert.ok(legacy);
+    assert.deepEqual(legacy.next, path[legacy.offset + 1]);
+    assert.deepEqual(interiorWalkingView(grid, path), interiorWalkingView(grid, path, 'room-v2'));
+  });
+  it('面对贴近眼前的门栅和墙时，偏向相反方向的无遮挡使用面', () => {
+    const pair: Point[] = [
+      [0, 1, 0],
+      [1, 1, 0],
+    ];
+    for (const panel of ['iron_bars', 'glass_pane', 'stone', 'oak_fence', 'oak_door']) {
+      const grid = gridOf([
+        [0, 0, 0, 'stone'],
+        [1, 0, 0, 'stone'],
+        [2, 2, 0, panel],
+        [-2, 1, 0, 'lectern'],
+        [3, 2, 0, 'barrel'],
+      ]);
+      const pick = interiorWalkingView(grid, pair, 'room-v5');
+      assert.deepEqual(pick, { at: [1, 1, 0], next: [0, 1, 0], offset: 1, clear: 3 }, panel);
+    }
+  });
+  it('不从无实体支承、跨层或跳过路径的点推定室内机位', () => {
+    assert.equal(interiorWalkingView(gridOf([]), path, 'room-v5'), undefined);
+    assert.equal(
+      interiorWalkingView(
+        gridOf(floor),
+        [
+          [0, 1, 0],
+          [2, 1, 0],
+        ],
+        'room-v5',
+      ),
+      undefined,
+    );
+    assert.equal(
+      interiorWalkingView(
+        gridOf([...floor, [1, 1, 0, 'stone']]),
+        [
+          [0, 1, 0],
+          [1, 2, 0],
+        ],
+        'room-v5',
+      ),
+      undefined,
+    );
+    assert.equal(interiorWalkingView(gridOf(floor), [], 'room-v5'), undefined);
+  });
+  it('同材质支承上优先纳入近旁小件，不受屏风后方的使用物影响', () => {
+    const pair: Point[] = [
+      [0, 1, 0],
+      [1, 1, 0],
+    ];
+    const look = (extra: Voxel[]) =>
+      interiorWalkingView(
+        gridOf([[0, 0, 0, 'stone'], [1, 0, 0, 'stone'], [-2, 0, 0, 'stone'], [3, 0, 0, 'stone'], ...extra]),
+        pair,
+        'room-v5',
+      );
+    assert.deepEqual(look([[-2, 1, 0, 'potted_poppy']])?.at, pair[1]);
+    const screen: Voxel[] = [];
+    for (let y = 0; y <= 4; y++) for (let z = -5; z <= 5; z++) screen.push([3, y, z, 'iron_bars']);
+    assert.deepEqual(look([...screen, [4, 1, 0, 'barrel'], [4, 2, 0, 'chest']]), look(screen));
+  });
+  it('边界射线、地毯和半砖机位不越界', () => {
+    const edge: Point[] = [
+      [XZ_MIN, 1, XZ_MAX],
+      [XZ_MIN + 1, 1, XZ_MAX],
+    ];
+    const grid = gridOf([
+      [XZ_MIN, 0, XZ_MAX, 'stone_slab'],
+      [XZ_MIN + 1, 0, XZ_MAX, 'stone'],
+      [XZ_MIN + 1, 1, XZ_MAX, 'red_carpet'],
+    ]);
+    const pick = interiorWalkingView(grid, edge, 'room-v5');
+    assert.ok(pick);
+    assert.deepEqual(pick.at, edge[pick.offset]);
+  });
 });
