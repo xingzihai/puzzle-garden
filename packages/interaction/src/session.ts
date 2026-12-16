@@ -1,4 +1,3 @@
-/* eslint-disable max-lines */
 /**
  * 交互会话状态机：纯 reducer，不做 I/O、不调用模型、不启动构建。
  *

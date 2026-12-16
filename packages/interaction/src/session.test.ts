@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- accept gate、waiver 状态机与旧 session provenance 回归共用同一组会话 fixture。 */
+/* accept gate、waiver 状态机与旧 session provenance 回归共用同一组会话 fixture。 */
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

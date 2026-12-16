@@ -371,13 +371,15 @@ export function summarizeCases(cases: readonly MatrixCaseReport[]): MatrixReport
 }
 
 export interface MatrixRunDeps {
+  /** 当前运行的临时目录父级，便于并行核对时隔离每次运行的文件。 */
+  readonly tempParent?: string;
   /** 测试注入点：默认使用真实 fixture builder；抛错会按 unexpected 计，而不是 prototype-gap。 */
   readonly buildFixture?: typeof buildFixture;
 }
 
 export function runConformanceMatrix(deps: MatrixRunDeps = {}): MatrixReport {
   const build = deps.buildFixture ?? buildFixture;
-  const root = mkdtempSync(join(tmpdir(), 'pg-conformance-matrix-'));
+  const root = mkdtempSync(join(deps.tempParent ?? tmpdir(), 'pg-conformance-matrix-'));
   try {
     const cases = MATRIX_EXPECTATIONS.map((expectation) => {
       try {

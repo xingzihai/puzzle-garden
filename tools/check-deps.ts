@@ -1,5 +1,5 @@
 /**
- * 依赖检查（docs/STANDARDS.md §2、§6）：
+ * 依赖检查（docs/DEVELOPMENT.md §4.5）：
  *
  * 1. 每个 workspace 包的产品代码 import 的外部包，都必须在它自己的 package.json 的 dependencies 里声明。
  *    npm workspaces 会把依赖提升到根 node_modules，没声明也能解析，层级规则与"依赖只加在用到它的包里"

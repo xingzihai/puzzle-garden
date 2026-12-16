@@ -12,6 +12,7 @@ import {
   invalidResponse,
   isLlmError,
   LlmError,
+  serverFailure,
   transportFailure,
   truncatedFailure,
 } from './errors.ts';
@@ -52,6 +53,39 @@ describe('httpFailure', () => {
       assert.equal(f.retriable, true);
       assert.equal(f.status, status);
     }
+  });
+});
+
+describe('serverFailure', () => {
+  it('可重试 / 未知归 transport/network；永久错误归 invalid-response/server-error', () => {
+    const retriable = serverFailure({ message: 'SSE 服务端返回错误：busy', retriable: true });
+    assert.equal(retriable.class, 'transport');
+    assert.equal(retriable.code, 'network');
+    assert.equal(retriable.retriable, true);
+
+    const permanent = serverFailure({ message: 'SSE 服务端返回错误：bad key', retriable: false });
+    assert.equal(permanent.class, 'invalid-response');
+    assert.equal(permanent.code, 'server-error');
+    assert.equal(permanent.retriable, false);
+  });
+
+  it('带 HTTP 状态时沿用 429 / 4xx / 5xx 分类', () => {
+    const limited = serverFailure({ message: 'rate limited', status: 429, retriable: true });
+    assert.equal(limited.class, 'http');
+    assert.equal(limited.code, 'http_429');
+    assert.equal(limited.retriable, true);
+
+    const forbidden = serverFailure({ message: 'forbidden', status: 403, retriable: false });
+    assert.equal(forbidden.class, 'http');
+    assert.equal(forbidden.code, 'http_4xx');
+    assert.equal(forbidden.status, 403);
+    assert.equal(forbidden.retriable, false);
+
+    const busy = serverFailure({ message: 'busy', status: 503, retriable: true });
+    assert.equal(busy.class, 'http');
+    assert.equal(busy.code, 'http_5xx');
+    assert.equal(busy.status, 503);
+    assert.equal(busy.retriable, true);
   });
 });
 

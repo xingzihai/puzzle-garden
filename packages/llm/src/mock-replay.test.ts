@@ -246,6 +246,142 @@ describe('回放 fetch（strict）', () => {
     assert.equal(vt.clock(), 5_000);
   });
 
+  it('旧记录稀疏 rawArguments.index 回放：非法参数原文恢复到最终位置，不改发合法 "{}"', async () => {
+    const mem = memorySource();
+    const req = request();
+    const raw = enc.encode(serializeRequest(req));
+    mem.append('llm.request', { requestSha: createHash('sha256').update(raw).digest('hex'), raw });
+    const usage = {
+      prompt_tokens: 5,
+      completion_tokens: 1,
+      total_tokens: 6,
+      prompt_cache_hit_tokens: 0,
+      prompt_cache_miss_tokens: 5,
+    };
+    const responseRef = mem.put({
+      id: 'old-sparse',
+      model: 'deepseek-flash',
+      systemFingerprint: null,
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'call_3', type: 'function', function: { name: 'write_code', arguments: '{}' } },
+          { id: 'call_7', type: 'function', function: { name: 'write_code', arguments: '{"code":"ok"}' } },
+        ],
+      },
+      // 旧记录：rawArguments.index 是供应方 index（3），不是最终 tool_calls 数组位置（0）。
+      rawArguments: [{ index: 3, text: '{"code":"截断的' }],
+      finishReason: 'length',
+      usage,
+    });
+    mem.append('llm.attempt', {
+      attempt: 1,
+      outcome: 'ok',
+      failure: null,
+      charge: 'usage',
+      usage,
+      delayMs: null,
+      timing: { firstByteMs: 0, totalMs: 0 },
+    });
+    mem.append('llm.response', { outcome: 'ok', response: responseRef });
+    const vt = createVirtualTime();
+    const client = makeClient(createReplayFetch(mem.source, 3, { sleep: vt.sleep }), vt);
+    const out = await client.complete(req, {
+      signal: new AbortController().signal,
+      beforeRetry: () => 'continue',
+      onAttempt: () => undefined,
+    });
+    assert.equal(out.kind, 'ok');
+    assert.deepEqual(
+      out.response.message.tool_calls?.map((call) => call.function.arguments),
+      ['{}', '{"code":"ok"}'],
+    );
+    assert.deepEqual(out.response.rawArguments, [{ index: 0, text: '{"code":"截断的' }]);
+  });
+
+  for (const charge of ['none', 'reserve'] as const) {
+    it(`记录的调用方取消（charge=${charge}）：onRecordedCancel 触发调用方取消并回放同类 cancelled 失败`, async () => {
+      const mem = memorySource();
+      const req = request();
+      const raw = enc.encode(serializeRequest(req));
+      mem.append('llm.request', { requestSha: createHash('sha256').update(raw).digest('hex'), raw });
+      mem.append('llm.attempt', {
+        attempt: 1,
+        outcome: 'final-failure',
+        failure: {
+          class: 'cancelled',
+          code: 'cancelled',
+          status: null,
+          retriable: false,
+          message: '调用方取消了请求',
+        },
+        charge,
+        usage: null,
+        delayMs: null,
+        timing: { firstByteMs: null, totalMs: 0 },
+      });
+      const caller = new AbortController();
+      const vt = createVirtualTime();
+      const client = createClient({
+        config: { baseUrl: 'https://mock', apiKey: 'k', timeoutMs: 600_000 },
+        fetch: createReplayFetch(mem.source, 1, {
+          sleep: vt.sleep,
+          onRecordedCancel: () => {
+            caller.abort();
+          },
+        }),
+        sleep: vt.sleep,
+        clock: vt.clock,
+      });
+      const attempts: { outcome: string; charge: string; failure: string | null }[] = [];
+      const out = await client.complete(req, {
+        signal: caller.signal,
+        beforeRetry: () => 'continue',
+        onAttempt: (a) => attempts.push({ outcome: a.outcome, charge: a.charge, failure: a.failure?.class ?? null }),
+      });
+      assert.equal(out.kind, 'failed');
+      assert.equal(out.failure.code, 'cancelled');
+      assert.deepEqual(attempts, [{ outcome: 'final-failure', charge, failure: 'cancelled' }]);
+    });
+  }
+
+  it('记录的调用方取消：不提供 onRecordedCancel 时保持旧行为（挂起等待调用方取消）', async () => {
+    const mem = memorySource();
+    const req = request();
+    const raw = enc.encode(serializeRequest(req));
+    mem.append('llm.request', { requestSha: createHash('sha256').update(raw).digest('hex'), raw });
+    mem.append('llm.attempt', {
+      attempt: 1,
+      outcome: 'final-failure',
+      failure: {
+        class: 'cancelled',
+        code: 'cancelled',
+        status: null,
+        retriable: false,
+        message: '调用方取消了请求',
+      },
+      charge: 'none',
+      usage: null,
+    });
+    const caller = new AbortController();
+    const vt = createVirtualTime();
+    const client = makeClient(createReplayFetch(mem.source, 1, { sleep: vt.sleep }), vt);
+    const pending = client.complete(req, {
+      signal: caller.signal,
+      beforeRetry: () => 'continue',
+      onAttempt: () => undefined,
+    });
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        caller.abort();
+      });
+    });
+    const out = await pending;
+    assert.equal(out.kind, 'failed');
+    assert.equal(out.failure.code, 'cancelled');
+  });
+
   it('其他失败类别（空闲超时、no-usage、truncated、连接失败）也能重放', async () => {
     const mem = memorySource();
     const req = request();

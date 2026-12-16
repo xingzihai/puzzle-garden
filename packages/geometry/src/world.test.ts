@@ -5,10 +5,11 @@ import { test } from 'node:test';
 import { z } from 'zod';
 import fc from 'fast-check';
 import { loadRegistry } from '@pg/blocks/load';
+import { XZ_MIN, XZ_MAX, Y_MIN, Y_MAX } from '@pg/core/coord';
 import { hashGrid } from '@pg/core/hash';
 import { measureFloating } from '@pg/analysis/floating';
 import { createWorld, rect } from './index.ts';
-import { parse, plinthSchema, wallsSchema, openingSchema } from './schema.ts';
+import { parse, plinthSchema, wallsSchema, openingSchema, pointSchema, writeLayerSchema } from './schema.ts';
 
 const table = loadRegistry().table;
 const footprint = rect(-4, -4, 4, 4);
@@ -153,6 +154,70 @@ test('性质：跨层顺序不影响体素集合，重复执行完全确定', ()
   );
 });
 
+test('set 保持坐标、材质、写入层的校验顺序与原 schema 文案，非法调用不记来源', () => {
+  let line = 0;
+  const { world, compose } = createWorld(table, { callSite: () => ++line });
+  const invalidLayer = 'invalid' as 'structure';
+  for (const point of [
+    [1.5, 0, 0],
+    [0, NaN, 0],
+    [0, 0, Infinity],
+    [XZ_MIN - 1, 0, 0],
+    [XZ_MAX + 1, 0, 0],
+    [0, Y_MIN - 1, 0],
+    [0, Y_MAX + 1, 0],
+    [0, 0, XZ_MIN - 1],
+    [0, 0, XZ_MAX + 1],
+  ] as const) {
+    assert.equal(
+      message(() => {
+        world.set(point[0], point[1], point[2], 'bad-block', invalidLayer);
+      }),
+      message(() => {
+        parse(pointSchema, point);
+      }),
+    );
+  }
+  assert.throws(() => {
+    world.set(0, 0, 0, 'stone_brikcs', invalidLayer);
+  }, /未知方块/u);
+  assert.equal(
+    message(() => {
+      world.set(0, 0, 0, 'stone', invalidLayer);
+    }),
+    message(() => {
+      parse(writeLayerSchema, invalidLayer);
+    }),
+  );
+  assert.equal(line, 0);
+  world.set(XZ_MIN, Y_MIN, XZ_MAX, 'stone');
+  world.set(XZ_MAX, Y_MAX, XZ_MIN, 'stone');
+  assert.equal(compose().grid.calls().length, 2);
+});
+
+test('set 同材复用保留每次调用的原始参数、编号、层、出处和覆盖结果', () => {
+  let line = 40;
+  const host = createWorld(table, { callSite: () => ++line });
+  const block = 'minecraft:oak_slab[type=bottom]';
+  const layers = ['decoration', 'structure', 'opening'] as const;
+  for (const layer of layers) host.world.set(-3, 2, 4, block, layer);
+  const { grid, overlaps } = host.compose();
+  assert.deepEqual(
+    grid.calls(),
+    layers.map((writeLayer, i) => ({
+      id: i + 1,
+      api: 'set',
+      line: 41 + i,
+      args: JSON.stringify({ block, point: [-3, 2, 4], writeLayer }),
+    })),
+  );
+  assert.equal(grid.get(-3, 2, 4)?.state.canonical, 'oak_slab');
+  assert.equal(grid.get(-3, 2, 4)?.call, 3);
+  assert.deepEqual(overlaps[0]?.sampleDetail?.winnerSource, { api: 'set', line: 43, writeLayer: 'opening' });
+  assert.deepEqual(overlaps[0].sampleDetail.loserSource, { api: 'set', line: 41, writeLayer: 'decoration' });
+  assert.deepEqual(host.compose().overlaps, overlaps);
+});
+
 test('callSite 注入：成功调用各取一次行号，part / mirror 回调分别取值，失败调用不取', () => {
   let calls = 0;
   let seq = 0;
@@ -262,6 +327,49 @@ test('opening.storey 坏样本：无 storeys、越界、穿板、与 repeat.stor
     /opening\.storey 与 repeat\.storeys 二选一/,
   );
   assert.equal(host.compose().grid.calls().length, before + 1);
+});
+
+test('opening 单次复用校验计划：结果与 repeat.every 单副本一致，基准 at 越界仍先报错', () => {
+  const first = createWorld(table);
+  const second = createWorld(table);
+  const hallA = first.world.walls({ footprint: rect(-6, -6, 6, 6), y: 1, height: 6, material: 'stone' });
+  const hallB = second.world.walls({ footprint: rect(-6, -6, 6, 6), y: 1, height: 6, material: 'stone' });
+  const single = first.world.opening({
+    in: hallA.facade('north'),
+    kind: 'window',
+    width: 2,
+    height: 2,
+    sill: 1,
+    fill: 'glass',
+  });
+  const repeated = second.world.opening({
+    in: hallB.facade('north'),
+    kind: 'window',
+    width: 2,
+    height: 2,
+    sill: 1,
+    fill: 'glass',
+    repeat: { every: 20 },
+  });
+  assert.deepEqual(single.bounds, repeated.bounds);
+  assert.equal(hashGrid(first.compose().grid), hashGrid(second.compose().grid));
+
+  const third = createWorld(table);
+  const hallC = third.world.walls({ footprint: rect(-6, -6, 6, 6), y: 1, height: 6, material: 'stone' });
+  assert.throws(
+    () =>
+      third.world.opening({
+        in: hallC.facade('north'),
+        kind: 'window',
+        width: 2,
+        height: 2,
+        sill: 1,
+        at: 100,
+        repeat: { every: 4 },
+      }),
+    /opening 放不下/,
+  );
+  assert.equal(third.compose().grid.calls().length, 1);
 });
 
 test('opening.mullion：竖框列从小坐标端起每 every 格，配 frame 与 repeat', () => {

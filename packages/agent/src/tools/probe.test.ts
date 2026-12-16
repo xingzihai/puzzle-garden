@@ -111,19 +111,25 @@ describe('probeBuilding box', () => {
     assert.ok(result.text.includes('…另有 10 格未列出'));
   });
 
-  it('体积超过 4096 格时返回 box-too-large，不逐格扫描', () => {
-    const result = probeBuilding(
-      input(cornerArchive(), {
-        archiveVersion: 1,
-        draftVersion: 1,
-        box: { min: [0, 0, 0], max: [100, 100, 1] },
-      }),
-      { registry },
+  it('体积超过 4096 格时自动裁剪到上限并标注原请求，不报错也不逐格超扫', () => {
+    const query = (): ReturnType<typeof probeBuilding> =>
+      probeBuilding(
+        input(cornerArchive(), {
+          archiveVersion: 1,
+          draftVersion: 1,
+          box: { min: [0, 0, 0], max: [100, 100, 1] },
+        }),
+        { registry },
+      );
+    const result = query();
+    assert.equal(result.status, 'ok');
+    assert.ok(
+      result.text.includes(
+        '已裁剪到上限 4096 格：裁剪后 x[0,64) y[0,64) z[0,1)（共 4096 格）；原请求 x[0,100) y[0,100) z[0,1) 共 10000 格。',
+      ),
     );
-    assert.equal(result.status, 'box-too-large');
-    assert.ok(result.text.includes('超过上限 4096'));
-    assert.ok(result.text.includes('缩小盒范围'));
-    assert.ok(result.text.includes('points'));
+    assert.ok(result.text.includes('box x[0,64) y[0,64) z[0,1)：共 4096 格，非空气 5 格。'));
+    assert.equal(query().text, result.text, '同一请求裁剪结果必须确定');
   });
 });
 
@@ -173,20 +179,42 @@ describe('probeBuilding section', () => {
     assert.equal(query(), query());
   });
 
-  it('宽度 × 高度超过 1200 时返回 section-too-large', () => {
+  it('宽度 × 高度超过 1200 时自动裁剪到上限并标注原请求', () => {
     const archive = archiveOf((grid, table) => {
       const call = grid.defineCall('box', 1, {});
       grid.set(0, 0, 0, parseState(table, 'stone'), 0, call);
       grid.set(39, 39, 39, parseState(table, 'stone'), 0, call);
     });
-    const result = probeBuilding(
-      input(archive, { archiveVersion: 1, draftVersion: 1, section: { axis: 'x', at: 0 } }),
-      { registry },
+    const query = (): ReturnType<typeof probeBuilding> =>
+      probeBuilding(input(archive, { archiveVersion: 1, draftVersion: 1, section: { axis: 'x', at: 0 } }), {
+        registry,
+      });
+    const result = query();
+    assert.equal(result.status, 'ok');
+    assert.ok(
+      result.text.includes(
+        '已裁剪到上限 1200 格：裁剪后横向 z 0–33、y 0–33（34×34 = 1156 格）；原请求横向 z 0–39、y 0–39（40×40 = 1600 格）。',
+      ),
     );
-    assert.equal(result.status, 'section-too-large');
-    assert.ok(result.text.includes('40×40 = 1600'));
-    assert.ok(result.text.includes('超过上限 1200'));
-    assert.ok(result.text.includes('缩小 y 范围'));
+    assert.ok(result.text.includes('剖面 x=0：横向 z 0–33（左→右），y 0–33（行按 y 降序）。'));
+    assert.match(result.text, /y= 0 \|#\.+/);
+    assert.ok(!result.text.includes('y=39 |'));
+    assert.equal(query().text, result.text, '同一请求裁剪结果必须确定');
+  });
+});
+
+describe('probeBuilding 取消', () => {
+  it('signal 已中止时以 AbortError 拒绝，不返回正常结果', () => {
+    const controller = new AbortController();
+    controller.abort();
+    assert.throws(
+      () =>
+        probeBuilding(
+          { archive: cornerArchive(), archiveVersion: 1, draftVersion: 1, points: [[0, 1, 0]] },
+          { registry, signal: controller.signal },
+        ),
+      (error: unknown) => error instanceof Error && error.name === 'AbortError',
+    );
   });
 });
 
@@ -220,4 +248,265 @@ describe('probeBuilding 空 / 坏输入', () => {
     );
     assert.equal(tooMany.status, 'invalid-input');
   });
+});
+
+it('严格净空向模型指出下半砖的真实断差，旧回执仍按整格复核', () => {
+  const archive = archiveOf((grid, table) => {
+    const source = grid.defineCall('set', 1, {});
+    grid.set(0, 1, 0, parseState(table, 'stone_slab'), 0, source);
+    grid.set(1, 2, 0, parseState(table, 'stone'), 0, source);
+  });
+  const input = {
+    archive,
+    archiveVersion: 1,
+    draftVersion: 1,
+    builtOnly: true,
+    route: [
+      [0, 2, 0],
+      [1, 3, 0],
+    ],
+  } as const;
+  const current = probeBuilding({ ...input, clearPassage: true }, { registry });
+  assert.equal(current.routePassed, false);
+  assert.match(current.routeHint ?? '', /上升 1\.5 格，超过 1 格/);
+  assert.equal(probeBuilding({ ...input, clearPassage: 'v2' }, { registry }).routePassed, true);
+});
+
+it('指定脚部坐标核实悬空动线，单向可下落，逆向不能跳高，逐段返回证据', () => {
+  const archive = archiveOf((grid, table) => {
+    const source = grid.defineCall('set', 1, {});
+    for (const [x, y] of [
+      [0, 14],
+      [1, 14],
+      [2, 12],
+      [3, 12],
+      [3, 14],
+    ] as const)
+      grid.set(x, y, 0, parseState(table, 'stone'), 0, source);
+  });
+  const inspect = (route: NonNullable<ProbeInput['route']>) =>
+    probeBuilding({ archive, archiveVersion: 1, draftVersion: 1, route }, { registry });
+  const down = inspect([
+    [0, 15, 0],
+    [1, 15, 0],
+    [2, 13, 0],
+  ]);
+  assert.equal(down.routePassed, true);
+  assert.equal(down.routeHint, undefined);
+  const both = probeBuilding(
+    {
+      archive,
+      archiveVersion: 1,
+      draftVersion: 1,
+      clearPassage: true,
+      builtOnly: true,
+      route: [
+        [0, 15, 0],
+        [1, 15, 0],
+        [2, 13, 0],
+      ],
+    },
+    { registry },
+  );
+  assert.equal(both.routePassed, true, '有意单向的去程证据保留');
+  assert.deepEqual(both.walk, { at: [0, 15, 0], next: [1, 15, 0] });
+  assert.match(both.text, /返程复核未通过.*\(2,13,0\) → \(1,15,0\)/);
+  assert.match(
+    inspect([
+      [2, 13, 0],
+      [2, 14, 0],
+    ]).routeHint ?? '',
+    /同列可站 y=13/,
+  );
+  assert.match(
+    inspect([
+      [2, 13, 0],
+      [0, 15, 0],
+    ]).routeHint ?? '',
+    /\(1,14,0\) stone ← set#/,
+  );
+  assert.match(
+    inspect([
+      [2, 13, 0],
+      [3, 13, 0],
+    ]).routeHint ?? '',
+    /\(3,14,0\) stone ← set#/,
+  );
+  assert.match(down.text, /落差大于 1 格 1 次/);
+  assert.match(
+    inspect([
+      [2, 13, 0],
+      [0, 15, 0],
+    ]).text,
+    /不可达/,
+  );
+  assert.match(
+    inspect([
+      [2, 13, 0],
+      [3, 13, 0],
+    ]).text,
+    /被 y=14/,
+  );
+  assert.match(
+    inspect([
+      [2, 13, 0],
+      [2, 14, 0],
+    ]).text,
+    /脚下没有/,
+  );
+  assert.match(
+    inspect([
+      [2, 13, 0],
+      [900, 14, 0],
+    ]).text,
+    /超出场景/,
+  );
+  assert.equal(
+    inspect([
+      [2, 13, 0],
+      [2, 13, 0],
+    ]).status,
+    'invalid-input',
+  );
+});
+
+it('跨空处检查不得借隐含地面抄近路，普通地块仍可按默认地表走', () => {
+  const inspect = (builtOnly: boolean, connected: boolean) => {
+    const archive = archiveOf((grid, table) => {
+      for (const x of connected ? [0, 1, 2] : [0, 2]) grid.set(x, 0, 0, parseState(table, 'stone'), 0, 0);
+    });
+    return probeBuilding(
+      {
+        archive,
+        archiveVersion: 1,
+        draftVersion: 1,
+        route: [
+          [0, 1, 0],
+          [2, 1, 0],
+        ],
+        builtOnly,
+      },
+      { registry },
+    );
+  };
+  assert.equal(inspect(false, false).routePassed, true);
+  assert.equal(inspect(true, false).routePassed, false);
+  assert.match(inspect(true, false).routeHint ?? '', /缺少脚下支承 \(1,0,0\)/);
+  assert.equal(inspect(true, true).routePassed, true);
+  assert.match(inspect(true, true).text, /禁用隐含地表/);
+});
+
+it('实走候选只出现在提示里，不改变原路点及验收证明', () => {
+  const archive = archiveOf((grid, table) => {
+    for (const x of [0, 1, 2]) grid.set(x, 18, 0, parseState(table, 'stone'), 0, 0);
+  });
+  const result = probeBuilding(
+    {
+      archive,
+      archiveVersion: 5,
+      draftVersion: 5,
+      builtOnly: true,
+      route: [
+        [0, 19, 0],
+        [1, 19, 1],
+        [2, 19, 0],
+      ],
+    },
+    { registry },
+  );
+  assert.equal(result.routePassed, false);
+  assert.match(result.routeHint ?? '', /候选脚位 \(1,19,0\).*\(0,19,0\) → \(1,19,0\) → \(2,19,0\)/);
+  assert.equal(
+    result.text,
+    [
+      '存档 v5 · 当前稿 v5',
+      '仅允许实际方块支承，已禁用隐含地表。',
+      '动线逐段核对（脚部坐标，有向，近似行走，可跳上 1 格、下落 3 格，忽略楼梯朝向，不模拟梯子）：',
+      '(0,19,0) → (1,19,1) (1,19,1)脚下没有可站支承。',
+      '(1,19,1) → (2,19,0) (1,19,1)脚下没有可站支承。',
+    ].join('\n'),
+  );
+});
+
+it('仅能走到候选点时明确注明后续仍未接通，不将候选当作通过', () => {
+  const archive = archiveOf((grid, table) => {
+    for (const x of [0, 1, 9]) grid.set(x, 10, 0, parseState(table, 'stone'), 0, 0);
+  });
+  const result = probeBuilding(
+    {
+      archive,
+      archiveVersion: 1,
+      draftVersion: 1,
+      builtOnly: true,
+      route: [
+        [0, 11, 0],
+        [1, 11, 1],
+        [9, 11, 0],
+      ],
+    },
+    { registry },
+  );
+  assert.equal(result.routePassed, false);
+  assert.match(result.routeHint ?? '', /候选脚位 \(1,11,0\).*未接通后续路点 \(9,11,0\)/);
+});
+
+it('断点列位于起点和目标之间时，直接列出阻断脚位的实际格和调用来源', () => {
+  const archive = archiveOf((grid, table) => {
+    const call = grid.defineCall('set', 1, {});
+    grid.set(0, 10, 0, parseState(table, 'stone'), 0, call);
+    grid.set(1, 12, 0, parseState(table, 'stone'), 0, call);
+    grid.set(2, 10, 0, parseState(table, 'stone'), 0, call);
+  });
+  const result = probeBuilding(
+    {
+      archive,
+      archiveVersion: 1,
+      draftVersion: 1,
+      builtOnly: true,
+      route: [
+        [0, 11, 0],
+        [2, 11, 0],
+      ],
+    },
+    { registry },
+  );
+  assert.equal(result.routePassed, false);
+  assert.match(result.routeHint ?? '', /头部受阻 \(1,12,0\)/);
+  assert.match(result.routeHint ?? '', /\(1,12,0\) stone ← set#/);
+});
+
+it('点、盒、断路提示区分主动挖空与无记录空气，并指向原稿行号', () => {
+  const archive = archiveOf((grid, table) => {
+    const id = grid.defineCall('set', 143, {});
+    grid.set(-1, 2, 0, parseState(table, 'stone'), 0, id);
+    grid.set(0, 2, 0, parseState(table, 'air'), 0, id);
+    grid.set(1, 2, 0, parseState(table, 'stone'), 0, id);
+  });
+  const common = { archive, archiveVersion: 1, draftVersion: 1, builtOnly: true };
+  const points = probeBuilding(
+    {
+      ...common,
+      points: [
+        [0, 2, 0],
+        [0, 1, 0],
+      ],
+    },
+    { registry },
+  );
+  assert.match(points.text, /air ← 挖空 set#1（第 143 行）/u);
+  assert.match(points.text, /\(0,1,0\) air ← 无/u);
+  const box = probeBuilding({ ...common, box: { min: [0, 2, 0], max: [1, 3, 1] } }, { registry });
+  assert.match(box.text, /1 格有挖空记录.*第 143 行.*opening/u);
+  const probe = probeBuilding(
+    {
+      ...common,
+      route: [
+        [-1, 3, 0],
+        [1, 3, 0],
+      ],
+    },
+    { registry },
+  );
+  assert.match(probe.routeHint ?? '', /air ← 挖空 set#1（第 143 行）/u);
+  assert.equal(probe.routePassed, false);
 });

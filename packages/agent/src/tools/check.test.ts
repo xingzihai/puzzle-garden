@@ -1,3 +1,4 @@
+/* check_code 各状态分支与文本回归集中在一个文件，便于对照协议与实现。 */
 /**
  * check_code 的单元测试（AGENT-SPEC §4.2、§5）：用假 prechecker / 假 runCode 覆盖每条分支。
  * 执行成功的路径用真 registry 与真存档，跑全部测量。
@@ -22,6 +23,7 @@ import type { RunInput, RunResult } from '@pg/sandbox/run';
 
 import { checkCode } from './check.ts';
 import type { CheckDeps } from './check.ts';
+import { submit } from './submit.ts';
 
 const registry = loadRegistry();
 
@@ -144,6 +146,32 @@ describe('checkCode 执行成功', () => {
     assert.equal(result.wallMs > 0, true);
   });
 
+  it('低层 set/box 占绝对多数且缺少高层构件：追加可测性提示但不改变状态 / submit', async () => {
+    const grid = createGrid(registry.table);
+    for (let i = 0; i < 10; i += 1) {
+      const call = grid.defineCall('set', i + 1, {});
+      grid.set(i, 1, 0, parseState(registry.table, 'stone_bricks'), 0, call);
+    }
+    const build: Built = { grid, archive: writeArchive(grid, API_VERSION), hash: hashGrid(grid) };
+    const { deps } = depsOf({ run: () => Promise.resolve(okRun(build)) });
+    const result = await checkCode({ code: 'x', version: 3, seed: 0 }, deps);
+    assert.equal(result.status, 'ok');
+    assert.match(result.text, /构件提示：本次 set 10 次、box 0 次（占调用 100%），walls\/roof\/opening 0 次/);
+    assert.match(result.text, /建议主结构\/屋面\/洞口改用高层构件生成/);
+    assert.match(result.text, /质量事实（洞口\/屋面等）才能自动识别/);
+    assert.equal(result.apiCalls?.['set'], 10);
+    const accepted = submit({ draftVersion: 3, lastCheck: { version: 3, outcome: 'ok' } });
+    assert.equal(accepted.accepted, true);
+
+    // 已有高层构件时不追加该提示。
+    const high = built();
+    const highResult = await checkCode(
+      { code: 'x', version: 3, seed: 0 },
+      depsOf({ run: () => Promise.resolve(okRun(high)) }).deps,
+    );
+    assert.ok(!highResult.text.includes('构件提示'));
+  });
+
   it('console 被截断时计总数并注明明细，空网格用"无"与零包围盒', async () => {
     const empty = createWorld(registry.table).compose().grid;
     const run: RunResult = {
@@ -173,6 +201,75 @@ describe('checkCode 执行成功', () => {
     assert.match(result.text, /覆盖：保留项同层替代 1 处 \/ 跨层覆盖 0 处/);
     assert.match(result.text, /覆盖明细省略 4 项，同层\/跨层分类未知/);
   });
+  it('测量/分析抛错不变成 internal-error：执行成功但测量不可用，保留基础信息与存档、status 非 ok', async () => {
+    const build = built();
+    let tableReads = 0;
+    const flaky = new Proxy(registry, {
+      get(target, prop, receiver) {
+        if (prop === 'table') {
+          tableReads += 1;
+          if (tableReads > 1) throw new Error('测量读取方块表失败');
+        }
+        return Reflect.get(target, prop, receiver) as unknown;
+      },
+    });
+    const { deps } = depsOf({
+      run: () => Promise.resolve(okRun(build)),
+      gates: { forbidApis: ['set'] },
+    });
+    const result = await checkCode({ code: 'x', version: 9, seed: 1 }, { ...deps, registry: flaky });
+    assert.equal(result.status, 'measurement-error');
+    assert.equal(result.archive, build.archive);
+    assert.equal(result.measures, undefined);
+    assert.equal(result.gates, undefined);
+    assert.equal('gates' in result, false);
+    assert.match(result.text, /^第 v9 版：执行成功，\d+ 格，包围盒 /);
+    assert.match(result.text, /执行成功，但测量\/分析不可用：测量读取方块表失败/);
+    assert.match(result.text, /执行成功，但门槛判定不可用：测量读取方块表失败/);
+    assert.match(result.text, /console（1 条）：/);
+    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.ok(result.apiCalls !== undefined);
+  });
+
+  it('未配置 gates 时测量抛错仍是 measurement-error：不悄悄当作完全成功', async () => {
+    const build = built();
+    let tableReads = 0;
+    const flaky = new Proxy(registry, {
+      get(target, prop, receiver) {
+        if (prop === 'table') {
+          tableReads += 1;
+          if (tableReads > 1) throw new Error('测量读取方块表失败');
+        }
+        return Reflect.get(target, prop, receiver) as unknown;
+      },
+    });
+    const { deps } = depsOf({ run: () => Promise.resolve(okRun(build)) });
+    const result = await checkCode({ code: 'x', version: 10, seed: 2 }, { ...deps, registry: flaky });
+    assert.equal(result.status, 'measurement-error');
+    assert.equal(result.measures, undefined);
+    assert.equal('gates' in result, false);
+    assert.equal(result.archive, build.archive);
+    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.match(result.text, /^第 v10 版：执行成功/);
+    assert.match(result.text, /执行成功，但测量\/分析不可用：测量读取方块表失败/);
+    assert.ok(!result.text.includes('门槛'));
+  });
+
+  it('门槛判定抛错：status=gates-error，保留测量与存档，文本明确门槛不可用', async () => {
+    const build = built();
+    const malformedGates = { structureSpans: { x: null, z: [1, 2] } } as unknown as CheckDeps['gates'];
+    const { deps } = depsOf({ run: () => Promise.resolve(okRun(build)), gates: malformedGates });
+    const result = await checkCode({ code: 'x', version: 11, seed: 3 }, deps);
+    assert.equal(result.status, 'gates-error');
+    assert.equal('gates' in result, false);
+    assert.ok(result.measures !== undefined);
+    assert.equal(result.archive, build.archive);
+    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.match(result.text, /^第 v11 版：执行成功/);
+    assert.match(result.text, /执行成功，但门槛判定不可用：/);
+    assert.match(result.text, /测量（事实，不判合格）：/);
+  });
+
   it('新报告从完整概览分类和展示损失，裁掉的样例不靠存档调用表重建', async () => {
     const base = okRun(built());
     assert.equal(base.kind, 'ok');
@@ -391,6 +488,25 @@ describe('checkCode 门槛（AGENT-SPEC §5.1）', () => {
       result.text,
       /^第 v8 版：执行成功[^\n]*\n门槛（骨架阶段）：全部通过。\n门槛已过：可以直接 submit；若还有实测缺陷就修完再 submit，不要再做没有实测依据的改动。\n/,
     );
+  });
+
+  it('通过骨架仍有墙面与路线偏差时并列提示两者，不催促直接提交', async () => {
+    const { deps } = depsOf({ run: () => Promise.resolve(okRun(built())), gates: { forbidApis: ['set'] } });
+    const result = await checkCode(
+      { code: 'x', version: 8, seed: 5 },
+      {
+        ...deps,
+        onCheckArchive: () => ({
+          report: null,
+          routeWarnings: ['门外脚部有石条'],
+          materialWarnings: ['南墙第115行错材'],
+        }),
+      },
+    );
+    assert.equal(result.gates?.passed, true);
+    assert.match(result.text, /先修正下方方案偏差/);
+    assert.match(result.text, /门外脚部有石条\n南墙第115行错材/);
+    assert.doesNotMatch(result.text, /可以直接 submit/);
   });
 
   it('六个字段的配置经 checkCode 生效（reachInsideWalls / structureSpans 走 registry）', async () => {
@@ -796,5 +912,74 @@ describe('checkCode 草模资产通道（M1c）', () => {
       result.text,
       '第 v3 版：单份草模文档 17 MiB，超过 16 MiB 上限，没有执行。请减少登记或导入的草模文档后重试。',
     );
+  });
+});
+
+describe('checkCode 质量事实（仅报告，不改 gates / submit / status）', () => {
+  it('执行成功时在测量段附加 ≤5 行质量事实，并把结构化结果放进 measures.quality', async () => {
+    const build = built();
+    const { deps } = depsOf({ run: () => Promise.resolve(okRun(build)) });
+    const result = await checkCode({ code: 'x', version: 8, seed: 5 }, deps);
+    assert.equal(result.status, 'ok');
+    const quality = result.measures?.quality;
+    assert.ok(quality !== undefined);
+    assert.ok('facts' in quality);
+    const lines = result.text.split('\n').filter((line) => line.startsWith('质量·'));
+    assert.ok(lines.length >= 1 && lines.length <= 5, String(lines.length));
+    assert.ok(lines.some((line) => line.startsWith('质量·明度')));
+    assert.ok(lines.some((line) => line.startsWith('质量·体量')));
+    assert.ok(result.text.indexOf('质量·体量') < result.text.indexOf('用了：'));
+    assert.doesNotMatch(result.text.split('测量（事实，不判合格）：')[1] ?? '', /通过|不合格|应当|必须修/);
+  });
+
+  it('质量事实计算抛错只降级一行提示：status、gates、archive、measures 与 submit 契约不变', async () => {
+    const build = built();
+    const { deps: baseDeps } = depsOf({
+      run: () => Promise.resolve(okRun(build)),
+      gates: { forbidApis: ['set'] },
+    });
+    const baseline = await checkCode({ code: 'x', version: 8, seed: 5 }, baseDeps);
+    assert.equal(baseline.status, 'ok');
+    assert.deepEqual(baseline.gates, { passed: true, failed: [] });
+
+    const failingRegistry = new Proxy(registry, {
+      get(target, prop) {
+        if (prop === 'get')
+          return () => {
+            throw new Error('质量读取失败');
+          };
+        const value: unknown = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const { deps } = depsOf({
+      run: () => Promise.resolve(okRun(build)),
+      gates: { forbidApis: ['set'] },
+    });
+    const result = await checkCode({ code: 'x', version: 8, seed: 5 }, { ...deps, registry: failingRegistry });
+    assert.equal(result.status, 'ok');
+    assert.deepEqual(result.gates, { passed: true, failed: [] });
+    assert.deepEqual(result.gates, baseline.gates);
+    assert.ok(result.archive instanceof Uint8Array);
+    assert.equal(result.archive, build.archive);
+    assert.ok(result.run !== null && result.run.kind === 'ok');
+    const measures = result.measures;
+    assert.ok(measures !== undefined);
+    const quality = measures.quality;
+    assert.ok(quality !== undefined);
+    assert.ok('unavailable' in quality);
+    const notices = result.text.split('\n').filter((line) => line.includes('质量事实不可用'));
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0], '质量事实不可用：质量读取失败');
+    assert.ok(result.text.includes('测量（事实，不判合格）：'));
+    assert.ok(result.text.includes('用了：'));
+    assert.ok(result.text.includes('门槛（骨架阶段）：全部通过。'));
+    assert.ok(!result.text.includes('measurement-error'));
+    const gates = result.gates;
+    const submitted = submit({
+      draftVersion: 8,
+      lastCheck: { version: 8, outcome: 'ok', gates },
+    });
+    assert.equal(submitted.accepted, true);
   });
 });

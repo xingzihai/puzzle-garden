@@ -173,11 +173,24 @@ describe('V3 影子适配器：report-only', () => {
       assert.equal(evidence.datum.gradeY, 1);
       assert.equal(evidence.datum.entryTransition, 'flush');
       assert.equal(evidence.datum.floorThickness, 1);
-      // 父 must 状态现在来自 clause group 聚合；run-9 仍有 4 个 report hard fail，
-      // 同时缺失家具与覆盖检查也让更多父 must 变成 not-met / unverified。
+      // 北侧洞口虽与设计水平重合，但洞底离室内地面一格，不能拿窗洞证明入口。
+      const measurement = (
+        door.actual as {
+          measurement: { expected: { sillY: number }; actual: { aperture: { bottom: number } } };
+        }
+      ).measurement;
+      assert.equal(measurement.expected.sillY, 1);
+      assert.equal(measurement.actual.aperture.bottom, 2);
+      const entry = evidence.clauseGroups.find((group) => group.mustId === 'req-entrance-from-north');
+      assert.equal(entry?.status, 'not-met');
+      assert.equal(
+        entry.leaves.find((leaf) => leaf.check.id === 'check:door-position:op-entry-north')?.status,
+        'not-met',
+      );
+      assert.equal(entry.leaves.find((leaf) => leaf.check.id === 'check:flush:op-entry-north')?.status, 'unverified');
       assert.equal(evidence.summary.met, 7);
-      assert.equal(evidence.summary.notMet, 21);
-      assert.equal(evidence.summary.unverified, 13);
+      assert.equal(evidence.summary.notMet, 22);
+      assert.equal(evidence.summary.unverified, 12);
       assert.equal(evidence.summary.notMet, evidence.clauseSummary.notMet);
       assert.equal(evidence.summary.unverified, evidence.clauseSummary.unverified);
       assert.equal(evidence.summary.acceptEligible, false);

@@ -119,3 +119,24 @@ test('失败诊断保留 usage / rawArguments / content / reasoning', () => {
   assert.equal(diagnostics.reasoningChars, 2);
   assert.equal(diagnostics.usage?.total_tokens, 15);
 });
+
+test('截断诊断：参数被替换为 "{}" 时 argumentChars 统计 rawArguments 原文长度', () => {
+  const request = requestForContentJson('系统', '用户', { maxTokens: 1024 });
+  const raw = '{"meta":"截断';
+  const truncated: ChatResponse = {
+    ...response(null, ''),
+    rawArguments: [{ index: 0, text: raw }],
+    finishReason: 'length',
+    usage: {
+      ...USAGE,
+      completion_tokens: 100,
+      total_tokens: 110,
+      completion_tokens_details: { reasoning_tokens: 80 },
+    },
+  };
+  const diagnostics = responseDiagnostics(truncated, request, 'tool');
+  assert.equal(diagnostics.argumentChars, raw.length);
+  assert.equal(diagnostics.argumentTruncated, true);
+  assert.equal(diagnostics.reasoningTokens, 80);
+  assert.equal(diagnostics.rawArguments?.[0]?.text, raw);
+});

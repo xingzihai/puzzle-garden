@@ -15,6 +15,7 @@ import {
   REPAIR_SCHEME_TOOL_NAME,
 } from './generate.ts';
 import { applyRepairPatches } from './repair.ts';
+import { RequirementGraph } from './requirements.ts';
 
 const USAGE: Usage = {
   prompt_tokens: 100,
@@ -62,6 +63,104 @@ function scriptedClient(responses: readonly ChatResponse[], requests: ChatReques
     },
   };
 }
+
+test('长需求图的同值重复字段不挤占补丁，唯一一次修补留给无效的 kind', async () => {
+  const base = exampleRequirements();
+  const item = base.requirements[0]!;
+  const additions = Array.from({ length: 32 }, (_, index) => ({
+    ...item,
+    id: `req-listed-${String(index)}`,
+    kind: index === 31 ? 'budget' : item.kind,
+    text_dup: item.text,
+  }));
+  const raw = { ...base, requirements: [...additions, ...base.requirements] };
+  assert.equal(RequirementGraph.safeParse(raw).success, false);
+  const requests: ChatRequest[] = [];
+  const client = scriptedClient(
+    [
+      response([call('submit_requirements', JSON.stringify(raw))]),
+      response([
+        call(
+          REPAIR_REQUIREMENTS_TOOL_NAME,
+          JSON.stringify({ patches: [{ path: '/requirements/31/kind', value: 'constraint' }] }),
+        ),
+      ]),
+    ],
+    requests,
+  );
+  const result = await extractRequirements(client, { userText: '设计阅览室' });
+  assert.equal(requests.length, 2);
+  const repair = requests[1]!.messages.at(-1)!.content;
+  assert.ok(typeof repair === 'string');
+  assert.match(repair, /\/requirements\/31\/kind/);
+  assert.doesNotMatch(repair, /text_dup/);
+  assert.equal(result.value.requirements.length, raw.requirements.length);
+  assert.equal(result.value.requirements[31]?.kind, 'constraint');
+  assert.equal(result.value.requirements[31].text, item.text);
+  assert.equal(result.warnings?.[0]?.code, 'requirements-duplicate-fields');
+  assert.match(result.warnings[0].message, /32/);
+});
+
+test('枚举错误不能遮住相邻空间、歧义和能力的悬空引用，同一次修补应看到全部问题', async () => {
+  const base = exampleRequirements();
+  const raw = {
+    ...base,
+    requirements: [{ ...base.requirements[0]!, kind: 'interior' }, ...base.requirements.slice(1)],
+    spaces: [{ ...base.spaces[0]!, adjacency: ['南侧长窗', '北侧主入口', '书架'] }],
+    ambiguities: [
+      {
+        id: 'amb-west-side',
+        question: '如何看景？',
+        options: ['南窗'],
+        impact: 'low',
+        suggestedDefault: '南窗',
+        status: 'assumed',
+        requirementIds: ['req-win-west'],
+      },
+    ],
+    capabilities: [
+      {
+        id: 'cap-structure',
+        topic: '木构',
+        status: 'partial',
+        detail: '仅表现外观。',
+        workaround: null,
+        requirementIds: ['req-use', 'req-eave'],
+      },
+    ],
+  };
+  const patches = [
+    { path: '/requirements/0/kind', value: 'function' },
+    { path: '/spaces/0/adjacency', value: [] },
+    { path: '/spaces/0/notes', value: '北侧主入口，南侧长窗，设书架。' },
+    { path: '/ambiguities/0/requirementIds/0', value: 'req-view' },
+    { path: '/capabilities/0/requirementIds/1', value: 'req-view' },
+  ];
+  const requests: ChatRequest[] = [];
+  const client = scriptedClient(
+    [
+      response([call('submit_requirements', JSON.stringify(raw))]),
+      response([call(REPAIR_REQUIREMENTS_TOOL_NAME, JSON.stringify({ patches }))]),
+    ],
+    requests,
+  );
+  const result = await extractRequirements(client, { userText: '一间公共阅览室' });
+  assert.equal(requests.length, 2);
+  const message = requests[1]!.messages.at(-1)!;
+  assert.ok(typeof message.content === 'string');
+  for (const path of [
+    '/requirements/0/kind',
+    '/spaces/0/adjacency/2',
+    '/ambiguities/0/requirementIds/0',
+    '/capabilities/0/requirementIds/1',
+  ]) {
+    assert.ok(message.content.includes(path), path);
+  }
+  assert.match(message.content, /仅一间房/);
+  assert.match(message.content, /只能引用 \["req-use","req-view"/);
+  assert.deepEqual(result.value.spaces[0]?.adjacency, []);
+  assert.match(result.value.spaces[0].notes ?? '', /书架/);
+});
 
 test('submit_requirements 的 schema-invalid 用 repair_requirements patch 修复，con-* / cap-* 决策引用在修正图中通过', async () => {
   const base = exampleRequirements();
@@ -162,7 +261,8 @@ test('submit_requirements 的 schema-invalid 用 repair_requirements patch 修�
   assert.ok(repairRequest !== undefined);
   assert.equal(repairRequest.tools[0]?.function.name, REPAIR_REQUIREMENTS_TOOL_NAME);
   assert.ok((repairRequest.max_tokens ?? 0) >= 16_384);
-  assert.deepEqual(repairRequest.thinking, { type: 'enabled' });
+  assert.deepEqual(requests[0]?.thinking, { type: 'disabled' });
+  assert.deepEqual(repairRequest.thinking, { type: 'disabled' });
   const repairUser = repairRequest.messages.at(-1);
   assert.ok(repairUser !== undefined);
   assert.equal(repairUser.role, 'user');

@@ -2,7 +2,7 @@
  * 官方方块模型 JSON 解析：parent 继承、纹理变量、elements、面 UV、元素旋转。
  *
  * 只用于离线生成模型包；渲染器不读 Minecraft JSON。输出面顺序与 mesh.ts 一致。
- * 45° 等非 90° 元素旋转会取旋转后 AABB（视觉近似），在 docs/MC-ASSETS.md 的边界里写明。
+ * 45° 等非 90° 元素旋转会取旋转后 AABB（视觉近似）。
  */
 
 export type Vec3 = [number, number, number];
@@ -75,8 +75,11 @@ function modelPath(ref: string): string {
 function defaultUv(face: FaceName, from: Vec3, to: Vec3): UvRect {
   const [x0, y0, z0] = from;
   const [x1, y1, z1] = to;
-  if (face === 'up' || face === 'down') return [x0, z0, x1, z1];
-  if (face === 'east' || face === 'west') return [z0, 16 - y1, z1, 16 - y0];
+  if (face === 'up') return [x0, z0, x1, z1];
+  if (face === 'down') return [x0, 16 - z1, x1, 16 - z0];
+  if (face === 'east') return [16 - z1, 16 - y1, 16 - z0, 16 - y0];
+  if (face === 'west') return [z0, 16 - y1, z1, 16 - y0];
+  if (face === 'north') return [16 - x1, 16 - y1, 16 - x0, 16 - y0];
   return [x0, 16 - y1, x1, 16 - y0];
 }
 
@@ -167,10 +170,58 @@ function parseElements(raw: unknown, textures: Readonly<Record<string, string>>)
   return boxes;
 }
 
-/** 旋转一组盒子（方块状态 x/y 旋转用）；90° 倍数精确，其他角度取 AABB。 */
-export function rotateModelBoxes(boxes: readonly ModelBox[], axis: string, degrees: number): ModelBox[] {
-  if (degrees === 0 || degrees === 360) return [...boxes];
-  return boxes.map((box) => rotateBox(box, [8, 8, 8], axis, degrees));
+// 按 FACE_ORDER 列出原面在一次方块状态旋转后落到的面及采样 UV 需补的四分之一转。
+// x=90 把上转到北，y=90 把北转到东。uvlock 时纹理方向固定在世界中，随面移动取样区域。
+const QUARTER_TURN = {
+  x: [
+    [0, 3],
+    [1, 1],
+    [5, 2],
+    [4, 0],
+    [2, 0],
+    [3, 2],
+  ],
+  y: [
+    [4, 0],
+    [5, 0],
+    [2, 3],
+    [3, 1],
+    [1, 0],
+    [0, 0],
+  ],
+} as const;
+
+function turnFace(face: ModelFace, turns: number, uvlock: boolean): ModelFace {
+  if (!turns) return face;
+  if (!uvlock) return { ...face, rotation: ((face.rotation + turns) % 4) as ModelFace['rotation'] };
+  let uv = face.uv;
+  for (let i = 0; i < turns; i++) uv = [uv[1], 16 - uv[2], uv[3], 16 - uv[0]];
+  return { ...face, uv };
+}
+
+/** 方块状态使用顺时针角度，与模型内 element.rotation 的右手系角度约定相反。 */
+export function rotateModelBoxes(
+  boxes: readonly ModelBox[],
+  axis: 'x' | 'y',
+  degrees: number,
+  uvlock = false,
+): ModelBox[] {
+  const count = (((degrees / 90) % 4) + 4) % 4;
+  if (!count) return [...boxes];
+  if (!Number.isInteger(count)) throw new Error('方块状态旋转必须是 90° 的倍数');
+  return boxes.map((box) => {
+    const rotated = rotateBox(box, [8, 8, 8], axis, -degrees);
+    let faces = box.faces;
+    for (let i = 0; i < count; i++) {
+      const next: (ModelFace | null)[] = [];
+      for (const [source, [dest, turns]] of QUARTER_TURN[axis].entries()) {
+        const face = faces[source];
+        next[dest] = face ? turnFace(face, turns, uvlock) : null;
+      }
+      faces = next;
+    }
+    return { ...rotated, faces };
+  });
 }
 
 function resolve(ref: string, read: ModelReader, stack: readonly string[]): InternalModel | null {

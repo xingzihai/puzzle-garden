@@ -123,16 +123,40 @@ describe('工具参数 schema', () => {
     assert.deepEqual(parametersOf('check_code')['properties'], {});
   });
 
-  it('view_building：1–4 个合法视图名，可省略；9 个名字含 interior / cutaway', () => {
+  it('view_building：1–4 个合法视图名，可省略；11 个名字含四个斜视和两个诊断视角', () => {
     assert.equal(ViewBuildingArgs.safeParse({}).success, true);
     assert.equal(ViewBuildingArgs.safeParse({ views: ['iso-se'] }).success, true);
+    assert.equal(ViewBuildingArgs.safeParse({ views: ['iso-se', 'iso-nw', 'iso-sw', 'iso-ne'] }).success, true);
     assert.equal(ViewBuildingArgs.safeParse({ views: ['interior', 'cutaway'] }).success, true);
+    assert.equal(ViewBuildingArgs.safeParse({ views: ['top', 'top'] }).success, false);
     assert.equal(ViewBuildingArgs.safeParse({ views: [...VIEW_NAMES] }).success, false);
     assert.equal(ViewBuildingArgs.safeParse({ views: ['bad'] }).success, false);
     assert.deepEqual(
       [...VIEW_NAMES],
-      ['south', 'east', 'north', 'west', 'top', 'iso-se', 'iso-nw', 'interior', 'cutaway'],
+      ['south', 'east', 'north', 'west', 'top', 'iso-se', 'iso-nw', 'iso-sw', 'iso-ne', 'interior', 'cutaway'],
     );
+  });
+
+  it('view_building 的 focus 是非空半开盒，仅搭配外部视角', () => {
+    const focus = { min: [-4, 0, 3], max: [1, 2048, 4] };
+    assert.equal(ViewBuildingArgs.safeParse({ focus }).success, true);
+    assert.equal(ViewBuildingArgs.safeParse({ focus, views: ['east', 'top', 'iso-nw'] }).success, true);
+    for (const view of ['interior', 'cutaway'])
+      assert.equal(ViewBuildingArgs.safeParse({ focus, views: ['top', view] }).success, false);
+    for (const bad of [
+      { min: [-4, 0], max: [1, 2, 3] },
+      { ...focus, max: [1, 2049, 4] },
+      { ...focus, max: [1, 2, 3] },
+      { ...focus, min: [2, 0, 3] },
+      { ...focus, min: [-1.5, 0, 3] },
+      { ...focus, min: [-65535, 0, 3] },
+      { ...focus, min: [-4, -1, 3] },
+      { ...focus, extra: true },
+    ])
+      assert.equal(ViewBuildingArgs.safeParse({ focus: bad }).success, false);
+    const fields = parametersOf('view_building')['properties'] as Record<string, unknown>;
+    assert.deepEqual(Object.keys(fields), ['views', 'focus']);
+    assert.ok(!JSON.stringify(fields).includes('prefixItems'));
   });
 
   it('probe：points / box / section 恰好一个，points 1–32，box 半开两端，section 轴与 y', () => {
@@ -167,9 +191,9 @@ describe('工具参数 schema', () => {
     assert.equal(ProbeArgs.safeParse({ section: { axis: 'y', at: 3 } }).success, false);
     assert.equal(ProbeArgs.safeParse({ section: { axis: 'x', at: 3, y: [0] } }).success, false);
     assert.equal(ProbeArgs.safeParse({ points: [[0, 1, 2]], section: { axis: 'x', at: 0 } }).success, false);
-    // JSON Schema 与 ToolDef 兼容，且包含三个可选项。
+    // JSON Schema 与 ToolDef 兼容，且包含四个可选项。
     const json = parametersOf('probe');
-    assert.deepEqual(Object.keys(json['properties'] as object), ['points', 'box', 'section']);
+    assert.deepEqual(Object.keys(json['properties'] as object), ['route', 'points', 'box', 'section']);
   });
 
   it('submit：note 必填且 ≤ 2000 字符', () => {

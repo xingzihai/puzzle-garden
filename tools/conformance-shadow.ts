@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 证据聚合、datum 与磁盘 / 内存入口共享同一份适配器契约。 */
+/* 证据聚合、datum 与磁盘 / 内存入口共享同一份适配器契约。 */
 /**
  * Phase 1 Wave 2 / V3 / Wave 3B S1：构建自证影子适配器（仅报告）。
  *
@@ -16,11 +16,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import type { ArchiveFeedback } from '@pg/agent/tools/check';
 import { extractAsBuiltObjects } from '@pg/analysis/as-built';
 import { loadRegistry } from '@pg/blocks/load';
 import { readArchive } from '@pg/core/archive';
 import type { Grid } from '@pg/core/grid';
-import type { BuildSpec } from '@pg/interaction/schema';
+import type { BuildSpec, DesignScheme } from '@pg/interaction/schema';
 
 import type {
   MustClauseEvaluation,
@@ -29,11 +30,13 @@ import type {
   MustClauseGroupEvidence,
 } from '../packages/interaction/src/must-clause.ts';
 import { adoptVerifiedMustMapping, buildBuildSheet, isVerifiedMustMapping } from './build-sheet.ts';
-import { buildConformanceDiffReport, loadArchive, loadSpec } from './conformance-diff.ts';
+import { compareConformance, loadArchive, loadSpec } from './conformance-diff.ts';
 import type { ConformanceDiffReport } from './conformance-diff.ts';
 import { evaluateCoverage } from './coverage-evidence.ts';
 import type { CoverageCheckResult, CoverageEvidence } from './coverage-evidence.ts';
 import { evaluateMustClauses } from './must-clause-evidence.ts';
+import { inspectPaving } from './paving-check.ts';
+import { auditRoutes, routeWarning, type RouteAudit } from './route-check.ts';
 
 export type MustEvidenceStatus = 'met' | 'not-met' | 'waived' | 'unverified';
 export type MustEvidenceConfidence = 'high' | 'medium' | 'low';
@@ -145,6 +148,8 @@ export type ShadowDatumInput = Pick<EvidenceDatum, 'slabTopY' | 'standingY' | 'g
 /** 中性 check / delivery 接口：存档以字节传入，不依赖磁盘上的 building.pgar 路径。 */
 export interface ShadowCheckInput {
   readonly specPath: string;
+  /** 实时施工时补充方案里的平台和小径，仅向施工模型反馈，不更改历史证据。 */
+  readonly confirmedScheme?: DesignScheme | null;
   readonly archive: Uint8Array;
   readonly outDir: string;
   /** 可直接传 BuildSheet.datum；不传时从 BuildSpec 派生。 */
@@ -714,10 +719,15 @@ interface ShadowArtifactsInput {
   readonly datum: EvidenceDatum | undefined;
 }
 
+interface ArchiveCheck {
+  readonly shadow: ShadowConformanceResult;
+  readonly feedback: ArchiveFeedback;
+}
+
 /** 已解码输入 → 同一份 canonical diff + evidence，并写两份 JSON。 */
-function writeShadowArtifacts(input: ShadowArtifactsInput): ShadowConformanceResult {
+function writeShadowArtifacts(input: ShadowArtifactsInput): ArchiveCheck {
   const graph = extractAsBuiltObjects(input.grid, input.registry);
-  const report = buildConformanceDiffReport({
+  const { report, diff } = compareConformance({
     spec: input.spec,
     grid: input.grid,
     registry: input.registry,
@@ -758,12 +768,12 @@ function writeShadowArtifacts(input: ShadowArtifactsInput): ShadowConformanceRes
   writeFileSync(diffPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   writeFileSync(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
   return {
-    mode: 'report-only',
-    diffPath,
-    evidencePath,
-    report,
-    evidence,
-    error: null,
+    shadow: { mode: 'report-only', diffPath, evidencePath, report, evidence, error: null },
+    feedback: {
+      report: diff,
+      furnitureItems: coverage.furnitureItems,
+      ...(coverage.materialWarnings?.length ? { materialWarnings: coverage.materialWarnings } : {}),
+    },
   };
 }
 
@@ -786,7 +796,7 @@ export function computeShadowConformance(input: ShadowConformanceInput): ShadowC
       outDir: input.outDir,
       verifiedMapping,
       datum: input.datum === undefined ? undefined : normalizeShadowDatum(input.datum),
-    });
+    }).shadow;
   } catch (error) {
     return failure(error);
   }
@@ -800,6 +810,11 @@ const IN_MEMORY_ARCHIVE_PATH = '<archive-bytes>';
  * 相同的 grid-backed 洞口路径；不抛错，不影响 outcome / exit / submit。
  */
 export function computeShadowForArchive(input: ShadowCheckInput): ShadowConformanceResult {
+  return computeArchiveCheck(input).shadow;
+}
+
+/** 同一次测量同时供模型反馈和离线核对使用。旧调用方仍只拿到原有报告。 */
+export function computeArchiveCheck(input: ShadowCheckInput, withPlan = false): ArchiveCheck & RouteAudit {
   try {
     const verifiedMapping = resolveVerifiedMapping(input);
     const { spec, sha256: specSha256 } = loadSpec(input.specPath);
@@ -810,7 +825,7 @@ export function computeShadowForArchive(input: ShadowCheckInput): ShadowConforma
     } catch (error) {
       throw new Error(`无法解码内存存档：${errorMessage(error)}`, { cause: error });
     }
-    return writeShadowArtifacts({
+    const result = writeShadowArtifacts({
       specPath: input.specPath,
       spec,
       specSha256,
@@ -823,8 +838,22 @@ export function computeShadowForArchive(input: ShadowCheckInput): ShadowConforma
       verifiedMapping,
       datum: input.datum === undefined ? undefined : normalizeShadowDatum(input.datum),
     });
+    const audit = auditRoutes(spec, grid, registry, withPlan);
+    const routeWarnings = audit.routes
+      .map(routeWarning)
+      .filter((line): line is string => line !== null)
+      .slice(0, 3);
+    const scheme = input.confirmedScheme;
+    const feedback = { ...result.feedback, routeWarnings };
+    if (scheme?.meta.id === spec.schemeId && scheme.meta.revision === spec.schemeRevision) {
+      const paving = inspectPaving({ spec, confirmedScheme: scheme }, grid, registry);
+      if (paving.warnings.length) {
+        feedback.materialWarnings = [...(feedback.materialWarnings ?? []), ...paving.warnings.slice(0, 4)];
+      }
+    }
+    return { ...result, ...audit, feedback };
   } catch (error) {
-    return failure(error);
+    return { shadow: failure(error), feedback: { report: null }, routes: [], plan: null };
   }
 }
 

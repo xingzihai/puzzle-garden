@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 单个提取器按 first-cut §4 的流水线实现；类型已拆到 as-built-types.ts，继续拆会共享大量内部遍历状态。 */
+/* 单个提取器按 first-cut §4 的流水线实现；类型已拆到 as-built-types.ts，继续拆会共享大量内部遍历状态。 */
 /**
  * 通用 as-built 对象图提取（CONF-NEXT-02C，`.work/conf-next-02-first-cut.md`）。
  *
@@ -13,7 +13,7 @@ import type { BlockInfo, BlockRegistry, Shape } from '@pg/blocks/registry';
 import type { BlockState } from '@pg/core/block-state';
 import type { Bounds, CallDef, Grid } from '@pg/core/grid';
 
-import { compareCells, packer, samplesOf } from './sample.ts';
+import { compareCells, maxOf, minOf, packer, samplesOf } from './sample.ts';
 import type { Packer } from './sample.ts';
 import type {
   AsBuiltBounds,
@@ -206,6 +206,7 @@ interface HorizontalResult {
   readonly drafts: readonly (SlabObject | SiteObject)[];
   readonly claimed: ReadonlySet<number>;
   readonly cellsByDraft: ReadonlyMap<SlabObject | SiteObject, readonly IndexedCell[]>;
+  readonly overheadSpans: ReadonlySet<readonly IndexedCell[]>;
 }
 
 interface FurnitureResult {
@@ -768,7 +769,7 @@ function structuralNeighborCount(
     const neighbor = at(ctx, cell.x + dx, cell.y, cell.z + dz);
     if (neighbor === undefined) return undefined;
     if (roofClaimed.has(cellKeyOf(ctx, neighbor.x, neighbor.y, neighbor.z))) return undefined;
-    return isStructuralCell(neighbor.info) ? neighbor : undefined;
+    return isWallMaterial(ctx, neighbor) ? neighbor : undefined;
   };
   let pairs = 0;
   let matchedPairs = 0;
@@ -791,12 +792,38 @@ function structuralNeighborCount(
   return { pairs, matchedPairs };
 }
 
+// opening 写出的实体是填充、竖梃、外框或雨棚。凸出墙外的一圈框本身也能围合出面板，
+// 若用它推墙线，同一洞会被识别两次，门外铺地也会被并入楼板。保留实体供洞口填充、
+// 遮挡与覆盖率检查使用，未归属的装饰仍记为 unknown。
+function isWallMaterial(ctx: Context, cell: IndexedCell): boolean {
+  return isStructuralCell(cell.info) && ctx.callsById.get(cell.call)?.api !== 'opening';
+}
+
 function isWallCandidate(ctx: Context, cell: IndexedCell, roofClaimed: ReadonlySet<number>): boolean {
-  if (!isStructuralCell(cell.info)) return false;
+  if (!isWallMaterial(ctx, cell)) return false;
   if (cell.y < ctx.groundBandTop) return false;
+  // 室外铺地与室内柜体可能夹住墙脚，使它同时在两个轴上被邻居包围。
+  // 该格仍由 walls 写入且为实心墙材时保留，否则会在墙角凭空出现实心“门洞”。
+  if (ctx.callsById.get(cell.call)?.api === 'walls') return true;
   const { matchedPairs } = structuralNeighborCount(ctx, cell, roofClaimed);
   // 墙线通常只有一个方向与同材质相邻；实心体量/楼板在两个方向都成对且同材质。
-  return matchedPairs < 2;
+  if (matchedPairs < 2) return true;
+
+  // 两格厚的直角墙在内角处也会四面相接。仅当四邻都是同材墙面候选，
+  // 且斜向有空隙、竖直有延续时，才把这一格补回墙线。实心柱中心不能补。
+  const { x, y, z } = cell;
+  if (at(ctx, x, y + 1, z)?.info.id !== cell.info.id && at(ctx, x, y - 1, z)?.info.id !== cell.info.id) return false;
+  if (
+    at(ctx, x - 1, y, z - 1) !== undefined &&
+    at(ctx, x + 1, y, z - 1) !== undefined &&
+    at(ctx, x - 1, y, z + 1) !== undefined &&
+    at(ctx, x + 1, y, z + 1) !== undefined
+  )
+    return false;
+  return DIRS4.every(([dx, dz]) => {
+    const neighbor = at(ctx, x + dx, y, z + dz);
+    return neighbor?.info.id === cell.info.id && structuralNeighborCount(ctx, neighbor, roofClaimed).matchedPairs < 2;
+  });
 }
 
 function panelEntryKey(axis: 'x' | 'z', cell: IndexedCell): string {
@@ -855,6 +882,13 @@ function trimEaveCaps(
     const isCap =
       panel.heightCells >= 2 &&
       top.length >= 3 &&
+      top.length === panel.lengthCells &&
+      // 檐下若同一笔实体墙连续砌到顶，这一行仍是墙。不能仅凭外侧挂了装饰台阶就截去整行。
+      !top.some((cell) => {
+        const u = panelU(panel.axis, cell);
+        if (cell.call === 0 || u === panel.uMin || u === panel.uMax) return false;
+        return at(ctx, cell.x, cell.y - 1, cell.z)?.call === cell.call;
+      }) &&
       top.every((cell) => isEaveTrimCell(ctx, cell, wallFootprint, roofClaimed));
     if (!isCap) {
       kept.push(panel);
@@ -864,7 +898,7 @@ function trimEaveCaps(
     for (const cell of top) trimmed.add(cellKeyOf(ctx, cell.x, cell.y, cell.z));
     const cells = panel.cells.filter((cell) => cell.y < panel.yMax);
     if (cells.length === 0) continue;
-    const yMax = Math.max(...cells.map((cell) => cell.y));
+    const yMax = maxOf(cells, (cell) => cell.y);
     const heightCells = yMax - panel.yMin + 1;
     kept.push({
       ...panel,
@@ -983,7 +1017,7 @@ function detectWalls(ctx: Context, roofClaimed: ReadonlySet<number>): WallResult
         }
       }
       if (component.length === 0) continue;
-      const componentMaxY = Math.max(...component.map((cell) => cell.y));
+      const componentMaxY = maxOf(component, (cell) => cell.y);
       // 垂直连续性：墙段每一列至少要达到面板顶部下一格。贴近墙面的单层家具
       // 会被并进同一 x/z 平面 bucket，但它们只有底部一格；不剪掉就会拼出假墙。
       const columnTop = new Map<number, number>();
@@ -992,16 +1026,25 @@ function detectWalls(ctx: Context, roofClaimed: ReadonlySet<number>): WallResult
         const top = columnTop.get(u);
         if (top === undefined || cell.y > top) columnTop.set(u, cell.y);
       }
-      const core = component.filter(
-        (cell) => (columnTop.get(panelU(bucket.axis, cell)) ?? -Infinity) >= componentMaxY - 1,
-      );
+      const tallColumns = [...columnTop].filter(([, top]) => top >= componentMaxY - 1);
+      const first = minOf(tallColumns, ([u]) => u);
+      const last = maxOf(tallColumns, ([u]) => u);
+      const core = component.filter((cell) => {
+        const u = panelU(bucket.axis, cell);
+        const top = columnTop.get(u);
+        if (top === undefined) return false;
+        if (top >= componentMaxY - 1) return true;
+        // 高窗可以直达檐口。仅当两侧有高墙且实体上紧接玻璃，才保留低矮窗台。
+        // 剪掉这部分会让 gapComponents 把窗下的实墙也当成玻璃填充。
+        if (u <= first || u >= last) return false;
+        const above = at(ctx, cell.x, top + 1, cell.z);
+        return above !== undefined && isGlass(above.info);
+      });
       if (core.length === 0) continue;
-      const uValues = core.map((cell) => panelU(bucket.axis, cell));
-      const uMin = Math.min(...uValues);
-      const uMax = Math.max(...uValues);
-      const yValues = core.map((cell) => cell.y);
-      const yMin = Math.min(...yValues);
-      const yMax = Math.max(...yValues);
+      const uMin = minOf(core, (cell) => panelU(bucket.axis, cell));
+      const uMax = maxOf(core, (cell) => panelU(bucket.axis, cell));
+      const yMin = minOf(core, (cell) => cell.y);
+      const yMax = maxOf(core, (cell) => cell.y);
       const heightCells = yMax - yMin + 1;
       const lengthCells = uMax - uMin + 1;
       if (heightCells < 2 || lengthCells < 3) continue;
@@ -1027,15 +1070,31 @@ function detectWalls(ctx: Context, roofClaimed: ReadonlySet<number>): WallResult
   // 外轮廓墙保留；低矮的内部面板留给通用家具，避免把家具报成假墙。
   const xPlanes = trimmed.panels.filter((panel) => panel.axis === 'z').map((panel) => panel.plane);
   const zPlanes = trimmed.panels.filter((panel) => panel.axis === 'x').map((panel) => panel.plane);
-  const minPlaneX = xPlanes.length === 0 ? Infinity : Math.min(...xPlanes);
-  const maxPlaneX = xPlanes.length === 0 ? -Infinity : Math.max(...xPlanes);
-  const minPlaneZ = zPlanes.length === 0 ? Infinity : Math.min(...zPlanes);
-  const maxPlaneZ = zPlanes.length === 0 ? -Infinity : Math.max(...zPlanes);
+  const minPlaneX = xPlanes.length === 0 ? Infinity : minOf(xPlanes, (plane) => plane);
+  const maxPlaneX = xPlanes.length === 0 ? -Infinity : maxOf(xPlanes, (plane) => plane);
+  const minPlaneZ = zPlanes.length === 0 ? Infinity : minOf(zPlanes, (plane) => plane);
+  const maxPlaneZ = zPlanes.length === 0 ? -Infinity : maxOf(zPlanes, (plane) => plane);
   const keptPanels = trimmed.panels.filter((panel) => {
     const boundary =
       panel.axis === 'x'
         ? panel.plane === minPlaneZ || panel.plane === maxPlaneZ
         : panel.plane === minPlaneX || panel.plane === maxPlaneX;
+    // 两端跨墙的单根高梁会把两侧支点连成一个面板，梁下的灯和家具随之落入假门洞。
+    // 只排除高位单行且整跨无竖向墙体的室内面板；真实隔墙仍交给后续规则。
+    if (!boundary && panel.heightCells >= 3) {
+      const span = panel.cells.filter((cell) => {
+        const u = panelU(panel.axis, cell);
+        return u > panel.uMin && u < panel.uMax;
+      });
+      const beamY = span[0]?.y;
+      if (
+        beamY !== undefined &&
+        beamY >= panel.yMin + 2 &&
+        span.length === panel.lengthCells - 2 &&
+        span.every((cell) => cell.y === beamY)
+      )
+        return false;
+    }
     if (boundary || panel.heightCells > MAX_GENERIC_FURNITURE_HEIGHT) return true;
     // 2–3 格高的薄面板（真实矮隔墙）保留；有法向实体邻居的厚体量（桌 / 柜台）才让给家具。
     // 3 格高且贴墙的体量与 4 格高墙合并后仍是已知限制，不在本波验收范围。
@@ -1138,10 +1197,19 @@ function detectWalls(ctx: Context, roofClaimed: ReadonlySet<number>): WallResult
   return { drafts, claimed, footprint, bundles, cellsByDraft, eaveTrim: trimmed.trimmed, solidMass: false };
 }
 
-function panelCellSet(panel: Panel): Set<string> {
-  const set = new Set<string>();
-  for (const cell of panel.cells) set.add(panelEntryKey(panel.axis, cell));
-  return set;
+/** 面板格按 `(u,y)` 的集合与首格索引；索引保持 `panel.cells.find(...)` 的首个匹配语义。 */
+function panelCellLookup(panel: Panel): {
+  readonly keys: ReadonlySet<string>;
+  readonly at: ReadonlyMap<string, IndexedCell>;
+} {
+  const keys = new Set<string>();
+  const at = new Map<string, IndexedCell>();
+  for (const cell of panel.cells) {
+    const key = panelEntryKey(panel.axis, cell);
+    keys.add(key);
+    if (!at.has(key)) at.set(key, cell);
+  }
+  return { keys, at };
 }
 
 function gapComponents(
@@ -1253,14 +1321,20 @@ function detectOpenings(
   let rejected = 0;
 
   for (const { panel } of bundles) {
-    const panelCells = panelCellSet(panel);
+    const { keys: panelCells, at: panelCellAt } = panelCellLookup(panel);
     const gaps = gapComponents(panel, panelCells);
     for (const gap of gaps) {
       const hasPanelAt = (u: number, y: number): boolean => panelCells.has(`${String(u)},${String(y)}`);
-      const uMin = Math.min(...gap.map(([u]) => u));
-      const uMax = Math.max(...gap.map(([u]) => u));
-      const yMin = Math.min(...gap.map(([, y]) => y));
-      const yMax = Math.max(...gap.map(([, y]) => y));
+      let uMin = Infinity;
+      let uMax = -Infinity;
+      let yMin = Infinity;
+      let yMax = -Infinity;
+      for (const [u, y] of gap) {
+        if (u < uMin) uMin = u;
+        if (u > uMax) uMax = u;
+        if (y < yMin) yMin = y;
+        if (y > yMax) yMax = y;
+      }
       const widthCells = uMax - uMin + 1;
       const heightCells = yMax - yMin + 1;
 
@@ -1345,7 +1419,7 @@ function detectOpenings(
       const boundaryKeys = new Set<number>();
       for (const [u, y] of gap) {
         for (const [du, dy] of DIRS4) {
-          const neighbor = panel.cells.find((cell) => panelU(panel.axis, cell) === u + du && cell.y === y + dy);
+          const neighbor = panelCellAt.get(`${String(u + du)},${String(y + dy)}`);
           if (neighbor === undefined) continue;
           const key = cellKeyOf(ctx, neighbor.x, neighbor.y, neighbor.z);
           if (boundaryKeys.has(key)) continue;
@@ -1439,7 +1513,7 @@ function detachRaisedSmallTop(
   wallCells: ReadonlySet<number>,
 ): { readonly base: readonly IndexedCell[]; readonly detached: readonly IndexedCell[] } {
   if (group.length === 0) return { base: group, detached: [] };
-  const maxY = Math.max(...group.map((cell) => cell.y));
+  const maxY = maxOf(group, (cell) => cell.y);
   const top = group.filter((cell) => cell.y === maxY);
   const base = group.filter((cell) => cell.y < maxY);
   if (base.length === 0 || top.length === 0) return { base: group, detached: [] };
@@ -1454,7 +1528,7 @@ function detachRaisedSmallTop(
   const topColumns = new Set(top.map((cell) => columnKey(cell.x, cell.z)));
   const surrounding = base.filter((cell) => !topColumns.has(columnKey(cell.x, cell.z)));
   if (surrounding.length === 0) return { base: group, detached: [] };
-  const surroundingTop = Math.max(...surrounding.map((cell) => cell.y));
+  const surroundingTop = maxOf(surrounding, (cell) => cell.y);
   if (maxY - surroundingTop !== 1) return { base: group, detached: [] };
   if (!top.every((cell) => at(ctx, cell.x, cell.y + 1, cell.z) === undefined)) return { base: group, detached: [] };
   return { base, detached: top };
@@ -1470,6 +1544,28 @@ function isRaisedSmallTop(ctx: Context, group: readonly IndexedCell[], wallCells
   return !hasWallSupportBelow(ctx, group, wallCells);
 }
 
+/** 单排、两端搭墙且下方净空的横梁不能提供楼面，保留为未分类实物。 */
+function isOverheadBeam(
+  ctx: Context,
+  part: readonly IndexedCell[],
+  extent: Extent,
+  walls: ReadonlySet<number>,
+): boolean {
+  if (part.length < 3 || extent.minY !== extent.maxY || extent.minY < ctx.groundBandTop + 2) return false;
+  const dx = extent.minX === extent.maxX ? 0 : 1;
+  const dz = extent.minZ === extent.maxZ ? 0 : 1;
+  if (dx + dz !== 1) return false;
+  if (
+    !walls.has(cellKeyOf(ctx, extent.minX - dx, extent.minY, extent.minZ - dz)) ||
+    !walls.has(cellKeyOf(ctx, extent.maxX + dx, extent.minY, extent.maxZ + dz))
+  )
+    return false;
+  return part.every(({ x, y, z, info }) => {
+    const below = at(ctx, x, y - 1, z);
+    return isStructuralCell(info) && (below === undefined || isLight(below.info) || isChain(below.info));
+  });
+}
+
 function detectHorizontals(
   ctx: Context,
   claimedBefore: ReadonlySet<number>,
@@ -1483,6 +1579,7 @@ function detectHorizontals(
   for (const cell of ctx.cells) {
     const key = cellKeyOf(ctx, cell.x, cell.y, cell.z);
     if (claimedBefore.has(key) || excluded.has(key) || !horizontalCandidate(cell)) continue;
+    if (ctx.callsById.get(cell.call)?.api === 'opening') continue;
     eligible.push(cell);
     allowed.add(key);
   }
@@ -1508,6 +1605,9 @@ function detectHorizontals(
   const drafts: (SlabObject | SiteObject)[] = [];
   const claimed = new Set<number>();
   const cellsByDraft = new Map<SlabObject | SiteObject, readonly IndexedCell[]>();
+  const overheadSpans = new Set<readonly IndexedCell[]>();
+  // 压顶行已从墙高剔除，实物仍能作为梁端支座。保留梁的边界，避免与连成一圈的檐口合并。
+  const bearings = new Set([...wallCells, ...excluded]);
   for (const component of componentsOf(ctx, eligible, allowed)) {
     const insideCells = component.filter((cell) => hasBuildingColumn(cell));
     const outsideCells = component.filter((cell) => !hasBuildingColumn(cell));
@@ -1521,6 +1621,11 @@ function detectHorizontals(
           const extent = extentOfCells(part);
           const thicknessCells = extent.maxY - extent.minY + 1;
           const areaCells = footprintOf(part);
+          if (isOverheadBeam(ctx, part, extent, bearings)) {
+            overheadSpans.add(part);
+            for (const cell of part) claimed.add(cellKeyOf(ctx, cell.x, cell.y, cell.z));
+            continue;
+          }
           if (
             thicknessCells <= 3 &&
             horizontalRatio(ctx, part) >= 0.7 &&
@@ -1583,7 +1688,7 @@ function detectHorizontals(
       }
     }
   }
-  return { drafts, claimed, cellsByDraft };
+  return { drafts, claimed, cellsByDraft, overheadSpans };
 }
 
 function subComponents(ctx: Context, cells: readonly IndexedCell[]): readonly (readonly IndexedCell[])[] {
@@ -1646,13 +1751,7 @@ function seatCapacityOfComponent(extent: Extent, heightCells: number): number | 
   return Math.floor((longest * 10) / SEAT_PITCH_TENTHS);
 }
 
-/**
- * 通用家具：墙 / 屋面 / 洞口认领之后、水平面认领之前，收集室内站立面上方、尚未认领的
- * 结构实心格与光源，按 6-连通分组。只接受底面正好在地面顶上一层、面积 <= 15、高 <= 3、
- * 且不接触墙/屋面认领格的体量；否则留给 slab / unknown，避免吞掉墙脚、平台和屋面。
- *
- * 子类型只区分 light 与 other：几何上不猜 table / counter / bench，座位数只按长条体量换算。
- */
+/** 室内独立体量按平面长宽和高度分类，座位容量只从长凳测量。 */
 function genericFurnitureSubtype(extent: Extent, heightCells: number): FurnitureObject['furniture']['subtype'] {
   if (heightCells > 2) return 'other';
   const width = extent.maxX - extent.minX + 1;
@@ -1663,6 +1762,91 @@ function genericFurnitureSubtype(extent: Extent, heightCells: number): Furniture
   if (short === 1 && long >= 3) return 'bench';
   if (short === 1 && long === 2) return 'counter';
   return 'other';
+}
+
+/**
+ * 地毯专项测量保留对象图本身的格子归属，仅供家具比对使用。先从现场连通分组，
+ * 每组须为实测楼板上完整、单层、同材质的地毯，不用设计范围裁剪或填补空洞。
+ */
+export function measureFloorRugs(grid: Grid, registry: BlockRegistry, graph: AsBuiltObjectGraph): FurnitureObject[] {
+  const slabs = graph.objects.filter((object) => object.kind === 'slab');
+  if (slabs.length === 0) return [];
+  const ctx = indexGrid(grid, registry);
+  if (ctx === undefined) return [];
+  const carpets = ctx.cells.filter((cell) => cell.info.shape === 'carpet' && cell.state.name.endsWith('_carpet'));
+  const rugs: FurnitureObject[] = [];
+  for (const component of subComponents(ctx, carpets)) {
+    const bounds = boundsOfCells(component);
+    const { min, max } = bounds;
+    if (max[1] - min[1] !== 1 || component.length !== (max[0] - min[0]) * (max[2] - min[2])) continue;
+    const materials = materialsOf(component);
+    if (materials.length !== 1) continue;
+    const slab = slabs.find(
+      (object) =>
+        object.slab.topY === min[1] - 1 &&
+        object.bounds.min[0] <= min[0] &&
+        object.bounds.max[0] >= max[0] &&
+        object.bounds.min[2] <= min[2] &&
+        object.bounds.max[2] >= max[2],
+    );
+    if (
+      slab === undefined ||
+      !component.every(({ x, y, z }) => {
+        const below = at(ctx, x, y - 1, z);
+        return (
+          below !== undefined &&
+          (below.info.shape === 'cube' ||
+            (below.info.shape === 'slab' &&
+              (below.state.props['type'] === 'top' || below.state.props['type'] === 'double')))
+        );
+      })
+    )
+      continue;
+    rugs.push({
+      id: 'rug@' + min.join(','),
+      kind: 'furniture',
+      bounds,
+      cells: component.length,
+      footprintCells: component.length,
+      materials,
+      samples: samplesOf(grid, component),
+      confidence: 'high',
+      source: sourceOf(component, ctx.callsById),
+      clipped: clippedBounds(bounds, ctx.bounds),
+      support: { state: 'grounded', supportedBy: [slab.id] },
+      furniture: { subtype: 'rug', seatCapacity: null, heightCells: 1 },
+    });
+  }
+  return rugs;
+}
+
+/** 吊灯必须向上连续到屋面，或经水平实体梁接到屋面 / 落地的支柱。 */
+function hangingLightSupported(ctx: Context, light: IndexedCell, roof: ReadonlySet<number>, floorTop: number): boolean {
+  if (light.state.props['hanging'] !== 'true') return false;
+  let y = light.y + 1;
+  let anchor = at(ctx, light.x, y, light.z);
+  while (anchor !== undefined && isChain(anchor.info) && (anchor.state.props['axis'] ?? 'y') === 'y') {
+    y += 1;
+    anchor = at(ctx, light.x, y, light.z);
+  }
+  if (anchor === undefined || !isStructuralCell(anchor.info)) return false;
+  if (roof.has(cellKeyOf(ctx, light.x, y, light.z))) return true;
+  for (const [dx, dz] of DIRS4) {
+    let cell: IndexedCell | undefined = anchor;
+    while (cell !== undefined && isStructuralCell(cell.info)) {
+      const { x, z } = cell;
+      if (roof.has(cellKeyOf(ctx, x, y, z)) || roof.has(cellKeyOf(ctx, x, y + 1, z))) return true;
+      let bottom = y;
+      while (bottom > floorTop) {
+        const below = at(ctx, x, bottom - 1, z);
+        if (below === undefined || !isStructuralCell(below.info)) break;
+        bottom -= 1;
+      }
+      if (bottom === floorTop) return true;
+      cell = at(ctx, x + dx, y, z + dz);
+    }
+  }
+  return false;
 }
 
 function detectGenericFurniture(
@@ -1685,13 +1869,21 @@ function detectGenericFurniture(
 
   const seeds: IndexedCell[] = [];
   const allowed = new Set<number>();
+  const slabs: IndexedCell[] = [];
+  const slabKeys = new Set<number>();
   for (const cell of ctx.cells) {
     if (cell.y <= floorTop) continue;
     const key = cellKeyOf(ctx, cell.x, cell.y, cell.z);
     if (claimedBefore.has(key) || excluded.has(key)) continue;
     const column = columnKey(cell.x, cell.z);
-    if (!enclosed.has(column) || wallFootprint.has(column)) continue;
+    if (!enclosed.has(column) || (wallFootprint.has(column) && mode !== 'light')) continue;
     if (isFurnitureToken(cell.info)) continue;
+    // 下半砖与实体家具分组，避免把一整片台阶或相邻的桌子合并成长凳。
+    if (mode === 'structural' && cell.y === floorTop + 1 && cell.info.shape === 'slab') {
+      slabs.push(cell);
+      slabKeys.add(key);
+      continue;
+    }
     const light = isLight(cell.info);
     // 光源与实体家具分开分组：贴墙吊灯不会和长凳合成一个体量。
     if (mode === 'light' ? !light : light || !isStructuralCell(cell.info)) continue;
@@ -1704,10 +1896,29 @@ function detectGenericFurniture(
   const drafts: FurnitureObject[] = [];
   const claimed = new Set<number>();
   const cellsByDraft = new Map<FurnitureObject, readonly IndexedCell[]>();
-  for (const component of componentsOf(ctx, seeds, allowed)) {
+  const lowBenches = componentsOf(ctx, slabs, slabKeys).filter((component) => {
+    if (genericFurnitureSubtype(extentOfCells(component), 1) !== 'bench') return false;
+    // 仅独立排能凭几何判凳。相连的柜体、落地灯或其它陈设使边界不明；允许贴墙、临地毯。
+    return component.every(({ x, y, z, state }) => {
+      if ((state.props['type'] ?? 'bottom') !== 'bottom' || at(ctx, x, y + 1, z) !== undefined) return false;
+      return DIRS4.every(([dx, dz]) => {
+        const neighbor = at(ctx, x + dx, y, z + dz);
+        return (
+          neighbor === undefined ||
+          neighbor.info.shape === 'carpet' ||
+          wallFootprint.has(columnKey(neighbor.x, neighbor.z)) ||
+          slabKeys.has(cellKeyOf(ctx, neighbor.x, y, neighbor.z))
+        );
+      });
+    });
+  });
+  for (const component of [...componentsOf(ctx, seeds, allowed), ...lowBenches]) {
     const extent = extentOfCells(component);
-    // 家具必须落在站立面上；悬空吊灯仍留给 unknown（避免改变 run-9 冻结对象图）。
-    if (extent.minY !== floorTop + 1) continue;
+    if (
+      extent.minY !== floorTop + 1 &&
+      (mode !== 'light' || !component.every((cell) => hangingLightSupported(ctx, cell, roofClaimed, floorTop)))
+    )
+      continue;
     const heightCells = extent.maxY - extent.minY + 1;
     if (heightCells > MAX_GENERIC_FURNITURE_HEIGHT) continue;
     if (footprintOf(component) > MAX_GENERIC_FURNITURE_AREA) continue;
@@ -1808,13 +2019,17 @@ function detectFurniture(ctx: Context, claimedBefore: ReadonlySet<number>): Furn
   return { drafts, claimed, cellsByDraft };
 }
 
-function detectUnknown(ctx: Context, claimedBefore: ReadonlySet<number>): UnknownResult {
+function detectUnknown(
+  ctx: Context,
+  claimedBefore: ReadonlySet<number>,
+  overheadSpans: ReadonlySet<readonly IndexedCell[]>,
+): UnknownResult {
   const remaining = ctx.cells.filter((cell) => !claimedBefore.has(cellKeyOf(ctx, cell.x, cell.y, cell.z)));
   const allowed = new Set(remaining.map((cell) => cellKeyOf(ctx, cell.x, cell.y, cell.z)));
   const drafts: UnknownObject[] = [];
   let ambiguousComponents = 0;
   const cellsByDraft = new Map<UnknownObject, readonly IndexedCell[]>();
-  for (const component of componentsOf(ctx, remaining, allowed)) {
+  for (const component of [...componentsOf(ctx, remaining, allowed), ...overheadSpans]) {
     const allFill = component.every((cell) => isGlass(cell.info) || isDoorPanel(cell.info));
     const structural = component.some((cell) => isStructuralCell(cell.info));
     const reason: UnknownObject['unknown']['reason'] = allFill
@@ -1836,7 +2051,7 @@ function detectUnknown(ctx: Context, claimedBefore: ReadonlySet<number>): Unknow
       source: sourceOf(component, ctx.callsById),
       clipped: clippedBounds(bounds, ctx.bounds),
       support: null,
-      unknown: { reason },
+      unknown: overheadSpans.has(component) ? { reason, overheadSpan: true } : { reason },
     };
     drafts.push(draft);
     cellsByDraft.set(draft, component);
@@ -1854,16 +2069,25 @@ function assignIds(objects: readonly AsBuiltObject[]): ReadonlyMap<AsBuiltObject
   }
   const ids = new Map<AsBuiltObject, string>();
   for (const [base, group] of groups) {
-    const sorted = [...group].sort(
+    const keyed = group.map((object) => ({
+      object,
+      maxX: object.bounds.max[0],
+      maxY: object.bounds.max[1],
+      maxZ: object.bounds.max[2],
+      cells: object.cells,
+      materials: materialsKey(object),
+      json: JSON.stringify(object),
+    }));
+    keyed.sort(
       (a, b) =>
-        a.bounds.max[0] - b.bounds.max[0] ||
-        a.bounds.max[1] - b.bounds.max[1] ||
-        a.bounds.max[2] - b.bounds.max[2] ||
+        a.maxX - b.maxX ||
+        a.maxY - b.maxY ||
+        a.maxZ - b.maxZ ||
         a.cells - b.cells ||
-        compareText(materialsKey(a), materialsKey(b)) ||
-        compareText(JSON.stringify(a), JSON.stringify(b)),
+        compareText(a.materials, b.materials) ||
+        compareText(a.json, b.json),
     );
-    sorted.forEach((object, index) => {
+    keyed.forEach(({ object }, index) => {
       ids.set(object, index === 0 ? base : `${base}~${String(index + 1)}`);
     });
   }
@@ -1912,6 +2136,13 @@ function supportFor(
     else state = 'unsupported';
   } else if (object.kind === 'roof') {
     state = belowKinds.has('wall') ? 'supported' : 'unsupported';
+  } else if (
+    object.furniture.subtype === 'light' &&
+    !hasSolidBelow &&
+    cells.every((cell) => cell.state.props['hanging'] === 'true')
+  ) {
+    // 提取阶段已核实上方支撑路径；supportedBy 仅记录直接下方对象。
+    state = 'supported';
   } else {
     if (bottomY <= ctx.groundBandTop || belowKinds.has('slab') || belowKinds.has('site')) state = 'grounded';
     else {
@@ -2000,6 +2231,7 @@ export function extractAsBuiltObjects(grid: Grid, registry: BlockRegistry): AsBu
     drafts: [],
     claimed: new Set<number>(),
     cellsByDraft: new Map(),
+    overheadSpans: new Set(),
   };
   const emptyFurniture: FurnitureResult = {
     drafts: [],
@@ -2070,7 +2302,7 @@ export function extractAsBuiltObjects(grid: Grid, registry: BlockRegistry): AsBu
     claimed: new Set<number>([...genericFurniture.claimed, ...tokenFurniture.claimed]),
     cellsByDraft: new Map([...genericFurniture.cellsByDraft, ...tokenFurniture.cellsByDraft]),
   };
-  const unknowns = detectUnknown(ctx, claimed);
+  const unknowns = detectUnknown(ctx, claimed, horizontals.overheadSpans);
 
   const drafts: AsBuiltObject[] = [
     ...walls.drafts,

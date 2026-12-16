@@ -8,6 +8,25 @@ import type { Write } from './writer.ts';
 
 const table = loadRegistry().table;
 
+test('不可变材质只在本写入器复用，命中后仍逐次校验结构材质与空气别名', () => {
+  const w = new Writer(table);
+  const slab = w.material('oak_slab[type=top]');
+  assert.ok(Object.isFrozen(slab) && Object.isFrozen(slab.props));
+  assert.equal(w.material('oak_slab[type=top]', true), slab);
+  assert.notEqual(new Writer(table).material('oak_slab[type=top]'), slab);
+  assert.notEqual(w.material('oak_slab[type=bottom]'), slab);
+  // JS 调用者可能传入可变对象，原解析器会对它做字符串转换，不能按对象身份缓存。
+  const input = ['stone'];
+  assert.equal(w.material(input as unknown as string).canonical, 'stone');
+  input[0] = 'glass';
+  assert.equal(w.material(input as unknown as string).canonical, 'glass');
+  for (const name of ['air', 'cave_air', 'minecraft:void_air']) {
+    assert.equal(w.material(name).canonical, 'air');
+    assert.throws(() => w.material(name, true), /结构材质不能是空气/u);
+    assert.equal(w.material(name).canonical, 'air');
+  }
+});
+
 function detail(
   expectedState: string,
   actualState: string,
@@ -147,6 +166,20 @@ test('决策 #92：跨层败方是装饰层 set/box 实体时带 lostDecor 与�
       sampleDetail: detail('white_stained_glass', 'quartz_block', 'walls', 'structure'),
     },
   ]);
+});
+
+test('commit 快速校验合法写入层，非法写入层仍在原位置报同一错误且原子失败', () => {
+  const w = new Writer(table);
+  const good: Write = { x: 0, y: 1, z: 0, state: w.material('stone'), writeLayer: 'structure' };
+  const badLayer = { ...good, writeLayer: 'bogus' as unknown as Write['writeLayer'] };
+  assert.throws(() => w.commit('set', {}, [good, badLayer]), /构件参数不合法[\s\S]*"decoration"/);
+  assert.equal(w.compose().grid.calls().length, 0);
+  assert.equal(w.compose().grid.size, 0);
+  // 同一格先查坐标再查写入层（逐格按原顺序校验）。
+  assert.throws(() => w.commit('set', {}, [{ ...badLayer, x: 0.5 }]), /整数/);
+  w.commit('set', {}, [good, { ...good, x: 1 }]);
+  assert.equal(w.compose().grid.calls().length, 1);
+  assert.equal(w.compose().grid.size, 2);
 });
 
 test('决策 #92：构件（非 set / box）写的装饰被盖，不带 lostDecor', () => {

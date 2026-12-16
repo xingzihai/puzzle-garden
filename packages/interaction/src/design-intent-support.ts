@@ -153,6 +153,14 @@ export function stairRect(
   return { x: [x0, x1], z: [z0, z1] };
 }
 
+/** 角度、坡比或坡度百分数只用来保护原要求，不从自由文本代填设计值。 */
+export function specifiesRoofPitch(text: string): boolean {
+  return (
+    /(?:屋面|屋顶|坡度|坡角|双坡|单坡|四坡|斜坡|roof|pitch)/iu.test(text) &&
+    /(?:[\d一二三四五六七八九十百]+(?:\.\d+)?\s*(?:°|度|%|％|deg)|\d+\s*[:：/]\s*\d+)/iu.test(text)
+  );
+}
+
 /** 宿主展开时注入的事实；模型不可编辑。 */
 export interface DesignHostContext {
   readonly schemeId: string;
@@ -166,6 +174,8 @@ export interface DesignHostContext {
   readonly defaultMaterialId?: string;
   readonly floorThickness?: number;
   readonly roofThickness?: number;
+  /** 只有在宿主确认无用户指定坡度时，才可以把模型建议角度校准到整数格屋面。 */
+  readonly allowRoofPitchCalibration?: boolean;
   readonly requirementIds?: readonly string[];
   /** 需求图是否要求入口无台阶 / 齐平；由 createIntentHost 从 MustLedger 注入。 */
   readonly flushRequired?: boolean;

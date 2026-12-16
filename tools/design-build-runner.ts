@@ -33,7 +33,7 @@ import {
 } from './agent-massing-args.ts';
 import { estimateTokens, loadWorldDts, massingRunId, voxelExternalVersions } from './agent-massing-deps.ts';
 import { formatConformanceDeliveryNote } from './conformance-note.ts';
-import { computeShadowForArchive, computeShadowForRun } from './conformance-shadow.ts';
+import { computeArchiveCheck, computeShadowForRun } from './conformance-shadow.ts';
 import type { ShadowConformanceResult } from './conformance-shadow.ts';
 import { projectExpectedFurniture } from './coverage-evidence.ts';
 import {
@@ -166,7 +166,7 @@ export async function startDesignBuild(
   writeSessionBuildSheet(session);
   const limits = resolveLimits(options);
   const optionsForRuntime = cliOptions(session, options, limits);
-  const runtime = resolveLiveRuntime(optionsForRuntime, deps);
+  const runtime = resolveLiveRuntime(optionsForRuntime, deps, session);
   const runRoot = options.outDir ?? DEFAULT_OUT_DIR;
   const runId = massingRunId(session.taskPath, (deps.now ?? (() => new Date()))());
 
@@ -197,13 +197,15 @@ export async function startDesignBuild(
         expectedObjects: session.buildSheet.expectedObjects,
         expectedFurniture: projectExpectedFurniture(session.spec),
         onCheckArchive: (archive) => {
-          lastShadow = computeShadowForArchive({
+          const { shadow, feedback } = computeArchiveCheck({
             specPath: session.specPath,
             archive,
             outDir: runStore.dir,
             datum,
             verifiedMapping: session.verifiedMapping,
           });
+          lastShadow = shadow;
+          return feedback;
         },
         runCode,
       },

@@ -7,9 +7,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { atomicWriteFileSync } from './atomic-write.ts';
 import type { Ref } from './events.ts';
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -39,7 +40,9 @@ export function createBlobStore(dir: string): BlobStore {
     put(bytes: Uint8Array): Ref {
       const sha256 = sha256Hex(bytes);
       const path = pathOf(sha256);
-      if (!existsSync(path)) writeFileSync(path, bytes);
+      // 先写同目录唯一临时文件再 rename：崩溃或并发读方不会看到半截 blob。
+      // 已存在时保持跳过（内容寻址，相同 sha 必有相同字节）。
+      if (!existsSync(path)) atomicWriteFileSync(path, bytes);
       return { sha256, bytes: bytes.length };
     },
     get(sha256: string): Uint8Array {

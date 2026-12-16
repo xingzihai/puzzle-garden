@@ -2,17 +2,22 @@
  * probe 的执行（OPTIMIZATION-ROADMAP Phase 3C；R4 §2.2 / Leak 3、AGENT-CAPABILITY-GAP §3.11.4）：
  * 读取最近一次执行成功的存档，回答“这一格最终是什么、是谁写的 / 这一块有多少实体格 / 这一刀剖面长什么样”。
  *
- * 负责：points（≤32 个点）、box（半开盒，≤4096 格）与 section（固定宽度 ASCII 剖面，≤1200 格）的确定性文本。
+ * 负责：points（≤32 个点）、box（半开盒，≤4096 格）与 section（固定宽度 ASCII 剖面，≤1200 格）的确定性文本；
+ *   box / section 超过上限时按比例裁剪到上限，并明确写出裁剪结果与原请求范围。
  * 不负责：当前稿 / 存档版本（调用方维护）、渲染图片（view_building）、写事件（turn-tools）。
  * 本文件是纯函数文件：只 import 纯入口（core），blocks 只 import type；不依赖 render。
  *
  * 确定性约定：
  * - points 按输入顺序输出。
  * - box 按 y 降序、z 升序、x 升序列出非空气格；最多列 40 格。
+ * - box / section 裁剪时锚定 min 角（section 为最小 y 与最小横向坐标），各轴按同一比例缩小并向下取整，
+ *   保证裁剪后体积不超过上限；同一请求总是得到同一裁剪框。
  * - section 行按 y 降序，横向按 z（axis=x）或 x（axis=z）升序；符号按方块规范名码点升序分配，
  *   图例里的“首次来源”取同一扫描顺序下第一次出现该方块的格。
  */
 
+import { measureRoute, walkingView } from '@pg/analysis/reach';
+import type { RouteDiagnosis } from '@pg/analysis/reach';
 import type { BlockRegistry } from '@pg/blocks/registry';
 import { readArchive } from '@pg/core/archive';
 import { formatState } from '@pg/core/block-state';
@@ -42,20 +47,41 @@ export interface ProbeInput {
   readonly archiveVersion: number;
   /** 当前稿版本；0 表示还没有代码。 */
   readonly draftVersion: number | null;
-  /** points / box / section 恰好给一个（由 tools/schemas.ts 的 ProbeArgs 保证）。 */
+  /** points / box / section / route 恰好给一个（由 tools/schemas.ts 的 ProbeArgs 保证）。 */
   readonly points?: readonly ProbePoint[];
+  readonly route?: readonly ProbePoint[];
+  readonly builtOnly?: boolean;
+  /** 旧版本号仅供独立回放早期净空回执。 */
+  readonly firstStepReceipt?: boolean;
+  readonly clearPassage?: boolean | 'v2' | 'v3';
   readonly box?: ProbeBox;
   readonly section?: ProbeSection;
 }
 
 export interface ProbeDeps {
   readonly registry: BlockRegistry;
+  /** 外部取消/墙钟合并信号；已中止时以 AbortError 拒绝，不返回正常结果。 */
+  readonly signal?: AbortSignal;
 }
 
-export type ProbeStatus = 'ok' | 'invalid-input' | 'invalid-archive' | 'box-too-large' | 'section-too-large';
+function probeAbortError(): Error {
+  const error = new Error('探查已中止');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfProbeAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) throw probeAbortError();
+}
+
+export type ProbeStatus = 'ok' | 'invalid-input' | 'invalid-archive';
 
 export interface ProbeResult {
   readonly status: ProbeStatus;
+  readonly routePassed?: boolean;
+  readonly walk?: { at: ProbePoint; next: ProbePoint };
+  /** 失败时在下一轮事实行附局部来源，原始探查回执保持可重算。 */
+  readonly routeHint?: string;
   readonly text: string;
 }
 
@@ -101,17 +127,28 @@ function callsById(grid: Grid): ReadonlyMap<number, string> {
   return new Map(grid.calls().map((c) => [c.id, c.api]));
 }
 
+const carveAdvice =
+  '若此处应保留实体，请排除挖空范围里的目标格。opening 层的空气优先于 structure，调整写入先后无法回填。';
+
+function carveSource(call: { readonly api: string; readonly id: number; readonly line: number }): string {
+  return '挖空 ' + call.api + '#' + String(call.id) + (call.line > 0 ? '（第 ' + String(call.line) + ' 行）' : '');
+}
+
 function pointsText(grid: Grid, points: readonly ProbePoint[], byId: ReadonlyMap<number, string>): string {
   const lines: string[] = ['points：'];
+  let carved = false;
   for (const p of points) {
     const [x, y, z] = p;
     const cell = grid.get(x, y, z);
     if (cell === undefined) {
-      lines.push(`(${String(x)},${String(y)},${String(z)}) air ← 无`);
+      const call = grid.carvedBy(x, y, z);
+      if (call) carved = true;
+      lines.push(`(${String(x)},${String(y)},${String(z)}) air ← ${call ? carveSource(call) : '无'}`);
     } else {
       lines.push(`(${String(x)},${String(y)},${String(z)}) ${formatState(cell.state)} ← ${sourceOf(cell.call, byId)}`);
     }
   }
+  if (carved) lines.push(carveAdvice);
   return lines.join('\n');
 }
 
@@ -130,28 +167,108 @@ function boxRange(box: ProbeBox): string {
   return `x[${String(box.min[0])},${String(box.max[0])}) y[${String(box.min[1])},${String(box.max[1])}) z[${String(box.min[2])},${String(box.max[2])})`;
 }
 
-function boxText(grid: Grid, box: ProbeBox, byId: ReadonlyMap<number, string>): ProbeResult {
-  const total = boxVolume(box);
-  if (total > PROBE_MAX_BOX_CELLS) {
-    return {
-      status: 'box-too-large',
-      text:
-        `box ${boxRange(box)} 共 ${String(total)} 格，超过上限 ${String(PROBE_MAX_BOX_CELLS)}，没有执行。` +
-        '请缩小盒范围（把大盒拆成几个小盒），或改用 points 查关键格。',
-    };
+/** 各轴尺寸乘积是否不超过 limit（提前退出，避免大坐标乘积溢出）。 */
+function productWithin(dims: readonly number[], limit: number): boolean {
+  let product = 1;
+  for (const dim of dims) {
+    if (dim <= 0) return true;
+    if (product > Math.floor(limit / dim)) return false;
+    product *= dim;
   }
+  return product <= limit;
+}
+
+/**
+ * 把尺寸按同一比例缩小到乘积 ≤ limit；每轴至少 1，锚定 min 角（只缩 max）。
+ * 二分查找缩放比例，结果确定；原本就 ≤ limit 时原样返回。
+ */
+function fitDims(dims: readonly number[], limit: number): number[] {
+  if (productWithin(dims, limit)) return [...dims];
+  let low = 0;
+  let high = 1;
+  let best = dims.map(() => 1);
+  for (let i = 0; i < 60; i += 1) {
+    const mid = (low + high) / 2;
+    const scaled = dims.map((dim) => Math.max(1, Math.floor(dim * mid)));
+    if (productWithin(scaled, limit)) {
+      low = mid;
+      best = scaled;
+    } else {
+      high = mid;
+    }
+  }
+  // 极端情况下 max(1, …) 可能让乘积略高于上限：继续收缩最大轴直到满足。
+  let guard = 0;
+  while (!productWithin(best, limit) && guard < 16) {
+    guard += 1;
+    let axis = 0;
+    for (let i = 1; i < best.length; i += 1) {
+      if ((best[i] ?? 0) > (best[axis] ?? 0)) axis = i;
+    }
+    let others = 1;
+    for (let i = 0; i < best.length; i += 1) {
+      if (i !== axis) others *= best[i] ?? 1;
+    }
+    const capped = Math.max(1, Math.floor(limit / others));
+    if (capped >= (best[axis] ?? 1)) break;
+    best[axis] = capped;
+  }
+  return best;
+}
+
+function boxText(
+  grid: Grid,
+  requestedBox: ProbeBox,
+  byId: ReadonlyMap<number, string>,
+  signal?: AbortSignal,
+): ProbeResult {
+  const requestedVolume = boxVolume(requestedBox);
+  let box = requestedBox;
+  let cropLine: string | null = null;
+  if (requestedVolume > PROBE_MAX_BOX_CELLS) {
+    const dims = [
+      requestedBox.max[0] - requestedBox.min[0],
+      requestedBox.max[1] - requestedBox.min[1],
+      requestedBox.max[2] - requestedBox.min[2],
+    ];
+    const fitted = fitDims(dims, PROBE_MAX_BOX_CELLS);
+    box = {
+      min: requestedBox.min,
+      max: [
+        requestedBox.min[0] + (fitted[0] ?? 1),
+        requestedBox.min[1] + (fitted[1] ?? 1),
+        requestedBox.min[2] + (fitted[2] ?? 1),
+      ],
+    };
+    const fittedVolume = boxVolume(box);
+    cropLine =
+      `已裁剪到上限 ${String(PROBE_MAX_BOX_CELLS)} 格：裁剪后 ${boxRange(box)}（共 ${String(fittedVolume)} 格）；` +
+      `原请求 ${boxRange(requestedBox)} 共 ${String(requestedVolume)} 格。`;
+  }
+  const total = boxVolume(box);
   if (total === 0) {
-    return { status: 'ok', text: `box ${boxRange(box)}：共 0 格，非空气 0 格。` };
+    const emptyLines = cropLine === null ? [] : [cropLine];
+    return { status: 'ok', text: [...emptyLines, `box ${boxRange(box)}：共 0 格，非空气 0 格。`].join('\n') };
   }
 
   const lines: string[] = [];
   let nonAir = 0;
+  let carved = 0;
+  const examples = new Set<string>();
   // 固定顺序：y 降序，再 z 升序，再 x 升序。
   for (let y = box.max[1] - 1; y >= box.min[1]; y -= 1) {
+    throwIfProbeAborted(signal);
     for (let z = box.min[2]; z < box.max[2]; z += 1) {
       for (let x = box.min[0]; x < box.max[0]; x += 1) {
         const cell = grid.get(x, y, z);
-        if (cell === undefined) continue;
+        if (cell === undefined) {
+          const call = grid.carvedBy(x, y, z);
+          if (call) {
+            carved++;
+            if (examples.size < 3) examples.add(carveSource(call));
+          }
+          continue;
+        }
         nonAir += 1;
         if (lines.length < PROBE_MAX_LISTED_CELLS) {
           lines.push(
@@ -163,51 +280,62 @@ function boxText(grid: Grid, box: ProbeBox, byId: ReadonlyMap<number, string>): 
   }
 
   const summary = `box ${boxRange(box)}：共 ${String(total)} 格，非空气 ${String(nonAir)} 格。`;
-  if (lines.length === 0) return { status: 'ok', text: `${summary}\n（没有非空气格。）` };
+  const head = cropLine === null ? [] : [cropLine];
+  if (carved)
+    head.push('其中 ' + String(carved) + ' 格有挖空记录，如 ' + [...examples].join('、') + '。' + carveAdvice);
+  if (lines.length === 0) return { status: 'ok', text: [...head, summary, '（没有非空气格。）'].join('\n') };
   const omitted = nonAir - lines.length;
   const tail = omitted > 0 ? [`…另有 ${String(omitted)} 格未列出`] : [];
-  return { status: 'ok', text: [summary, ...lines, ...tail].join('\n') };
+  return { status: 'ok', text: [...head, summary, ...lines, ...tail].join('\n') };
 }
 
-function sectionTooLarge(
+function sectionText(
+  grid: Grid,
   section: ProbeSection,
-  width: number,
-  height: number,
-  yMin: number,
-  yMax: number,
+  byId: ReadonlyMap<number, string>,
+  signal?: AbortSignal,
 ): ProbeResult {
-  return {
-    status: 'section-too-large',
-    text:
-      `剖面 ${section.axis}=${String(section.at)} 为 ${String(width)}×${String(height)} = ${String(width * height)} 格，` +
-      `超过上限 ${String(PROBE_MAX_SECTION_CELLS)}，没有执行。` +
-      `请缩小 y 范围（当前 ${String(yMin)}–${String(yMax)}）或改用 points / box。`,
-  };
-}
-
-function sectionText(grid: Grid, section: ProbeSection, byId: ReadonlyMap<number, string>): ProbeResult {
   const bounds = grid.bounds();
   if (bounds === undefined) {
     return { status: 'ok', text: `剖面 ${section.axis}=${String(section.at)}：存档没有实体格，剖面为空。` };
   }
 
-  const horizontalMin = section.axis === 'x' ? bounds.min[2] : bounds.min[0];
-  const horizontalMax = section.axis === 'x' ? bounds.max[2] : bounds.max[0];
-  const width = horizontalMax - horizontalMin + 1;
-  const yMin = section.y?.[0] ?? bounds.min[1];
-  const yMax = section.y?.[1] ?? bounds.max[1];
-  const height = yMax - yMin + 1;
-  if (height <= 0) {
+  const fullHorizontalMin = section.axis === 'x' ? bounds.min[2] : bounds.min[0];
+  const fullHorizontalMax = section.axis === 'x' ? bounds.max[2] : bounds.max[0];
+  const fullWidth = fullHorizontalMax - fullHorizontalMin + 1;
+  const fullYMin = section.y?.[0] ?? bounds.min[1];
+  const fullYMax = section.y?.[1] ?? bounds.max[1];
+  const fullHeight = fullYMax - fullYMin + 1;
+  if (fullHeight <= 0) {
     return {
       status: 'invalid-input',
-      text: `剖面 y 范围 [${String(yMin)}, ${String(yMax)}] 为空；y 是闭区间，要求下限不大于上限。`,
+      text: `剖面 y 范围 [${String(fullYMin)}, ${String(fullYMax)}] 为空；y 是闭区间，要求下限不大于上限。`,
     };
   }
-  if (width * height > PROBE_MAX_SECTION_CELLS) return sectionTooLarge(section, width, height, yMin, yMax);
+  const horizontalMin = fullHorizontalMin;
+  let horizontalMax = fullHorizontalMax;
+  const yMin = fullYMin;
+  let yMax = fullYMax;
+  const cropLines: string[] = [];
+  if (fullWidth * fullHeight > PROBE_MAX_SECTION_CELLS) {
+    const fitted = fitDims([fullWidth, fullHeight], PROBE_MAX_SECTION_CELLS);
+    const width = fitted[0] ?? 1;
+    const height = fitted[1] ?? 1;
+    horizontalMax = fullHorizontalMin + width - 1;
+    yMax = fullYMin + height - 1;
+    const horizontalAxis = section.axis === 'x' ? 'z' : 'x';
+    cropLines.push(
+      `已裁剪到上限 ${String(PROBE_MAX_SECTION_CELLS)} 格：裁剪后横向 ${horizontalAxis} ${String(horizontalMin)}–${String(horizontalMax)}、` +
+        `y ${String(yMin)}–${String(yMax)}（${String(width)}×${String(height)} = ${String(width * height)} 格）；` +
+        `原请求横向 ${horizontalAxis} ${String(fullHorizontalMin)}–${String(fullHorizontalMax)}、` +
+        `y ${String(fullYMin)}–${String(fullYMax)}（${String(fullWidth)}×${String(fullHeight)} = ${String(fullWidth * fullHeight)} 格）。`,
+    );
+  }
 
   // 先收集本剖面出现的方块规范名，按码点升序分配符号（保证跨调用稳定）。
   const names = new Set<string>();
   for (let y = yMax; y >= yMin; y -= 1) {
+    throwIfProbeAborted(signal);
     for (let h = horizontalMin; h <= horizontalMax; h += 1) {
       const x = section.axis === 'x' ? section.at : h;
       const z = section.axis === 'x' ? h : section.at;
@@ -225,6 +353,7 @@ function sectionText(grid: Grid, section: ProbeSection, byId: ReadonlyMap<number
   const labelWidth = Math.max(String(yMin).length, String(yMax).length);
   const rows: string[] = [];
   for (let y = yMax; y >= yMin; y -= 1) {
+    throwIfProbeAborted(signal);
     let row = '';
     for (let h = horizontalMin; h <= horizontalMax; h += 1) {
       const x = section.axis === 'x' ? section.at : h;
@@ -255,11 +384,41 @@ function sectionText(grid: Grid, section: ProbeSection, byId: ReadonlyMap<number
   if (overflow.length > 0) {
     legend.push(`? 其余 ${String(overflow.length)} 种方块：${overflow.join('、')}`);
   }
-  return { status: 'ok', text: [described, ...rows, ...legend].join('\n') };
+  return { status: 'ok', text: [...cropLines, described, ...rows, ...legend].join('\n') };
 }
 
 function isCoordInRange(p: ProbePoint): boolean {
   return isSafePoint(p);
+}
+
+function pos({ x, y, z }: { x: number; y: number; z: number }): string {
+  return '(' + [x, y, z].join(',') + ')';
+}
+
+/** 只供下一轮修正，不能拼入用作验收证明的原始回执。 */
+function diagnosticText(diagnosis: RouteDiagnosis): string {
+  if (diagnosis.kind === 'candidate') {
+    const { at, requested, path } = diagnosis;
+    const index = path.findIndex((p) => p.x === at.x && p.y === at.y && p.z === at.z);
+    const lo = Math.max(0, index - 3);
+    const hi = Math.min(path.length, index + 4);
+    const sample = [
+      ...(lo > 0 ? [pos(path[0] ?? at), ...(lo > 1 ? ['…'] : [])] : []),
+      ...path.slice(lo, hi).map(pos),
+      ...(hi < path.length ? [...(hi < path.length - 1 ? ['…'] : []), pos(path.at(-1) ?? at)] : []),
+    ];
+    const pending = diagnosis.unconfirmedNext ? `未接通后续路点 ${pos(diagnosis.unconfirmedNext)}。` : '';
+    return `原路点 ${pos(requested)} 不能站。候选脚位 ${pos(at)}，实测可走 ${String(path.length - 1)} 步：${sample.join(' → ')}。${pending}原路线仍失败，确认用途后重新 probe。`;
+  }
+  const { from, to, reason, block } = diagnosis;
+  const rise = diagnosis.surfaceDelta ?? to.y - from.y;
+  const detail =
+    reason === 'too-high'
+      ? `上升 ${String(rise)} 格，超过 1 格。检查 ${pos({ ...to, y: to.y - 1 })} 前缺少的过渡台阶`
+      : reason === 'too-far-down'
+        ? `下落 ${String(-rise)} 格，超过 3 格，需中间落脚点`
+        : `${reason === 'missing-support' ? '缺少脚下支承' : reason === 'no-headroom' ? '跳跃或下落净空受阻' : '脚部或头部受阻'}${block ? ' ' + pos(block) : ''}`;
+  return `从前一有效路点可走到 ${pos(from)}，从 ${pos(to)} 可走到后续有效路点。两侧之间${detail}。修正后按原路点重测。`;
 }
 
 /** 半开盒的上界允许等于坐标上限 + 1（那一格本身不会被查询）。 */
@@ -285,11 +444,19 @@ function isBoxInRange(box: ProbeBox): boolean {
   );
 }
 
+export const FIRST_STEP_RECEIPT =
+  '本版可用 view_building 的 interior 从动线起点沿第一步看，检查迎面构图、遮挡和使用线索。';
+export const PASSAGE_RULE_V2 = '净空复核 v2。避开花盆、灯笼和蜡烛，不以摆件作落脚点。';
+export const PASSAGE_RULE =
+  '净空复核 v4。标牌和旗帜不承重，避开摆件、坩埚和堆肥桶。下半砖落脚面低半格，向上高差最多一格。';
+export const PASSAGE_RULE_V3 = '净空复核 v3。避开花盆、灯笼和蜡烛。下半砖落脚面低半格，向上高差最多一格。';
+
 /**
- * 读取存档并执行一次 probe。points / box / section 恰好一个；参数已由 ProbeArgs 校验，
+ * 读取存档并执行一次 probe。points / box / section / route 恰好一个；参数已由 ProbeArgs 校验，
  * 这里仍做输入自检，避免纯函数在坏输入上抛异常。
  */
 export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
+  throwIfProbeAborted(deps.signal);
   let grid: Grid;
   try {
     grid = readArchive(deps.registry.table, input.archive).grid;
@@ -299,15 +466,165 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
     }
     throw error;
   }
+  throwIfProbeAborted(deps.signal);
 
-  const provided = [input.points, input.box, input.section].filter((value) => value !== undefined).length;
+  const provided = [input.points, input.box, input.section, input.route].filter((value) => value !== undefined).length;
   if (provided !== 1) {
     return {
       status: 'invalid-input',
-      text: 'probe 需要且只需要 points / box / section 之一，没有执行。',
+      text: 'probe 需要且只需要 points / box / section / route 之一，没有执行。',
     };
   }
 
+  if (input.route !== undefined) {
+    const route = input.route;
+    if (
+      route.length < 2 ||
+      route.length > 8 ||
+      !route.every(isCoordInRange) ||
+      new Set(route.map((p) => p.join(','))).size < 2
+    ) {
+      return { status: 'invalid-input', text: 'route 需要 2–8 个合法脚部坐标，至少两个不同的位置。' };
+    }
+    let diagnosis: RouteDiagnosis | undefined;
+    let walk: ProbeResult['walk'];
+    const legs = measureRoute(
+      grid,
+      deps.registry,
+      route.map(([x, y, z]) => ({ x, y, z })),
+      {
+        builtOnly: input.builtOnly === true,
+        clearPassage: input.clearPassage ?? false,
+        ...(input.builtOnly && input.clearPassage === true
+          ? {
+              onPath: (path) => {
+                if (walk) return;
+                const step = walkingView(grid, input.firstStepReceipt ? path.slice(0, 2) : path);
+                if (step) walk = { at: step.at, next: step.next };
+              },
+            }
+          : {}),
+        onDiagnosis: (value) => {
+          diagnosis = value;
+        },
+      },
+    );
+    const lines = legs.map((leg, i) => {
+      const prefix = '(' + (route[i]?.join(',') ?? '') + ') → (' + (route[i + 1]?.join(',') ?? '') + ') ';
+      if (leg.kind === 'walk')
+        return prefix + '可达，最短 ' + String(leg.steps) + ' 步，其中落差大于 1 格 ' + String(leg.drops) + ' 次。';
+      if (leg.kind === 'invalid') {
+        const reason =
+          typeof leg.reason === 'number'
+            ? '被 y=' + String(leg.reason) + ' 的方块阻挡'
+            : leg.reason === 'outside'
+              ? '超出场景或高度范围'
+              : '脚下没有可站支承';
+        return prefix + pos(leg.at) + reason + '。';
+      }
+      return (
+        prefix +
+        (leg.kind === 'limit' ? '达到搜索上限，未核实' : '不可达') +
+        '，搜索中最接近目标的站立点 ' +
+        pos(leg.closest) +
+        '。'
+      );
+    });
+    throwIfProbeAborted(deps.signal);
+    const routePassed = legs.every((leg) => leg.kind === 'walk');
+    if (input.clearPassage && routePassed) {
+      const reverse = [...route].reverse().map(([x, y, z]) => ({ x, y, z }));
+      const back = measureRoute(grid, deps.registry, reverse, {
+        builtOnly: input.builtOnly === true,
+        clearPassage: input.clearPassage,
+      });
+      const i = back.findIndex((leg) => leg.kind !== 'walk');
+      const start = reverse[i],
+        end = reverse[i + 1];
+      lines.push(
+        start && end
+          ? '返程复核未通过。' +
+              pos(start) +
+              ' → ' +
+              pos(end) +
+              ' 未证实可达。请检查落差和净空，普通游线需让玩家能走回去。如设计为单程请明确说明。'
+          : '返程按反向路点逐段复核通过。',
+      );
+    }
+    const index = legs.findIndex((leg) => leg.kind === 'invalid' || leg.kind === 'unreachable');
+    const broken = legs[index];
+    let routeHint: string | undefined;
+    if (broken && (broken.kind === 'invalid' || broken.kind === 'unreachable')) {
+      const at = broken.kind === 'invalid' ? broken.at : broken.closest;
+      const goal = route[index + 1];
+      const samples: ProbePoint[] = [];
+      const sampleColumn = (x: number, z: number, y = at.y): void => {
+        for (const dy of [-1, 0, 1, 2]) {
+          const point: ProbePoint = [x, y + dy, z];
+          if (isCoordInRange(point)) samples.push(point);
+        }
+      };
+      if (diagnosis?.kind === 'break') {
+        for (const edge of [diagnosis.from, diagnosis.to]) sampleColumn(edge.x, edge.z, edge.y);
+        if (diagnosis.block) {
+          const { x, y, z } = diagnosis.block;
+          if (isCoordInRange([x, y, z]) && !samples.some(([sx, sy, sz]) => sx === x && sy === y && sz === z))
+            samples.unshift([x, y, z]);
+        }
+      } else {
+        sampleColumn(at.x, at.z);
+        if (goal && broken.kind === 'unreachable') {
+          if (goal[0] !== at.x) sampleColumn(at.x + Math.sign(goal[0] - at.x), at.z);
+          if (goal[2] !== at.z) sampleColumn(at.x, at.z + Math.sign(goal[2] - at.z));
+        }
+      }
+      if (samples.length)
+        routeHint =
+          (diagnosis ? diagnosticText(diagnosis) + '\n' : '') +
+          '首个断点附近的最终格（支承、脚、头、跳跃净空）。先核对站位，再查邻列；用真实起点和目的地重新验证，不必把推测的每级台阶都列进 route。\n' +
+          pointsText(grid, samples, callsById(grid));
+      const heights = new Set<string>();
+      for (const leg of legs) {
+        if (leg.kind === 'invalid' && leg.nearbyY.length > 0) {
+          heights.add(pos(leg.at) + ' 同列可站 y=' + leg.nearbyY.join('/'));
+        }
+      }
+      if (heights.size > 0)
+        routeHint = (routeHint ?? '') + '\n' + [...heights].join('，') + '。此处只核实可站，路线仍须按原用途重测。';
+    }
+    return {
+      status: 'ok',
+      routePassed,
+      ...(routePassed && walk ? { walk } : {}),
+      ...(routeHint === undefined ? {} : { routeHint }),
+      text: [
+        header(input),
+        ...(input.builtOnly ? ['仅允许实际方块支承，已禁用隐含地表。'] : []),
+        ...(input.clearPassage
+          ? [
+              input.clearPassage === 'v2'
+                ? PASSAGE_RULE_V2
+                : input.clearPassage === 'v3'
+                  ? PASSAGE_RULE_V3
+                  : PASSAGE_RULE,
+            ]
+          : []),
+        '动线逐段核对（脚部坐标，有向，近似行走，可跳上 1 格、下落 3 格，忽略楼梯朝向，不模拟梯子）：',
+        ...lines,
+        ...(routePassed && walk
+          ? [
+              input.firstStepReceipt
+                ? FIRST_STEP_RECEIPT
+                : '本版 view_building 选 interior 可从沿线 [' +
+                  walk.at.join(',') +
+                  '] 朝 [' +
+                  walk.next.join(',') +
+                  '] 看。检查迎面构图、遮挡与活动线索。',
+            ]
+          : []),
+      ].join('\n'),
+    };
+  }
   const byId = callsById(grid);
   if (input.points !== undefined) {
     if (input.points.length < 1 || input.points.length > PROBE_MAX_POINTS) {
@@ -319,20 +636,22 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
     if (!input.points.every(isCoordInRange)) {
       return { status: 'invalid-input', text: 'points 里有坐标不是合法整数或越界，没有执行。' };
     }
-    return { status: 'ok', text: [header(input), pointsText(grid, input.points, byId)].join('\n') };
+    const text = pointsText(grid, input.points, byId);
+    throwIfProbeAborted(deps.signal);
+    return { status: 'ok', text: [header(input), text].join('\n') };
   }
 
   if (input.box !== undefined) {
     if (!isBoxInRange(input.box)) {
       return { status: 'invalid-input', text: 'box 的 min / max 不是合法整数或越界，没有执行。' };
     }
-    const result = boxText(grid, input.box, byId);
+    const result = boxText(grid, input.box, byId, deps.signal);
     return { status: result.status, text: [header(input), result.text].join('\n') };
   }
 
   const section = input.section;
   if (section === undefined) {
-    return { status: 'invalid-input', text: 'probe 缺少 points / box / section，没有执行。' };
+    return { status: 'invalid-input', text: 'probe 缺少 points / box / section / route，没有执行。' };
   }
   if (!Number.isSafeInteger(section.at) || section.at < XZ_MIN || section.at > XZ_MAX) {
     return { status: 'invalid-input', text: 'section.at 不是合法整数或越界，没有执行。' };
@@ -343,6 +662,7 @@ export function probeBuilding(input: ProbeInput, deps: ProbeDeps): ProbeResult {
       return { status: 'invalid-input', text: 'section.y 不是合法整数或越界，没有执行。' };
     }
   }
-  const result = sectionText(grid, section, byId);
+  const result = sectionText(grid, section, byId, deps.signal);
+  throwIfProbeAborted(deps.signal);
   return { status: result.status, text: [header(input), result.text].join('\n') };
 }

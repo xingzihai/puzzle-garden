@@ -194,8 +194,8 @@ async function main(): Promise<void> {
   await renderOne(out, 'gallery', galleryArchive, 'fallback');
   await renderOne(out, 'detail', detailArchive, 'fallback');
 
-  const docs = fileURLToPath(new URL('../docs/mc-visual/', import.meta.url));
-  mkdirSync(docs, { recursive: true });
+  const galleryDir = fileURLToPath(new URL('../generated/mc-visual/', import.meta.url));
+  mkdirSync(galleryDir, { recursive: true });
   for (const [from, to] of [
     [join(out, 'official', 'room-iso-se.png'), 'official-room-iso.png'],
     [join(out, 'official', 'room-south.png'), 'official-room-south.png'],
@@ -208,7 +208,7 @@ async function main(): Promise<void> {
     [join(out, 'fallback', 'detail-iso-se.png'), 'fallback-detail-iso.png'],
   ] as const) {
     try {
-      copyFileSync(from, join(docs, to));
+      copyFileSync(from, join(galleryDir, to));
     } catch {
       // 缺图不阻塞；脚本已经逐个打印过渲染结果。
     }
@@ -219,7 +219,7 @@ async function main(): Promise<void> {
     );
   }
   console.log(`输出：${out}`);
-  console.log(`入库对照图：${docs}`);
+  console.log(`入库对照图：${galleryDir}`);
 }
 
 await main();

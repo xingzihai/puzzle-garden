@@ -34,6 +34,7 @@ export const PROMPT_VARIANTS = [
   'detail',
   'blueprint',
   'refine',
+  'studio',
 ] as const;
 
 export type ModelSource =
@@ -53,6 +54,7 @@ export interface CliOptions {
   readonly seedCode?: string | undefined;
   /** 骨架门槛配置 JSON（决策 #94，AGENT-SPEC §5.1）；缺省不做门槛判定。 */
   readonly gatesPath?: string | undefined;
+  readonly requireRoute?: boolean | 'built';
   /** `--require-design`：要求先写设计文档才能 submit（两层实验，AGENT-SPEC §4.5）。 */
   readonly requireDesign: boolean;
   /** `--seed-design <path>`：上一阶段交付的骨架设计文档（两层实验第 2 层）。 */
@@ -61,6 +63,18 @@ export interface CliOptions {
   readonly seedImages?: string | undefined;
   readonly model: ModelSource;
   readonly limits: RunLimits;
+  /**
+   * 显式给出的 CLI 参数（仅 replay 恢复原 run 输入时用：显式 flags 优先于 run.start.replayInputs；
+   * 手工构造 CliOptions 的旧调用方可不填，缺省视为未显式给）。
+   */
+  readonly provided?: {
+    readonly seed: boolean;
+    readonly promptVariant: boolean;
+    readonly seedCode: boolean;
+    readonly requireDesign: boolean;
+    readonly seedDesign: boolean;
+    readonly seedImages: boolean;
+  };
 }
 
 /** 参数错误的专用类型：入口据此用退出码 2（AGENT-SPEC §9）。 */
@@ -76,9 +90,11 @@ export const USAGE = `用法：node packages/agent/src/cli.ts <题面.md> [选�
   --max-cny <num>     单次 run 花费上限，0 < x ≤ ${String(MAX_RUN_CNY)}（默认 ${String(MAX_RUN_CNY)}）
   --out <dir>         run 目录根（默认 ${DEFAULT_OUT_DIR}）
   --prompt-variant <${PROMPT_VARIANTS.join('|')}>
-                      system 提示变体（默认 base；craft 另附形态方块做法提示与范例，决策 #84；craft2 在 craft 基础上换 §3 表面装饰段；craft-small 面向 1–3 层小体量，附尺度、室内家具与状态写法；v02hint 附 v0.2 删减稿；skeleton 只搭体量骨架、detail 在 craft 上叠加"骨架冻结只加细部"，两者用于分段实验；blueprint 先写设计文档再搭骨架、refine 先写自己的细化设计文档再细化，两者用于两层实验）
+                      system 提示变体（默认 base；craft 另附形态方块做法提示与范例，决策 #84；craft2 在 craft 基础上换 §3 表面装饰段；craft-small 面向 1–3 层小体量，附尺度、室内家具与状态写法；v02hint 附 v0.2 删减稿；skeleton 只搭体量骨架、detail 在 craft 上叠加"骨架冻结只加细部"，两者用于分段实验；blueprint 先写设计文档再搭骨架、refine 先写自己的细化设计文档再细化，两者用于两层实验；studio 支持纯文字愿望 .txt，提交前复查两面全景）
   --seed-code <path>  从已有代码文件开始当前稿（分段实验第 2 段用；第 1 版即为该文件内容）
   --gates <path>      骨架门槛配置 JSON（决策 #94；见 AGENT-SPEC §5.1）
+  --require-built-route 只允许实际建造的支承，禁用隐含地表，包含 --require-route
+  --require-route     提交前要求对当前稿用 probe.route 实测步行动线
   --require-design    要求先 write_design 才能 submit（两层实验骨架层用）
   --seed-design <path> 上一阶段交付的骨架设计文档（两层实验细化层用）
   --seed-images <dir> 上一阶段交付的骨架渲染图目录（按 iso-se、top、south、north 找存在的图）
@@ -95,6 +111,7 @@ interface Pending {
   promptVariant: PromptVariant;
   seedCode: string | null;
   gatesPath: string | null;
+  requireRoute: boolean | 'built';
   requireDesign: boolean;
   seedDesign: string | null;
   seedImages: string | null;
@@ -147,12 +164,21 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     promptVariant: 'base',
     seedCode: null,
     gatesPath: null,
+    requireRoute: false,
     requireDesign: false,
     seedDesign: null,
     seedImages: null,
     mock: null,
     replay: null,
     live: false,
+  };
+  const provided = {
+    seed: false,
+    promptVariant: false,
+    seedCode: false,
+    requireDesign: false,
+    seedDesign: false,
+    seedImages: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -161,6 +187,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     switch (arg) {
       case '--seed':
         p.seed = parseSeed(value(argv, i, '--seed'));
+        provided.seed = true;
         i += 1;
         break;
       case '--max-cny':
@@ -173,25 +200,36 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         break;
       case '--prompt-variant':
         p.promptVariant = parsePromptVariant(value(argv, i, '--prompt-variant'));
+        provided.promptVariant = true;
         i += 1;
         break;
       case '--seed-code':
         p.seedCode = value(argv, i, '--seed-code');
+        provided.seedCode = true;
         i += 1;
         break;
       case '--gates':
         p.gatesPath = value(argv, i, '--gates');
         i += 1;
         break;
+      case '--require-route':
+        if (p.requireRoute !== 'built') p.requireRoute = true;
+        break;
+      case '--require-built-route':
+        p.requireRoute = 'built';
+        break;
       case '--require-design':
         p.requireDesign = true;
+        provided.requireDesign = true;
         break;
       case '--seed-design':
         p.seedDesign = value(argv, i, '--seed-design');
+        provided.seedDesign = true;
         i += 1;
         break;
       case '--seed-images':
         p.seedImages = value(argv, i, '--seed-images');
+        provided.seedImages = true;
         i += 1;
         break;
       case '--mock':
@@ -237,6 +275,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     promptVariant: p.promptVariant,
     ...(p.seedCode === null ? {} : { seedCode: p.seedCode }),
     ...(p.gatesPath === null ? {} : { gatesPath: p.gatesPath }),
+    ...(p.requireRoute ? { requireRoute: p.requireRoute } : {}),
     requireDesign: p.requireDesign,
     ...(p.seedDesign === null ? {} : { seedDesign: p.seedDesign }),
     ...(p.seedImages === null ? {} : { seedImages: p.seedImages }),
@@ -247,6 +286,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       wallMs: DEFAULT_WALL_MS,
       submitWindow: DEFAULT_SUBMIT_WINDOW,
     },
+    provided,
   };
 }
 

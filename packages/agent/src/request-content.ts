@@ -10,6 +10,33 @@ import type { ImagePart, Message, TextPart } from '@pg/llm/schema';
 
 const encoder = new TextEncoder();
 
+/** 请求上下文里实际保留的图片统计（base64 字节，不含 data URL 前缀与张数）。 */
+export interface ImageStats {
+  readonly bytes: number;
+  readonly images: number;
+}
+
+/** 取 data URL 中 base64 部分的长度；没有逗号时退回整串长度，避免隐藏坏 URL。 */
+function dataUrlBase64Bytes(url: string): number {
+  const comma = url.indexOf(',');
+  return comma === -1 ? url.length : url.length - comma - 1;
+}
+
+/** 统计消息中实际保留的 image_url 块数量与 base64 字节（预算按当前请求体真实量计算）。 */
+export function imageStatsOf(messages: readonly Message[]): ImageStats {
+  let bytes = 0;
+  let images = 0;
+  for (const message of messages) {
+    if (message.role !== 'user' || typeof message.content === 'string') continue;
+    for (const part of message.content) {
+      if (part.type !== 'image_url') continue;
+      images += 1;
+      bytes += dataUrlBase64Bytes(part.image_url.url);
+    }
+  }
+  return { bytes, images };
+}
+
 /** 新增消息的文本字节与图片数（图片另按 1024 / 张计，MODEL-SPEC §4.3）。 */
 export function newContent(messages: readonly Message[]): { readonly bytes: number; readonly images: number } {
   let bytes = 0;

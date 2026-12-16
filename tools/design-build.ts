@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 设计→构建入口的 artifacts、live 装配与影子接线同属一个交接点；拆分另立任务。 */
+/* 设计→构建入口的 artifacts、live 装配与影子接线同属一个交接点；拆分另立任务。 */
 /**
  * `design:build`：把 `@pg/interaction` 确认后写出的设计 artifacts 交给现有构建 agent `runRun`。
  *
@@ -14,6 +14,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 import { gatesSchema } from '@pg/agent/gates';
 import type { GateConfig } from '@pg/agent/gates';
@@ -24,7 +25,7 @@ import { loadRegistry } from '@pg/blocks/load';
 import { ConfigError, loadConfigFromProcess } from '@pg/config';
 import type { Config } from '@pg/config';
 import { planVerifiedObjectMap } from '@pg/interaction/must-links';
-import { BuildSpec, buildMustLedger, DesignScheme, RequirementGraph } from '@pg/interaction/schema';
+import { BuildBrief, BuildSpec, buildMustLedger, DesignScheme, RequirementGraph } from '@pg/interaction/schema';
 import {
   assertSessionId,
   DEFAULT_SESSION_ROOT,
@@ -58,8 +59,9 @@ import {
   writeBuildSheetArtifacts,
   writeVerifiedMustMapArtifact,
 } from './build-sheet.ts';
+import { buildSeedCode } from './build-seed.ts';
 import { formatConformanceDeliveryNote } from './conformance-note.ts';
-import { computeShadowForArchive, computeShadowForRun, shadowSummaryLine } from './conformance-shadow.ts';
+import { computeArchiveCheck, computeShadowForRun, shadowSummaryLine } from './conformance-shadow.ts';
 import type { ShadowConformanceResult, ShadowDatumInput, VerifiedMustMapping } from './conformance-shadow.ts';
 import { projectExpectedFurniture } from './coverage-evidence.ts';
 import { gitSnapshot, realClock, realSleep } from './model-agent-deps.ts';
@@ -286,6 +288,11 @@ export interface DesignSession {
   readonly specPath: string;
   readonly spec: BuildSpec;
   readonly buildSheet: BuildSheet;
+  /**
+   * session.json 中与当前 spec（schemeId / revision）一致且 status=confirmed 的 DesignScheme；
+   * 缺 session.json、损坏或 revision 不匹配时为 null。可选以兼容手工构造的旧 DesignSession。
+   */
+  readonly confirmedScheme?: DesignScheme | null | undefined;
   /** 由当前 session state 的 requirements + confirmed scheme 重新运行 planner 得到的映射。 */
   readonly verifiedMapping: VerifiedMustMapping;
   /** 固定 artifact 路径，仅供 dry-run 展示；运行时直接用 verifiedMapping。 */
@@ -317,36 +324,77 @@ function requireFile(path: string, label: string): void {
   if (!existsSync(path)) throw new DesignBuildError(`${label} 不存在：${path}`);
 }
 
-/**
- * 从会话状态重新运行确定性 linker；这是 verified mapping 的信任根。
- * 没有 session.json / requirements / confirmed scheme 时返回空映射（fail closed）。
- */
-function trustedVerifiedObjects(dir: string, spec: BuildSpec): Readonly<Record<string, readonly string[]>> {
+/** 读取 session.json 顶层对象；文件缺失 / 非法 JSON / 非对象都返回 null（不抛错）。 */
+function readSessionJson(dir: string): Record<string, unknown> | null {
   try {
-    const raw = JSON.parse(readText(join(dir, 'session.json'), 'session.json')) as Record<string, unknown>;
-    const requirements = RequirementGraph.safeParse(raw['requirements']);
+    const parsed: unknown = JSON.parse(readText(join(dir, 'session.json'), 'session.json'));
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 从 session.json 解析与当前 spec 匹配的已确认 DesignScheme：
+ * confirmedDesignRevision 字段缺失（undefined）时保留旧兼容回退 spec.schemeRevision；
+ * 显式 null 视为未确认（不回退）；其余取值必须是合法正整数并精确命中唯一 design 的 meta.revision。
+ * 绝不回退 designs.at(-1)。随后校验 status=confirmed、meta.id / meta.revision 与 spec 一致。
+ * 任何缺失 / 未确认 / 坏值 / 不匹配 / 歧义 / 解析失败返回 null。
+ */
+function confirmedSchemeOf(raw: Record<string, unknown> | null, spec: BuildSpec): DesignScheme | null {
+  if (raw === null) return null;
+  try {
     const designsRaw = raw['designs'];
-    if (!requirements.success || !Array.isArray(designsRaw)) return {};
+    if (!Array.isArray(designsRaw)) return null;
     const designs: unknown[] = designsRaw;
     const confirmed = raw['confirmedDesignRevision'];
-    const targetRevision = typeof confirmed === 'number' ? confirmed : spec.schemeRevision;
-    const schemeRaw =
-      designs.find(
-        (design) =>
-          typeof design === 'object' &&
-          design !== null &&
-          (design as { meta?: { revision?: unknown } }).meta?.revision === targetRevision,
-      ) ?? designs.at(-1);
-    const scheme = DesignScheme.safeParse(schemeRaw);
+    let targetRevision: number;
+    if (confirmed === undefined) {
+      targetRevision = spec.schemeRevision;
+    } else if (confirmed === null) {
+      return null;
+    } else {
+      if (typeof confirmed !== 'number' || !Number.isSafeInteger(confirmed) || confirmed <= 0) return null;
+      targetRevision = confirmed;
+    }
+    const matching = designs.filter((design) => {
+      if (typeof design !== 'object' || design === null) return false;
+      const meta = (design as { readonly meta?: unknown }).meta;
+      if (typeof meta !== 'object' || meta === null) return false;
+      return (meta as { readonly revision?: unknown }).revision === targetRevision;
+    });
+    if (matching.length !== 1) return null;
+    const scheme = DesignScheme.safeParse(matching[0]);
     if (
       !scheme.success ||
       scheme.data.meta.status !== 'confirmed' ||
       scheme.data.meta.id !== spec.schemeId ||
       scheme.data.meta.revision !== spec.schemeRevision
     ) {
-      return {};
+      return null;
     }
-    return planVerifiedObjectMap(buildMustLedger(requirements.data).entries, scheme.data);
+    return scheme.data;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 从会话状态重新运行确定性 linker；这是 verified mapping 的信任根。
+ * 没有 session.json / requirements / confirmed scheme 时返回空映射（fail closed）。
+ */
+function trustedVerifiedObjects(
+  raw: Record<string, unknown> | null,
+  spec: BuildSpec,
+): Readonly<Record<string, readonly string[]>> {
+  if (raw === null) return {};
+  try {
+    const requirements = RequirementGraph.safeParse(raw['requirements']);
+    const scheme = confirmedSchemeOf(raw, spec);
+    if (!requirements.success || scheme === null) return {};
+    return planVerifiedObjectMap(buildMustLedger(requirements.data).entries, scheme);
   } catch {
     return {};
   }
@@ -376,7 +424,9 @@ export function readDesignSession(dir: string): DesignSession {
     throw new DesignBuildError(`build-spec.json 不合 BuildSpec：${issues}`);
   }
   const spec = parsedSpec.data;
-  const trusted = trustedVerifiedObjects(dir, spec);
+  const sessionRaw = readSessionJson(dir);
+  const confirmedScheme = confirmedSchemeOf(sessionRaw, spec);
+  const trusted = trustedVerifiedObjects(sessionRaw, spec);
   const buildSheet = buildBuildSheet(spec, trusted);
   // 不读旧 verified-must-map.json：verified 只能由当前 session state 的确定性 planner 重算。
   const verifiedMapping = buildVerifiedMustMapping(spec, trusted);
@@ -407,6 +457,7 @@ export function readDesignSession(dir: string): DesignSession {
     specPath,
     spec,
     buildSheet,
+    confirmedScheme,
     verifiedMapping,
     mappingPath,
     gatesPath,
@@ -432,8 +483,14 @@ export interface DesignRunnerAssembly {
   readonly config: RunnerInput['config'];
 }
 
-/** 组装构建层 RunnerInput：build-task 原文 + fed、design.md 为 initialDesign、设计权威固定。 */
+/**
+ * 组装构建层 RunnerInput：build-task 原文 + fed、design.md 为 initialDesign、设计权威固定；
+ * BuildSheet 能生成结构骨架时作为 initialDraft 注入，让 agent 从合法坐标起步再做细部。
+ */
 export function designRunnerInput(session: DesignSession, assembly: DesignRunnerAssembly): RunnerInput {
+  // spec 用于把 opening.hostId 映射到 BuildSheet 投影出的外墙；已确认 scheme 用于恢复墙厚，
+  // 屋面方向优先取 BuildSheet ridge/high，否则按 bounds 内部矩形确定性推导。
+  const seedCode = buildSeedCode(session.buildSheet, session.spec, session.confirmedScheme ?? null);
   return {
     task: { raw: session.taskRaw, fed: session.taskFed, source: session.taskPath },
     seed: assembly.seed,
@@ -443,6 +500,7 @@ export function designRunnerInput(session: DesignSession, assembly: DesignRunner
     initialDesign: session.design,
     initialBuildSheet: session.buildSheet.markdown,
     designAuthority: 'fixed',
+    ...(seedCode === null ? {} : { initialDraft: { code: seedCode } }),
     config: assembly.config,
   };
 }
@@ -477,8 +535,44 @@ function makeLiveClient(config: Config): ChatClient {
   });
 }
 
-/** 只在 `--live` 调用：先确认、再校验模型、最后才创建 client。 */
-export function resolveLiveRuntime(options: DesignBuildOptions, deps: DesignBuildDeps): LiveRuntime {
+/** 有会话记录时，旧简报、修订中的方案、混装的 artifacts 均不可发给真实模型。
+ * 仅有四份导出文件的独立交接目录仍兼容旧工作流，不赋予其 verified 证据。 */
+function assertCurrentHandoff(session: DesignSession): void {
+  if (!existsSync(join(session.dir, 'session.json'))) return;
+  const state = readSessionJson(session.dir);
+  const scheme = confirmedSchemeOf(state, session.spec);
+  if (
+    !state ||
+    !scheme ||
+    state['currentDesignRevision'] !== session.spec.schemeRevision ||
+    state['confirmedDesignRevision'] !== session.spec.schemeRevision ||
+    !isDeepStrictEqual(scheme, session.confirmedScheme) ||
+    !['compile', 'build', 'post-review'].includes(String(state['stage']))
+  ) {
+    throw new DesignBuildError(
+      '当前方案尚未确认、正在修订或版本不匹配。请先恢复设计会话并确认当前方案，再发起真实构建。',
+    );
+  }
+  const brief = BuildBrief.safeParse(state['brief']);
+  if (
+    !brief.success ||
+    brief.data.designMarkdown !== session.design ||
+    brief.data.taskMarkdown !== session.taskRaw ||
+    !isDeepStrictEqual(brief.data.spec, session.spec) ||
+    !isDeepStrictEqual(brief.data.gates, session.gates)
+  ) {
+    throw new DesignBuildError(
+      '构建文件与会话中已确认的简报不一致。请从同一版本恢复 design.md、build-task.md、build-spec.json 和 gates.json。',
+    );
+  }
+}
+
+/** 只在 `--live` 调用：先确认、再校验模型和交接版本、最后才创建 client。 */
+export function resolveLiveRuntime(
+  options: DesignBuildOptions,
+  deps: DesignBuildDeps,
+  session: DesignSession,
+): LiveRuntime {
   let config: Config;
   try {
     config = (deps.loadConfig ?? loadConfigFromProcess)();
@@ -498,6 +592,7 @@ export function resolveLiveRuntime(options: DesignBuildOptions, deps: DesignBuil
     throw new DesignBuildError(error instanceof Error ? error.message : String(error));
   }
 
+  assertCurrentHandoff(session);
   let client: ChatClient;
   try {
     client = deps.client ?? (deps.createLiveClient ?? makeLiveClient)(config);
@@ -560,13 +655,16 @@ async function runLive(
         expectedObjects: session.buildSheet.expectedObjects,
         expectedFurniture: projectExpectedFurniture(session.spec),
         onCheckArchive: (archive) => {
-          lastShadow = computeShadowForArchive({
+          const { shadow, feedback } = computeArchiveCheck({
             specPath: session.specPath,
+            confirmedScheme: session.confirmedScheme ?? null,
             archive,
             outDir: runStore.dir,
             datum,
             verifiedMapping: session.verifiedMapping,
           });
+          lastShadow = shadow;
+          return feedback;
         },
         runCode,
       },
@@ -668,6 +766,9 @@ function printDryRun(io: DesignBuildIo, session: DesignSession, input: RunnerInp
   io.stdout(`runId: ${runId}`);
   io.stdout(`limits: ${JSON.stringify(input.limits)}`);
   io.stdout(`seed: ${String(input.seed)}`);
+  io.stdout(
+    `seed code: ${input.initialDraft === undefined ? '未生成' : `${String(input.initialDraft.code.length)} 字符`}`,
+  );
 }
 
 /** 执行一次入口；参数 / 配置 / 确认 / 读文件错误返回 2，运行失败返回 1，交付 0。 */
@@ -721,7 +822,7 @@ export async function runDesignBuild(argv: readonly string[], deps: DesignBuildD
 
   let runtime: LiveRuntime;
   try {
-    runtime = resolveLiveRuntime(options, deps);
+    runtime = resolveLiveRuntime(options, deps, session);
   } catch (error) {
     if (error instanceof DesignBuildError) {
       io.stderr(error.message);

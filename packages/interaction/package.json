@@ -14,6 +14,7 @@
     "./example": "./src/example.ts",
     "./prompts": "./src/prompts.ts",
     "./design-intent": "./src/design-intent.ts",
+    "./design-self-check": "./src/design-self-check.ts",
     "./flush-text": "./src/flush-text.ts",
     "./design-intent-draft": "./src/design-intent-draft.ts",
     "./design-intent-normalize": "./src/design-intent-normalize.ts",

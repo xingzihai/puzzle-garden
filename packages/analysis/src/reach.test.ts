@@ -4,7 +4,287 @@ import { describe, it } from 'node:test';
 import { parseState } from '@pg/core/block-state';
 
 import { box, gridOf, ground, registry } from './fixtures.test.ts';
-import { MAX_DROP, measureReach } from './reach.ts';
+import { MAX_DROP, measureReach, measureRoute, walkingView, standableTester, standingFailureTester } from './reach.ts';
+import type { RouteDiagnosis } from './reach.ts';
+
+describe('measureRoute 诊断与原始动线分离', () => {
+  it('下半砖出发的整格坐标爬升可能实际有 1.5 格。保留旧回执，现行动线另找平缓路径', () => {
+    const a = { x: -9, y: 99, z: -15 };
+    const b = { x: -8, y: 100, z: -15 };
+    const c = { x: -8, y: 99, z: -16 };
+    const d = { x: -9, y: 98, z: -16 };
+    const grid = gridOf([
+      [-9, 98, -15, 'polished_blackstone_slab'],
+      [-8, 99, -15, 'deepslate_bricks'],
+      [-8, 98, -16, 'polished_blackstone_slab[type=bottom]'],
+    ]);
+    const strict = { builtOnly: true, clearPassage: true };
+    assert.equal(measureRoute(grid, registry, [a, b], { ...strict, clearPassage: 'v2' })[0]?.kind, 'walk');
+    assert.equal(measureRoute(grid, registry, [a, b], { ...strict, clearPassage: 'v3' })[0]?.kind, 'unreachable');
+    const issues: RouteDiagnosis[] = [];
+    assert.equal(
+      measureRoute(grid, registry, [a, b], { ...strict, onDiagnosis: (issue) => issues.push(issue) })[0]?.kind,
+      'unreachable',
+    );
+    assert.deepEqual(issues, [{ kind: 'break', from: a, to: b, reason: 'too-high', surfaceDelta: 1.5 }]);
+    assert.deepEqual(measureRoute(grid, registry, [b, a], strict), [{ kind: 'walk', steps: 1, drops: 1 }]);
+    grid.set(-9, 97, -16, parseState(registry.table, 'stone_bricks'), 0, 0);
+    const path: (typeof a)[] = [];
+    measureRoute(grid, registry, [a, c], { ...strict, onPath: (cells) => path.push(...cells) });
+    assert.deepEqual(path, [a, d, c]);
+  });
+
+  it('告示牌、吊牌和旗帜可以穿过，不能作脚下支承；诊断给出真实地面', () => {
+    const a = { x: 0, y: 3, z: 0 };
+    const floor = { x: 1, y: 3, z: 0 };
+    const floating = { ...floor, y: 4 };
+    const b = { x: 2, y: 3, z: 0 };
+    for (const key of ['oak_sign', 'spruce_wall_sign', 'dark_oak_hanging_sign', 'white_banner', 'red_wall_banner']) {
+      const grid = gridOf([
+        [0, 2, 0, 'stone'],
+        [1, 2, 0, 'stone'],
+        [1, 3, 0, key],
+        [2, 2, 0, 'stone'],
+      ]);
+      const opts = { builtOnly: true, clearPassage: true };
+      const path: (typeof a)[] = [];
+      measureRoute(grid, registry, [a, b], { ...opts, onPath: (cells) => path.push(...cells) });
+      assert.deepEqual(path, [a, floor, b], key);
+      assert.deepEqual(
+        measureRoute(grid, registry, [a, floating], opts)[0],
+        {
+          kind: 'invalid',
+          at: floating,
+          reason: 'missing-support',
+          nearbyY: [3],
+        },
+        key,
+      );
+      assert.equal(measureRoute(grid, registry, [a, floating], { ...opts, clearPassage: 'v3' })[0]?.kind, 'walk', key);
+    }
+  });
+
+  it('有边壁的容器和非平整摆件不穿行、不垫脚，往返均绕行；旧回执可重放', () => {
+    const a = { x: 0, y: 1, z: 0 };
+    const b = { x: 2, y: 1, z: 0 };
+    const middle = { x: 1, y: 1, z: 0 };
+    const strict = { builtOnly: true, clearPassage: true };
+    for (const key of [
+      'cauldron',
+      'water_cauldron',
+      'lava_cauldron',
+      'powder_snow_cauldron',
+      'composter[level=8]',
+      'hopper',
+      'campfire',
+      'soul_campfire',
+      'end_rod',
+      'lightning_rod',
+      'chain',
+      'bell',
+      'brewing_stand',
+      'lectern',
+      'grindstone',
+      'stonecutter',
+      'amethyst_cluster',
+      'pointed_dripstone',
+      'cake',
+      'oak_wall_hanging_sign',
+    ]) {
+      const grid = gridOf([
+        [0, 0, 0, 'stone'],
+        [1, 0, 0, 'stone'],
+        [2, 0, 0, 'stone'],
+        [1, 1, 0, key],
+      ]);
+      const above = { ...middle, y: 2 };
+      assert.equal(measureRoute(grid, registry, [a, middle], strict)[0]?.kind, 'invalid', key);
+      assert.equal(measureRoute(grid, registry, [a, above], strict)[0]?.kind, 'invalid', key);
+      assert.equal(measureRoute(grid, registry, [a, b], strict)[0]?.kind, 'unreachable', key);
+      if (key === 'cauldron' || key.startsWith('composter')) {
+        assert.equal(measureRoute(grid, registry, [a, above], { ...strict, clearPassage: 'v3' })[0]?.kind, 'walk', key);
+      }
+      for (let x = 0; x <= 2; x++) grid.set(x, 0, 1, parseState(registry.table, 'stone'), 0, 0);
+      const legs = measureRoute(grid, registry, [a, b, a], strict);
+      assert.ok(
+        legs.every((leg) => leg.kind === 'walk' && leg.steps === 4),
+        key,
+      );
+    }
+  });
+
+  it('显式地表覆盖隐含地面，实体苔藓和杜鹃顶面可以站立', () => {
+    const a = { x: 0, y: 1, z: 0 };
+    const b = { ...a, x: 1 };
+    for (const key of ['cauldron', 'composter', 'oak_sign', 'moss_block', 'azalea', 'flowering_azalea']) {
+      const grid = gridOf([
+        [0, 0, 0, 'stone'],
+        [1, 0, 0, key],
+      ]);
+      const solid = key === 'moss_block' || key.endsWith('azalea');
+      for (const builtOnly of [false, true]) {
+        assert.equal(
+          measureRoute(grid, registry, [a, b], { builtOnly, clearPassage: true })[0]?.kind,
+          solid ? 'walk' : 'invalid',
+          key,
+        );
+      }
+    }
+  });
+
+  it('上半砖和双层砖需要整格跳跃净空。下半砖支持半格上台，但不能多跌半格', () => {
+    const a = { x: 0, y: 4, z: 0 };
+    const b = { x: 1, y: 5, z: 0 };
+    const strict = { builtOnly: true, clearPassage: true };
+    for (const type of ['bottom', 'top', 'double']) {
+      const grid = gridOf([
+        [0, 3, 0, 'stone'],
+        [0, 6, 0, 'stone'],
+        [1, 4, 0, `stone_slab[type=${type}]`],
+        [-1, 0, 0, `stone_slab[type=${type}]`],
+      ]);
+      const down = { x: -1, y: 1, z: 0 };
+      assert.equal(measureRoute(grid, registry, [a, b], strict)[0]?.kind, type === 'bottom' ? 'walk' : 'unreachable');
+      assert.equal(
+        measureRoute(grid, registry, [a, down], strict)[0]?.kind,
+        type === 'bottom' ? 'unreachable' : 'walk',
+      );
+    }
+  });
+
+  it('严格净空绕过有碰撞的小摆件，也不把它们当垫脚石。旧口径不变', () => {
+    const a = { x: 0, y: 1, z: 0 },
+      b = { ...a, x: 2 };
+    for (const key of ['lantern', 'soul_lantern', 'flower_pot', 'potted_fern', 'candle', 'white_candle']) {
+      const grid = gridOf([
+        [0, 0, 0, 'stone'],
+        [1, 0, 0, 'stone'],
+        [2, 0, 0, 'stone'],
+        [1, 1, 0, key],
+      ]);
+      const options = { builtOnly: true, clearPassage: true };
+      assert.equal(measureRoute(grid, registry, [a, b], options)[0]?.kind, 'unreachable', key);
+      assert.equal(measureRoute(grid, registry, [a, { x: 1, y: 2, z: 0 }], options)[0]?.kind, 'invalid', key);
+      if (key === 'potted_fern')
+        assert.equal(measureRoute(grid, registry, [a, b], { builtOnly: true })[0]?.kind, 'walk');
+      for (let x = 0; x <= 2; x++) grid.set(x, 0, 1, parseState(registry.table, 'stone'), 0, 0);
+      const detour = measureRoute(grid, registry, [a, b], options)[0];
+      assert.ok(detour?.kind === 'walk' && detour.steps === 4, key);
+    }
+  });
+  it('仅成功段报告路径，含首尾及原段序号，跳落路径不能反走', () => {
+    const grid = gridOf([
+      [0, 6, 0, 'stone'],
+      [1, 6, 0, 'stone'],
+      [2, 3, 0, 'stone'],
+    ]);
+    const a = { x: 0, y: 7, z: 0 },
+      b = { x: 2, y: 4, z: 0 };
+    const points = [a, b, a, b];
+    const paths: unknown[] = [];
+    const hints: RouteDiagnosis[] = [];
+    const legs = measureRoute(grid, registry, points, {
+      builtOnly: true,
+      onPath: (path, i) => paths.push([i, path]),
+      onDiagnosis: (hint) => hints.push(hint),
+    });
+    assert.deepEqual(legs, measureRoute(grid, registry, points, { builtOnly: true }));
+    const walked = [a, { x: 1, y: 7, z: 0 }, b];
+    assert.deepEqual(paths, [
+      [0, walked],
+      [2, walked],
+    ]);
+    assert.equal(legs[1]?.kind, 'unreachable');
+    assert.equal(hints[0]?.kind, 'break');
+    assert.equal(hints[0].reason, 'too-high');
+  });
+
+  it('同列能站但连不上时，选择两端间能实走的邻列，原路点仍然无效', () => {
+    const grid = gridOf([
+      [0, 7, 0, 'stone'],
+      [1, 7, 0, 'stone'],
+      [2, 7, 0, 'stone'],
+      [1, 9, 1, 'stone'],
+    ]);
+    const from = { x: 0, y: 8, z: 0 },
+      to = { x: 2, y: 8, z: 0 };
+    const requested = { x: 1, y: 8, z: 1 };
+    const hints: RouteDiagnosis[] = [];
+    const legs = measureRoute(grid, registry, [from, requested, to], {
+      builtOnly: true,
+      onDiagnosis: (hint) => hints.push(hint),
+    });
+    assert.deepEqual(
+      legs.map((leg) => leg.kind),
+      ['invalid', 'invalid'],
+    );
+    assert.equal(hints.length, 1);
+    const hint = hints[0];
+    assert.equal(hint?.kind, 'candidate');
+    assert.deepEqual(hint.at, { x: 1, y: 8, z: 0 });
+    assert.deepEqual(hint.path, [from, hint.at, to]);
+    assert.ok(
+      measureRoute(grid, registry, hint.path, { builtOnly: true }).every(
+        (leg) => leg.kind === 'walk' && leg.steps === 1,
+      ),
+    );
+  });
+
+  it('起点无效时反查单向路径，不能把只能从高处跳下的低点当作上行起点', () => {
+    const grid = gridOf([
+      [0, 4, 0, 'stone'],
+      [1, 7, 0, 'stone'],
+      [2, 7, 0, 'stone'],
+    ]);
+    const requested = { x: 0, y: 6, z: 0 },
+      goal = { x: 2, y: 8, z: 0 };
+    const hints: RouteDiagnosis[] = [];
+    measureRoute(grid, registry, [requested, goal], { builtOnly: true, onDiagnosis: (hint) => hints.push(hint) });
+    const hint = hints[0];
+    assert.equal(hint?.kind, 'candidate');
+    assert.deepEqual(hint.path, [{ x: 1, y: 8, z: 0 }, goal]);
+  });
+
+  it('跳跃卡头时指出实际跳跃净空格，严格保留原段的不可达回执', () => {
+    const grid = gridOf([
+      [0, 6, 0, 'stone'],
+      [0, 9, 0, 'stone'],
+      [1, 7, 0, 'stone'],
+    ]);
+    const from = { x: 0, y: 7, z: 0 },
+      to = { x: 1, y: 8, z: 0 };
+    const hints: RouteDiagnosis[] = [];
+    const legs = measureRoute(grid, registry, [from, to], { builtOnly: true, onDiagnosis: (hint) => hints.push(hint) });
+    assert.deepEqual(legs, [{ kind: 'unreachable', closest: from }]);
+    assert.deepEqual(hints, [{ kind: 'break', from, to, reason: 'no-headroom', block: { x: 0, y: 9, z: 0 } }]);
+  });
+});
+
+it('站立诊断与通行判定一致，区分低标高、支承不足、实际挡路方块和可穿过的门与薄毯', () => {
+  const grid = gridOf([
+    [0, 1, 0, 'white_carpet'],
+    [1, 1, 0, 'oak_door'],
+    [2, 1, 0, 'stone'],
+    [3, 2, 0, 'stone'],
+    [4, 0, 0, 'oak_fence'],
+  ]);
+  const failureAt = standingFailureTester(grid, registry);
+  const canStand = standableTester(grid, registry);
+  for (const [x, y, expected] of [
+    [0, 1, null],
+    [1, 1, null],
+    [2, 1, 1],
+    [2, 2, null],
+    [3, 1, 2],
+    [4, 1, 0],
+    [0, 2, 'missing-support'],
+    [5, 0, 'below-ground'],
+  ] as const) {
+    const point = { x, y, z: 0 };
+    assert.equal(failureAt(point), expected);
+    assert.equal(canStand(point), expected === null);
+  }
+});
 
 /** 直跑楼梯：从 (0,1,z0) 起每级 +1，共 n 级，沿 +x 方向。 */
 function straightStair(n: number, block = 'oak_stairs[facing=east]'): [number, number, number, string][] {
@@ -167,4 +447,23 @@ describe('measureReach：确定性', () => {
       [...ys].sort((a, b) => b - a),
     );
   });
+});
+
+it('沿线视高避开紧贴的门板与迎面上坡，不增补路点，没有开阔处时固定最早可用视线', () => {
+  const grid = gridOf([
+    [0, 3, 0, 'oak_door[half=upper]'],
+    [1, 3, 0, 'stone'],
+    [2, 3, 0, 'stone'],
+  ]);
+  const steps = [0, 1, 2, 3, 4].map((x) => ({ x, y: 2, z: 0 }));
+  assert.deepEqual(walkingView(grid, steps), { at: [3, 2, 0], next: [4, 2, 0], offset: 3, clear: 3 });
+  assert.equal(walkingView(grid, steps.slice(0, 3))?.offset, 0);
+  assert.equal(
+    walkingView(grid, [
+      { x: 0, y: 2, z: 0 },
+      { x: 2, y: 2, z: 0 },
+    ]),
+    undefined,
+  );
+  assert.equal(walkingView(grid, []), undefined);
 });

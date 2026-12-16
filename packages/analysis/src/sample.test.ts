@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { gridOf } from './fixtures.test.ts';
-import { ALL26, FACE, MAX_SAMPLES, boxOf, cellKey, compareCells, packer, samplesOf } from './sample.ts';
+import { ALL26, FACE, MAX_SAMPLES, boxOf, cellKey, compareCells, maxOf, minOf, packer, samplesOf } from './sample.ts';
 
 describe('sample', () => {
   it('邻接偏移', () => {
@@ -36,6 +36,46 @@ describe('sample', () => {
     assert.equal(s.length, MAX_SAMPLES);
     assert.deepEqual(s[0], { x: 0, y: 0, z: 0, block: 'stone', call: 0 });
     assert.deepEqual(s[1], { x: 1, y: 0, z: 0, block: 'air', call: 0 });
+  });
+
+  it('samplesOf 固定容量前 K 项与全量排序结果逐项一致', () => {
+    const g = gridOf([
+      [0, 1, 0, 'stone'],
+      [2, 0, 1, 'stone'],
+      [1, 0, 1, 'stone'],
+      [5, 0, 0, 'stone'],
+    ]);
+    const cells = Array.from({ length: 500 }, (_, i) => ({
+      x: (i * 37) % 23,
+      y: (i * 11) % 7,
+      z: (i * 17) % 19,
+    }));
+    const expected = [...cells].sort(compareCells).slice(0, MAX_SAMPLES);
+    const actual = samplesOf(g, cells);
+    assert.deepEqual(
+      actual.map(({ x, y, z }) => ({ x, y, z })),
+      expected,
+    );
+  });
+
+  it('minOf / maxOf 大数组归约不触发展开参数上限，空数组保持 ±Infinity', () => {
+    const values = Array.from({ length: 200_000 }, (_, i) => (i % 97) - 40);
+    assert.equal(
+      minOf(values, (v) => v),
+      -40,
+    );
+    assert.equal(
+      maxOf(values, (v) => v),
+      56,
+    );
+    assert.equal(
+      minOf([], (v: number) => v),
+      Infinity,
+    );
+    assert.equal(
+      maxOf([], (v: number) => v),
+      -Infinity,
+    );
   });
 
   it('boxOf', () => {

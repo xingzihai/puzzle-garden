@@ -229,7 +229,18 @@ export function railPlan(
 export function enclosurePlan(table: BlockTable, p: z.output<typeof enclosureSchema>): EnclosurePlan {
   const writer = new Writer(table);
   const r = p.outline;
-  const writes = wallWrites(r, p.y, p.height, p.thickness, writer.material(p.material, true));
+  const material = writer.material(p.material, true);
+  const width = r.maxX - r.minX + 1;
+  const depth = r.maxZ - r.minZ + 1;
+  if (width - 2 * p.thickness < 1 || depth - 2 * p.thickness < 1) {
+    const maxThickness = Math.max(0, Math.min(Math.floor((width - 1) / 2), Math.floor((depth - 1) / 2)));
+    throw new Error(
+      `enclosure.thickness=${String(p.thickness)} 过大：outline x∈[${String(r.minX)}, ${String(r.maxX)}]（宽 ${String(width)}）、` +
+        `z∈[${String(r.minZ)}, ${String(r.maxZ)}]（深 ${String(depth)}），两方向各去掉两侧墙厚后至少留 1 格院内空间；` +
+        `thickness 最大为 ${String(maxThickness)}`,
+    );
+  }
+  const writes = wallWrites(r, p.y, p.height, p.thickness, material);
   const gate = p.gate;
   let facade: Facade = { footprint: r, y: p.y, height: p.height, thickness: p.thickness, side: gate.side };
   let total = bounds(r, p.y, p.height);

@@ -24,7 +24,7 @@ export const ToolCall = z.strictObject({
 });
 export type ToolCall = z.infer<typeof ToolCall>;
 
-const AssistantMessageSchema = z.strictObject({
+export const AssistantMessageSchema = z.strictObject({
   role: z.literal('assistant'),
   content: z.nullable(z.string()),
   // 只在思考模式下出现；开启思考时 runner 必须把它原样回传（MODEL-SPEC §3.1）。
@@ -121,6 +121,7 @@ export const Usage = z.looseObject({
 export type Usage = z.infer<typeof Usage>;
 
 export const StreamChunk = z.looseObject({
+  object: z.literal('chat.completion.chunk').optional(),
   id: z.string(),
   model: z.string(),
   system_fingerprint: z.optional(z.string()),
@@ -162,13 +163,16 @@ export const LlmFailure = z.strictObject({
 });
 export type LlmFailure = z.infer<typeof LlmFailure>;
 
-/** 客户端发给 onDelta 的增量；tool_call 参数按片段给出（C10）。 */
+/**
+ * 客户端发给 onDelta 的增量；tool_call 参数按片段给出（C10）。
+ * `arguments.index` 是供应方流式 index（与最终 `message.tool_calls` 排序后的数组下标可能不同）。
+ */
 export type Delta =
   | { readonly kind: 'content'; readonly text: string }
   | { readonly kind: 'reasoning'; readonly text: string }
   | { readonly kind: 'arguments'; readonly index: number; readonly text: string };
 
-/** 取消时交给调用方的已拼装内容（MODEL-SPEC §3.5）。 */
+/** 取消时交给调用方的已拼装内容（MODEL-SPEC §3.5）；arguments.index 仍是供应方流式 index。 */
 export interface PartialResponse {
   readonly content: string;
   readonly reasoning: string;
@@ -181,12 +185,74 @@ export interface ChatResponse {
   readonly model: string;
   readonly systemFingerprint: string | null;
   readonly message: AssistantMessage; // 已做 §3.3 的替换，可直接追加进 messages
-  readonly rawArguments: readonly { readonly index: number; readonly text: string }[]; // 被替换掉的非法参数原文
+  readonly rawArguments: readonly { readonly index: number; readonly text: string }[]; // 被替换掉的非法参数原文；index 是 message.tool_calls 的最终数组下标
   readonly finishReason: FinishReason;
   readonly usage: Usage;
   readonly usageMismatch: boolean; // hit + miss ≠ prompt
   readonly timing: { readonly firstByteMs: number; readonly firstTokenMs: number | null; readonly totalMs: number };
 }
+
+const RawArgumentsEntry = z.strictObject({ index: z.int().min(0), text: z.string() });
+
+/**
+ * 拼装后的完整响应校验（C12 之后的最终闸门）：ToolCall 字段/function.name 必须符合 schema，
+ * tool_call id 不能重复，rawArguments.index 必须是最终 tool_calls 数组里唯一且有效的下标。
+ */
+export const ChatResponseSchema = z
+  .strictObject({
+    id: z.string(),
+    model: z.string(),
+    systemFingerprint: z.nullable(z.string()),
+    message: AssistantMessageSchema,
+    rawArguments: z.array(RawArgumentsEntry),
+    finishReason: FinishReason,
+    usage: Usage,
+    usageMismatch: z.boolean(),
+    timing: z.strictObject({
+      firstByteMs: z.number(),
+      firstTokenMs: z.nullable(z.number()),
+      totalMs: z.number(),
+    }),
+  })
+  .superRefine((response, ctx) => {
+    const calls = response.message.tool_calls ?? [];
+    const ids = new Set<string>();
+    for (const [i, call] of calls.entries()) {
+      if (call.id.trim() === '') {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['message', 'tool_calls', i, 'id'],
+          message: 'tool_call id 不能为空或全空白',
+        });
+      }
+      if (ids.has(call.id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['message', 'tool_calls', i, 'id'],
+          message: `tool_call id 重复：${call.id}`,
+        });
+      }
+      ids.add(call.id);
+    }
+    const rawIndices = new Set<number>();
+    for (const [i, raw] of response.rawArguments.entries()) {
+      if (rawIndices.has(raw.index)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['rawArguments', i, 'index'],
+          message: `rawArguments.index 重复：${String(raw.index)}`,
+        });
+      }
+      rawIndices.add(raw.index);
+      if (raw.index >= calls.length) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['rawArguments', i, 'index'],
+          message: `rawArguments.index ${String(raw.index)} 超出 tool_calls 数组范围（共 ${String(calls.length)} 个）`,
+        });
+      }
+    }
+  });
 
 /**
  * 把 JSON 值规范化：对象键按 UTF-16 码元升序排列，数组保持原序。

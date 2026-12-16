@@ -1,5 +1,5 @@
 /**
- * 测量共用的小工具：格键、问题格样例、包围盒（docs/ANALYSIS-SPEC.md §2）。
+ * 测量共用的小工具：格键、问题格样例、包围盒（docs/GEOMETRY-RENDERING.md §5）。
  *
  * 负责：把问题格变成确定性的、可定位的样例（坐标 + 规范方块状态 + 调用编号）。
  * 不负责：任何具体测量。
@@ -64,10 +64,57 @@ export function compareCells(a: Cell, b: Cell): number {
   return a.y - b.y || a.z - b.z || a.x - b.x;
 }
 
+/**
+ * 逐个归约求最小值。不用 `Math.min(...values)`：大数组展开会触发 V8 参数上限（RangeError）。
+ * 空输入返回 Infinity，与 `Math.min()` 一致。
+ */
+export function minOf<T>(items: readonly T[], value: (item: T) => number): number {
+  let min = Infinity;
+  for (const item of items) {
+    const v = value(item);
+    if (v < min) min = v;
+  }
+  return min;
+}
+
+/** 逐个归约求最大值；空输入返回 -Infinity，与 `Math.max()` 一致。 */
+export function maxOf<T>(items: readonly T[], value: (item: T) => number): number {
+  let max = -Infinity;
+  for (const item of items) {
+    const v = value(item);
+    if (v > max) max = v;
+  }
+  return max;
+}
+
 /** 取前 MAX_SAMPLES 个（按 (y, z, x) 升序），并补上方块与调用编号。 */
 export function samplesOf(grid: Grid, cells: Iterable<Cell>): readonly Sample[] {
-  const sorted = [...cells].sort(compareCells).slice(0, MAX_SAMPLES);
-  return sorted.map(({ x, y, z }) => {
+  // 固定容量维护有序前 K 项，避免对全量格排序（大网格上只需 O(n·K)）。
+  const top: Cell[] = [];
+  for (const cell of cells) {
+    if (top.length < MAX_SAMPLES) {
+      let index = top.length;
+      while (index > 0) {
+        const previous = top[index - 1];
+        if (previous === undefined || compareCells(cell, previous) >= 0) break;
+        top[index] = previous;
+        index -= 1;
+      }
+      top[index] = cell;
+      continue;
+    }
+    const last = top[MAX_SAMPLES - 1];
+    if (last === undefined || compareCells(cell, last) >= 0) continue;
+    let index = MAX_SAMPLES - 1;
+    while (index > 0) {
+      const previous = top[index - 1];
+      if (previous === undefined || compareCells(cell, previous) >= 0) break;
+      top[index] = previous;
+      index -= 1;
+    }
+    top[index] = cell;
+  }
+  return top.map(({ x, y, z }) => {
     const c = grid.get(x, y, z);
     return { x, y, z, block: c === undefined ? 'air' : formatState(c.state), call: c?.call ?? 0 };
   });

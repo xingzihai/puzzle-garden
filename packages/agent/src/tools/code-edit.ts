@@ -53,9 +53,8 @@ export interface ReadResult {
 }
 
 /**
- * 提交窗口是否禁止整份写入：只有已有非空草稿时才禁止（窗口内仍可 edit_code）。
- * v0（以及被写空的 v1+）没有可编辑内容，write_code 是唯一出路，必须始终放行；否则窗口先于首稿
- * 进入时会同时挡住 write_code / edit_code / check_code / submit，run 永远无法产生有效版本。
+ * 历史窗口整份写入判断：只有已有非空草稿时才禁止（v0 / 空稿始终放行，避免窗口先于首稿进入时锁死）。
+ * 当前提交窗口只停用 massing，write_code 已放行；本函数保留给既有调用方与回归测试。
  */
 export function windowBlocksWrite(draft: Draft, inWindow: boolean): boolean {
   return inWindow && draft.version !== 0 && draft.code.trim() !== '';

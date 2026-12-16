@@ -28,6 +28,8 @@ describe('submit 通过条件（AGENT-SPEC §4.4）', () => {
       ['precheck-failed', '类型预检未通过'],
       ['build-error', '执行出错'],
       ['not-finished', '执行未完成'],
+      ['measurement-error', '执行成功但测量不可用'],
+      ['gates-error', '执行成功但门槛不可用'],
     ] as const;
     for (const [outcome, text] of cases) {
       const result = submit({ draftVersion: 5, lastCheck: { version: 5, outcome } });
@@ -61,6 +63,25 @@ describe('submit 通过条件（AGENT-SPEC §4.4）', () => {
 
     const noGates = submit({ draftVersion: 9, lastCheck: { version: 9, outcome: 'ok' } });
     assert.deepEqual(noGates, { accepted: true, text: '已提交第 v9 版。' });
+  });
+
+  it('接受后的 softWarning 只附在结果文本里，不改变接受条件；拒绝时不输出', () => {
+    const accepted = submit({
+      draftVersion: 9,
+      lastCheck: { version: 9, outcome: 'ok' },
+      softWarning: '最后检查尚有悬空 2 格（不阻止提交）。',
+    });
+    assert.deepEqual(accepted, {
+      accepted: true,
+      text: '已提交第 v9 版。\n最后检查尚有悬空 2 格（不阻止提交）。',
+    });
+    const rejected = submit({
+      draftVersion: 9,
+      lastCheck: null,
+      softWarning: '最后检查尚有悬空 2 格（不阻止提交）。',
+    });
+    assert.equal(rejected.accepted, false);
+    assert.ok(!rejected.text.includes('悬空'));
   });
 
   it('requireDesign：没写文档拒绝；写了文档才通过；缺省不要求', () => {

@@ -1,10 +1,11 @@
+/* check 缓存、事件写入与工具分发同属一轮工具执行状态，拆分另立任务。 */
 /**
  * 一轮里的工具分发与交付（AGENT-SPEC §4、§3.2、§4.4；C12、C13、C14）。runner.ts 的一部分，拆出以控制文件长度。
  *
  * 负责：按序执行一个响应里的全部 tool_call，写 tool.call / tool.result / code.version / check.result /
  *   render.result / versions.render / submit 事件，产出 tool 消息与本轮图片块；提交通过后同轮其余调用回"已提交，未执行"；
- *   坏参数（被替换为 "{}" 的截断 JSON）不执行；提交窗口内拒绝已有草稿的 write_code / view_building
- *   （v0 或空稿仍允许 write_code，否则窗口先于首稿进入会死锁）；同轮多次看图只渲染最后一次。
+ *   坏参数（被替换为 "{}" 的截断 JSON）不执行；提交窗口内只停用 massing（其余工具放行，便于末轮修复核对）；
+ *   同轮多次看图只渲染最后一次；edit_code 成功后自动 check_code，并按（草稿版本、seed、草模文档）复用重复检查。
  *   交付：用 `DEFAULT_REQUESTS.deliver` 渲染、写 delivery/ 与 delivery 事件，渲染失败写 renderMissing。
  * 不负责：主循环、护栏、模型请求与事实行（runner.ts）；工具本身的逻辑（tools/*）。
  * 状态放在调用方传入的 `ToolState` 里（STANDARDS §2：不用模块级可变状态）。
@@ -12,16 +13,23 @@
 
 import { createHash } from 'node:crypto';
 
+import type { QualityFacts } from '@pg/analysis/quality-facts';
 import type { MassingDocument } from '@pg/geometry';
 import type { Message, ToolCall } from '@pg/llm/schema';
 import type { RenderRequest, RenderResult, RenderVersion, ViewName } from '@pg/render/render';
 import { DEFAULT_REQUESTS } from '@pg/render/render';
 import { MAX_CODE_BYTES } from '@pg/sandbox/run';
-import type { Ref, StopReason } from '@pg/store/events';
+import { canonicalJson } from '@pg/store/canonical-json';
+import type { PrecheckSummary, Ref, RunSummary, StopReason } from '@pg/store/events';
 import type { RunWriter } from '@pg/store/run-dir';
 
-import type { CheckOutcome } from './facts.ts';
+import { abortError, isAbortError, raceWithAbort } from './abort.ts';
+import { checkRiskOf, checkRiskText } from './facts.ts';
+import type { CheckOutcome, MeasureInput } from './facts.ts';
 import type { GateOutcome } from './gates.ts';
+import { studioCritique, studioRepairs, type StudioRepairs } from './prompt/studio.ts';
+import { createProgressState, recordProgress } from './progress.ts';
+import type { ProgressState } from './progress.ts';
 import type { ToolCallSummary } from './guards/types.ts';
 import { runMassingTool } from './massing/host.ts';
 import type { MassingToolHost } from './massing/host.ts';
@@ -29,8 +37,8 @@ import { initialMassingState } from './massing/tool.ts';
 import type { MassingRunState } from './massing/tool.ts';
 import type { TargetBudget } from './target.ts';
 import { checkCode } from './tools/check.ts';
-import type { CheckDeps, CheckStatus } from './tools/check.ts';
-import { editCode, lineCount, readCode, windowBlocksWrite, writeCode } from './tools/code-edit.ts';
+import type { CheckDeps, CheckResult, CheckStatus } from './tools/check.ts';
+import { editCode, lineCount, readCode, writeCode } from './tools/code-edit.ts';
 import type { Draft, Edit } from './tools/code-edit.ts';
 import { probeBuilding } from './tools/probe.ts';
 import type { ProbeBox, ProbeInput, ProbePoint, ProbeSection } from './tools/probe.ts';
@@ -39,14 +47,25 @@ import type { PlanAction, PlanState } from './tools/plan.ts';
 import { readMassing } from './tools/read-massing.ts';
 import { TOOL_ARGS, TOOL_NAMES } from './tools/schemas.ts';
 import type { ToolName } from './tools/schemas.ts';
+import { normalizeToolCalls } from './tool-calls.ts';
 import { submit } from './tools/submit.ts';
 import { viewBuilding } from './tools/view.ts';
-import type { ViewCache, ViewContentPart } from './tools/view.ts';
+import type { ViewCache, ViewContentPart, ViewInput } from './tools/view.ts';
 
 export const NOT_EXECUTED_INVALID_JSON = '参数不是合法 JSON（可能被输出上限截断），没有执行。';
 export const NOT_EXECUTED_SUBMITTED = '已提交，未执行';
 export const WINDOW_BLOCKED = '提交窗口内不可用';
 export const VIEW_SUPERSEDED = '本轮已有看图请求，以最后一次为准。';
+export const TOOL_ABORTED_TEXT = '工具执行被中止（cancelled），结果未计入。';
+export const NOT_EXECUTED_CANCELLED = '本轮已取消（cancelled），未执行。';
+export function notExecutedStopped(reason: StopReason): string {
+  return `本轮已停止（${reason}），未执行。`;
+}
+
+/** 用函数读取避免 TS 在 await 后沿用旧的 aborted=false 收窄。 */
+function signalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
 
 const encoder = new TextEncoder();
 
@@ -70,13 +89,54 @@ export interface LastCheck {
   readonly gates?: GateOutcome;
 }
 
+/** 上一次 check 的安全去重缓存；同一草稿内容 / seed / 草模文档内容 / 检查上下文下事实相同。 */
+export interface CachedCheckResult {
+  readonly key: string;
+  readonly status: CheckStatus;
+  readonly text: string;
+  readonly precheck: PrecheckSummary;
+  readonly run: RunSummary | null;
+  readonly archive: Uint8Array | undefined;
+  readonly apiCalls: Readonly<Record<string, number>> | undefined;
+  readonly measures: MeasureInput | undefined;
+  readonly gates: GateOutcome | undefined;
+  readonly elevation: CheckResult['elevation'];
+  readonly placementWarning: CheckResult['placementWarning'];
+}
+
+/** 可复用的稳定检查结果：代码级确定性结果；超时 / 崩溃 / 宿主 / 测量 / 门槛异常不缓存，允许重试。 */
+const CACHEABLE_CHECK_STATUSES: ReadonlySet<CheckStatus> = new Set([
+  'ok',
+  'precheck-failed',
+  'precheck-too-large',
+  'build-error',
+  'run-too-large',
+  'run-output-too-large',
+  'run-assets-too-large',
+]);
+
 /** 跨轮的可变 run 状态（工具这一侧）。 */
 export interface ToolState {
   draft: Draft;
   lastCheck: LastCheck | null;
+  /** 最近一次实际执行的 check 缓存（按草稿内容 / seed / 草模文档内容 / 检查上下文键去重）。 */
+  lastCheckResult: CachedCheckResult | null;
   lastOk: OkArchive | null;
   lastViewVersion: number | null;
-  /** 累计图片 base64 字节与张数（进入请求体的）。 */
+  repairs?: StudioRepairs;
+  /** 模型明确走通过的路径，供改稿后提前检查回归。不能充当新稿的提交凭据。 */
+  itinerary?: readonly ProbePoint[];
+  /** 上次实测路线在哪一稿仍走得通。跨稿保留失败次数，避免把新支线误当必达目标。 */
+  itineraryVersion?: number;
+  failedItineraries?: number;
+  inspections?: { readonly version: number; readonly count: number };
+  routeHint?: { readonly turn: number; readonly version: number; readonly text: string };
+  /** 仅记录当前模型最后一次成功的有向行走检查。 */
+  route?: { readonly version: number; readonly proof: string; readonly walk?: RenderRequest['walk'] };
+  /** 双视角全景第一次注入的轮次。当前轮工具还读不到同轮返回的图。 */
+  panorama?: { readonly version: number; readonly turn: number };
+  reviewedFacts?: { readonly version: number; readonly facts: QualityFacts };
+  /** 当前请求上下文实际保留的图片 base64 字节与张数（由 runner 按消息重算）。 */
   imageBytes: number;
   images: number;
   inWindow: boolean;
@@ -91,12 +151,15 @@ export interface ToolState {
   massing: MassingRunState;
   /** 施工计划 / must 清单 / 冲突；只记录，不改变 submit。 */
   plan: PlanState;
+  /** 确定性进度状态：只用于下一轮事实行的软提示，不参与护栏、预算或 submit。 */
+  progress: ProgressState;
 }
 
 export function initialToolState(seedCode?: string): ToolState {
   return {
-    draft: seedCode === undefined || seedCode === '' ? { code: '', version: 0 } : { code: seedCode, version: 1 },
+    draft: seedCode === undefined || seedCode.trim() === '' ? { code: '', version: 0 } : { code: seedCode, version: 1 },
     lastCheck: null,
+    lastCheckResult: null,
     lastOk: null,
     lastViewVersion: null,
     imageBytes: 0,
@@ -108,19 +171,28 @@ export function initialToolState(seedCode?: string): ToolState {
     massingDocuments: [],
     massing: initialMassingState(),
     plan: initialPlanState(),
+    progress: createProgressState(),
   };
 }
 
 export interface ToolContext {
+  readonly studio?: boolean;
+  readonly requireRoute?: boolean | 'built';
   readonly store: RunWriter;
   readonly turn: number;
   readonly seed: number;
   readonly check: CheckDeps;
-  readonly render: (archive: Uint8Array, request: RenderRequest) => Promise<RenderResult>;
+  readonly render: (
+    archive: Uint8Array,
+    request: RenderRequest,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<RenderResult>;
   readonly clock: () => number;
   readonly cache: ViewCache;
   /** 本阶段是否要求先写设计文档（`--require-design`，AGENT-SPEC §4.5）。 */
   readonly requireDesign: boolean;
+  /** 经确认的方案只读，模型即使手工发出未公开的写调用也不能覆盖。 */
+  readonly fixedDesign?: boolean;
   /** 父预算（含子运行预留 / 结算，SUBAGENT-LOOP-SPEC §3.1）。 */
   readonly budget: TargetBudget;
   /** runTools 中合并外部取消与 run 墙钟截止的信号；massing 子运行透传（§4.2）。 */
@@ -136,6 +208,9 @@ export interface ToolContext {
    * 给定时覆盖模型自述；返回 null 表示证据不可用，仍写不可用说明而不是自述。
    */
   readonly deliveryNote?: (info: { readonly codeVersion: number; readonly hash: string }) => string | null;
+  /** 回放取消触发点（工具分发前 / 进入执行前）。 */
+  readonly onToolBeforeCall?: (index: number, callId: string) => void;
+  readonly onToolBeforeExecute?: (index: number, callId: string) => void;
 }
 
 /** 生成器明确报“证据不可用”时的注记；不能回退到模型自述。 */
@@ -177,6 +252,8 @@ function checkOutcomeOf(status: CheckStatus): CheckOutcome {
   if (status === 'ok') return 'ok';
   if (status.startsWith('precheck-')) return 'precheck-failed';
   if (status === 'build-error') return 'build-error';
+  if (status === 'measurement-error') return 'measurement-error';
+  if (status === 'gates-error') return 'gates-error';
   return 'not-finished';
 }
 
@@ -190,6 +267,11 @@ function issuesText(issues: readonly { readonly path: readonly PropertyKey[]; re
 
 function blob(store: RunWriter, data: string | Uint8Array): Ref {
   return store.putBlob(typeof data === 'string' ? encoder.encode(data) : data);
+}
+
+function hostErrorText(error: unknown): string {
+  if (error instanceof Error) return error.message === '' ? error.name : error.message;
+  return typeof error === 'string' ? error : '未知异常';
 }
 
 function writeRenderVersion(state: ToolState, ctx: ToolContext, version: RenderVersion): void {
@@ -208,13 +290,79 @@ function saveVersion(state: ToolState, ctx: ToolContext, via: 'write_code' | 'ed
   });
 }
 
+function hashValue(value: unknown): string {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+function checkCacheKey(state: ToolState, ctx: ToolContext): string {
+  const check = ctx.check;
+  // 草模文档内容与检查上下文都进指纹；registry / prechecker / runCode 生产路径在单 run 内由 RunnerDeps 固定，
+  // 这里额外纳入 registry 的 id 列表，避免宿主或测试更换检查依赖后误命中旧结果。
+  const registryIds = typeof check.registry.ids === 'function' ? check.registry.ids() : null;
+  return hashValue({
+    draftVersion: state.draft.version,
+    codeSha: sha256Hex(encoder.encode(state.draft.code)),
+    seed: ctx.seed,
+    massingDocuments: state.massingDocuments,
+    checkContext: {
+      inspectAssembly: check.inspectAssembly ?? false,
+      gates: check.gates ?? null,
+      interfaces: check.interfaces ?? null,
+      expectedObjects: check.expectedObjects ?? null,
+      expectedFurniture: check.expectedFurniture ?? null,
+      conformanceReport: check.conformanceReport ?? null,
+      registryIds,
+    },
+  });
+}
+
+function cachedResult(cached: CachedCheckResult): CheckResult {
+  return {
+    status: cached.status,
+    text: cached.text,
+    precheck: cached.precheck,
+    run: cached.run,
+    archive: cached.archive,
+    apiCalls: cached.apiCalls,
+    measures: cached.measures,
+    ...(cached.gates === undefined ? {} : { gates: cached.gates }),
+    ...(cached.placementWarning ? { placementWarning: cached.placementWarning } : {}),
+    ...(cached.elevation === undefined ? {} : { elevation: cached.elevation }),
+    wallMs: 0,
+  };
+}
+
 async function runCheck(state: ToolState, ctx: ToolContext, out: Mutable): Promise<Done> {
+  if (signalAborted(ctx.signal)) {
+    out.stop ??= 'cancelled';
+    return { status: 'cancelled', text: TOOL_ABORTED_TEXT };
+  }
   const { draft } = state;
   if (draftVersion(state) === null) return { status: 'no-code', text: '当前稿还没有代码，先 write_code。' };
-  const r = await checkCode(
-    { code: draft.code, version: draft.version, seed: ctx.seed, massingDocuments: state.massingDocuments },
-    ctx.check,
-  );
+  const key = checkCacheKey(state, ctx);
+  const cached = state.lastCheckResult !== null && state.lastCheckResult.key === key ? state.lastCheckResult : null;
+  const checkDeps: CheckDeps =
+    ctx.signal === undefined || ctx.check.signal === ctx.signal ? ctx.check : { ...ctx.check, signal: ctx.signal };
+  let r: CheckResult;
+  try {
+    r =
+      cached === null
+        ? await checkCode(
+            { code: draft.code, version: draft.version, seed: ctx.seed, massingDocuments: state.massingDocuments },
+            checkDeps,
+          )
+        : cachedResult(cached);
+  } catch (error) {
+    if (isAbortError(error) || signalAborted(ctx.signal)) {
+      out.stop ??= 'cancelled';
+      return { status: 'cancelled', text: TOOL_ABORTED_TEXT };
+    }
+    throw error;
+  }
+  if (signalAborted(ctx.signal)) {
+    out.stop ??= 'cancelled';
+    return { status: 'cancelled', text: TOOL_ABORTED_TEXT };
+  }
   if (r.status === 'internal-error') out.stop = 'internal-error';
   if (r.status === 'sandbox-unsupported') out.stop = 'sandbox-unsupported';
   if (r.precheck === null) return { status: r.status, text: r.text };
@@ -223,43 +371,123 @@ async function runCheck(state: ToolState, ctx: ToolContext, out: Mutable): Promi
     codeVersion: draft.version,
     codeSha: sha256Hex(encoder.encode(draft.code)),
     seed: ctx.seed,
+    status: r.status,
     precheck: r.precheck,
     run: r.run,
     ...(archiveRef === undefined ? {} : { archive: archiveRef }),
     ...(r.apiCalls === undefined ? {} : { apiCalls: { ...r.apiCalls } }),
   });
   if (out.stop !== null) return { status: r.status, text: r.text };
+  if (ctx.studio) state.repairs = studioRepairs(state.repairs, draft.version, r.status, r.text);
   const outcome = checkOutcomeOf(r.status);
   const gatesPart = r.gates === undefined ? {} : { gates: r.gates };
   if (r.run?.kind === 'ok' && r.archive !== undefined && archiveRef !== undefined) {
     state.lastOk = { version: draft.version, hash: r.run.hash, archive: r.archive, ref: archiveRef };
     state.lastCheck = { version: draft.version, outcome, hash: r.run.hash, ...gatesPart };
+    if (ctx.studio && ctx.requireRoute && state.itinerary && cached === null && r.status === 'ok') {
+      const route = state.itinerary;
+      const test = probeBuilding(
+        {
+          archive: r.archive,
+          archiveVersion: draft.version,
+          draftVersion: draft.version,
+          route,
+          builtOnly: ctx.requireRoute === 'built',
+          clearPassage: ctx.requireRoute === 'built',
+        },
+        { registry: ctx.check.registry, ...(ctx.signal === undefined ? {} : { signal: ctx.signal }) },
+      );
+      if (test.routePassed === true) state.itineraryVersion = draft.version;
+      else delete state.itineraryVersion;
+      state.routeHint = {
+        version: draft.version,
+        turn: ctx.turn,
+        text:
+          '自动复测上次通过的路点 ' +
+          JSON.stringify(route) +
+          (test.routePassed === true
+            ? ' 仍可步行。若仍覆盖完整游线，直接用这组路点调用 probe 确认即可。'
+            : ' 未通过。检查此次修改是否挡路。\n' + test.text + (test.routeHint ? '\n' + test.routeHint : '')),
+      };
+    }
   } else {
     state.lastCheck = { version: draft.version, outcome, ...gatesPart };
   }
   out.measures = r.measures ?? null;
+  if (r.status === 'ok' && r.run !== null && r.run.kind === 'ok' && r.measures !== undefined) {
+    state.progress = recordProgress(state.progress, {
+      turn: ctx.turn,
+      version: draft.version,
+      cells: r.run.cells,
+      measures: r.measures,
+    });
+  }
+  if (cached === null) {
+    if (CACHEABLE_CHECK_STATUSES.has(r.status)) {
+      state.lastCheckResult = {
+        key,
+        status: r.status,
+        text: r.text,
+        precheck: r.precheck,
+        run: r.run,
+        archive: r.archive,
+        apiCalls: r.apiCalls,
+        measures: r.measures,
+        gates: r.gates,
+        elevation: r.elevation,
+        placementWarning: r.placementWarning,
+      };
+    } else {
+      state.lastCheckResult = null;
+    }
+  }
   return { status: r.status, text: r.text };
 }
 
 async function runView(
+  focus: ViewInput['focus'],
   views: readonly ViewName[] | undefined,
   state: ToolState,
   ctx: ToolContext,
   out: Mutable,
 ): Promise<Done> {
+  if (signalAborted(ctx.signal)) {
+    out.stop ??= 'cancelled';
+    return { status: 'cancelled', text: TOOL_ABORTED_TEXT };
+  }
   const ok = state.lastOk;
   if (ok === null) return { status: 'no-archive', text: '还没有执行成功的版本，先 check_code。' };
-  const r = await viewBuilding(
-    {
-      archive: ok.archive,
-      archiveVersion: ok.version,
-      archiveHash: ok.hash,
-      draftVersion: draftVersion(state),
-      ...(views === undefined ? {} : { views }),
-      imageBytes: state.imageBytes,
-    },
-    { render: ctx.render, clock: ctx.clock, cache: ctx.cache },
-  );
+  let r: Awaited<ReturnType<typeof viewBuilding>>;
+  try {
+    r = await viewBuilding(
+      {
+        archive: ok.archive,
+        archiveVersion: ok.version,
+        archiveHash: ok.hash,
+        ...(state.route?.version === ok.version && state.route.walk ? { walk: state.route.walk } : {}),
+        draftVersion: draftVersion(state),
+        ...(views === undefined ? {} : { views }),
+        ...(focus === undefined ? {} : { focus }),
+        imageBytes: state.imageBytes,
+      },
+      {
+        render: ctx.render,
+        clock: ctx.clock,
+        cache: ctx.cache,
+        ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+      },
+    );
+  } catch (error) {
+    if (isAbortError(error) || signalAborted(ctx.signal)) {
+      out.stop ??= 'cancelled';
+      return { status: 'cancelled', text: TOOL_ABORTED_TEXT };
+    }
+    throw error;
+  }
+  if (signalAborted(ctx.signal)) {
+    out.stop ??= 'cancelled';
+    return { status: 'cancelled', text: TOOL_ABORTED_TEXT };
+  }
   if (r.kind === 'failed') {
     if (r.internal) out.stop = 'internal-error';
     return { status: r.status, text: r.text };
@@ -280,6 +508,33 @@ async function runView(
   for (const im of r.images) state.imageBytes += im.imageBytes;
   state.images += r.images.length;
   state.lastViewVersion = ok.version;
+  if (ctx.studio && focus === undefined && state.panorama?.version !== ok.version) {
+    const angles = new Set(r.images.map((image) => image.view).filter((v) => v !== 'cutaway' && v !== 'interior'));
+    if (angles.size >= 2 && [...angles].some((angle) => angle.startsWith('iso-'))) {
+      state.panorama = { version: ok.version, turn: ctx.turn };
+    }
+  }
+  if (ctx.studio && focus === undefined && ok.version === draftVersion(state)) {
+    const quality = state.lastCheckResult?.measures?.quality;
+    const facts = quality && 'facts' in quality ? quality.facts : undefined;
+    const last = state.reviewedFacts;
+    const critique = studioCritique(
+      facts,
+      last?.version === ok.version ? undefined : last?.facts,
+      state.lastCheckResult?.elevation,
+      r.images.map((image) => image.view),
+    );
+    if (state.panorama?.version === ok.version && facts) state.reviewedFacts = { version: ok.version, facts };
+    const warning = state.lastCheckResult?.placementWarning;
+    return {
+      status: 'ok',
+      text: [
+        r.text,
+        critique,
+        ...(warning ? ['画面是静态的，导入游戏更新后可能改变。请在提交前复核：\n' + warning] : []),
+      ].join('\n'),
+    };
+  }
   return { status: 'ok', text: r.text };
 }
 
@@ -292,13 +547,41 @@ function runSubmit(
 ): Done {
   // schema 已校验 note 为 string；保存下来供 deliver 写 delivery/note.md。
   state.note = args['note'] as string;
-  const r = submit({
-    draftVersion: draftVersion(state),
+  const version = draftVersion(state);
+  const risk =
+    version !== null &&
+    state.lastCheck !== null &&
+    state.lastCheck.version === version &&
+    state.lastCheck.outcome === 'ok'
+      ? checkRiskOf(state.lastCheckResult?.measures)
+      : null;
+  const softWarning = risk === null ? undefined : `最后检查尚有${checkRiskText(risk)}（不阻止提交）。`;
+  let r = submit({
+    draftVersion: version,
     lastCheck: state.lastCheck,
     requireDesign: ctx.requireDesign,
     design: state.design,
+    ...(softWarning === undefined ? {} : { softWarning }),
   });
-  const version = draftVersion(state);
+  if (r.accepted && ctx.studio && (state.panorama?.version !== version || state.panorama.turn >= ctx.turn)) {
+    r = {
+      accepted: false,
+      text:
+        state.panorama?.version === version
+          ? '本轮的全景图尚未返回。收到后验看，下一轮再提交。'
+          : '当前稿缺少最终全景复查。请调用一次不带参数的 view_building，收到两个对角视图并验看后再提交。',
+    };
+  }
+  if (r.accepted && ctx.requireRoute) {
+    if (state.route?.version !== version) {
+      r = {
+        accepted: false,
+        text: '本稿尚缺步行动线证据。请用 probe 的 route 给出玩家从入口到目的地的脚部坐标，逐段可达后再 submit。',
+      };
+    } else {
+      state.note += '\n\n## 当前稿动线检查\n' + state.route.proof;
+    }
+  }
   if (version !== null) {
     ctx.store.append('submit', ctx.turn, {
       callId: call.id,
@@ -339,6 +622,12 @@ async function execute(
       saveVersion(state, ctx, 'edit_code');
       // 自动 check：把“改完必验”压进同一轮，减少一轮往返；仍走同一套 report-only 汇总。
       const checked = await runCheck(state, ctx, out);
+      if (checked.status === 'cancelled') {
+        return {
+          status: 'cancelled',
+          text: `${r.text}\n编辑已生效（第 v${String(state.draft.version)} 版已记录），自动检查（edit_code 后）因取消未完成。`,
+        };
+      }
       return {
         status: checked.status,
         text: `${r.text}\n自动检查（edit_code 后）：\n${checked.text}`,
@@ -355,7 +644,13 @@ async function execute(
     case 'view_building':
       if (!isLastView) return { status: 'superseded', text: VIEW_SUPERSEDED };
       // schema 已校验 views 为 ViewName[]
-      return runView(args['views'] as readonly ViewName[] | undefined, state, ctx, out);
+      return runView(
+        args['focus'] as ViewInput['focus'],
+        args['views'] as readonly ViewName[] | undefined,
+        state,
+        ctx,
+        out,
+      );
     case 'plan': {
       const result = applyPlanAction(state.plan, args as unknown as PlanAction);
       state.plan = result.state;
@@ -364,21 +659,51 @@ async function execute(
     case 'probe': {
       const ok = state.lastOk;
       if (ok === null) return { status: 'no-archive', text: '还没有执行成功的版本，先 check_code。' };
-      // schema 已校验 points / box / section 恰好一个。
+      // schema 已校验 points / box / section / route 恰好一个。
       const input: ProbeInput = {
         archive: ok.archive,
         archiveVersion: ok.version,
         draftVersion: draftVersion(state),
+        builtOnly: ctx.requireRoute === 'built',
+        clearPassage: ctx.studio === true && ctx.requireRoute === 'built',
+        ...(args['route'] === undefined ? {} : { route: args['route'] as readonly ProbePoint[] }),
         ...(args['points'] === undefined ? {} : { points: args['points'] as readonly ProbePoint[] }),
         ...(args['box'] === undefined ? {} : { box: args['box'] as ProbeBox }),
         ...(args['section'] === undefined ? {} : { section: args['section'] as ProbeSection }),
       };
-      const r = probeBuilding(input, { registry: ctx.check.registry });
+      const r = probeBuilding(input, {
+        registry: ctx.check.registry,
+        ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+      });
+      if (ctx.studio) {
+        const prior = state.inspections?.version === ok.version ? state.inspections.count : 0;
+        state.inspections = { version: ok.version, count: prior + 1 };
+      }
+      if (input.route !== undefined) {
+        if (r.routeHint === undefined) delete state.routeHint;
+        else state.routeHint = { turn: ctx.turn, version: ok.version, text: r.routeHint };
+      }
+      if (input.route !== undefined && ctx.requireRoute) {
+        if (r.routePassed === true) {
+          state.route = { version: ok.version, proof: r.text, ...(r.walk ? { walk: r.walk } : {}) };
+          if (ctx.studio && ok.version === draftVersion(state)) {
+            state.itinerary = input.route;
+            state.itineraryVersion = ok.version;
+            state.failedItineraries = 0;
+          }
+        } else {
+          delete state.route;
+          if (ctx.studio && ok.version === draftVersion(state))
+            state.failedItineraries = (state.failedItineraries ?? 0) + 1;
+        }
+      }
       return { status: r.status, text: r.text };
     }
     case 'submit':
       return runSubmit(call, args, state, ctx, out);
     case 'write_design': {
+      if (ctx.fixedDesign)
+        return { status: 'rejected', text: '已确认的设计文档只读。请用 read_design 核对，施工记录写入 plan。' };
       // schema 已校验 content 为非空字符串
       const content = args['content'] as string;
       state.design = content;
@@ -388,7 +713,8 @@ async function execute(
     case 'read_design':
       return {
         status: 'ok',
-        text: state.design === '' ? '还没有设计文档；先 write_design。' : state.design,
+        text:
+          state.design || (ctx.fixedDesign ? '未附设计文档，请核对施工合同。' : '还没有设计文档；先 write_design。'),
       };
     case 'massing': {
       // schema 已校验 brief/maxTurns/maxCny 与可选 seed；子运行编排在 massing/host.ts。
@@ -418,17 +744,28 @@ async function execute(
 
 /**
  * 按序执行一个响应里的全部工具调用。`invalidIndices` 是 client 替换成 "{}" 的截断参数下标（C12）。
- * 遇到宿主缺陷（`stop`）时立即返回，其余调用不执行也不回 tool 消息（run 随即结束，不再发请求）。
+ * 结构不合法的调用（id/name 缺失、重复、非法）会得到可读错误结果而不执行；停止/取消后，
+ * 未执行及被中止的后续调用仍按原顺序补齐 tool.call/tool.result 与 tool 消息，保证消息配对与事件一致。
  */
 export async function runToolCalls(
   calls: readonly ToolCall[],
   invalidIndices: ReadonlySet<number>,
   state: ToolState,
   ctx: ToolContext,
+  precomputedErrors?: ReadonlyMap<number, string>,
 ): Promise<TurnTools> {
+  const prepared = normalizeToolCalls(calls);
+  const safeCalls = prepared.calls;
+  const errors = new Map<number, string>(prepared.errors);
+  if (precomputedErrors !== undefined) {
+    for (const [index, message] of precomputedErrors) errors.set(index, message);
+  }
   const out: Mutable = { toolMessages: [], images: [], summaries: [], measures: null, stop: null, submitted: null };
-  const lastView = calls.findLastIndex((c) => c.function.name === 'view_building');
-  for (const [index, call] of calls.entries()) {
+  const currentStop = (): StopReason | null => out.stop;
+  const lastView = safeCalls.findLastIndex((c) => c.function.name === 'view_building');
+  let hostError: unknown;
+  let hasHostError = false;
+  for (const [index, call] of safeCalls.entries()) {
     const started = ctx.clock();
     const { name, arguments: raw } = call.function;
     let parsed: unknown;
@@ -444,23 +781,49 @@ export async function runToolCalls(
     const checked = known && parse === 'ok' ? TOOL_ARGS[name].safeParse(parsed) : null;
     if (parse === 'ok' && checked?.success !== true) parse = 'invalid-args';
     ctx.store.append('tool.call', ctx.turn, { callId: call.id, name, arguments: blob(ctx.store, raw), parse });
+    ctx.onToolBeforeCall?.(index, call.id);
 
+    const callError = errors.get(index);
     let done: Done;
     if (out.submitted !== null) done = { status: 'skipped-submitted', text: NOT_EXECUTED_SUBMITTED };
+    else if (out.stop !== null) done = { status: 'stopped', text: notExecutedStopped(out.stop) };
+    else if (signalAborted(ctx.signal)) {
+      out.stop = 'cancelled';
+      done = { status: 'cancelled', text: NOT_EXECUTED_CANCELLED };
+    } else if (callError !== undefined) done = { status: 'invalid-tool-call', text: callError };
     else if (parse === 'invalid-json') done = { status: 'invalid-json', text: NOT_EXECUTED_INVALID_JSON };
     else if (!known) {
       done = { status: 'unknown-tool', text: `没有名为 ${name} 的工具，没有执行。可用：${TOOL_NAMES.join('、')}。` };
     } else if (!checked?.success) {
       done = { status: 'invalid-args', text: `参数不合法，没有执行：${issuesText(checked?.error.issues ?? [])}` };
-    } else if (
-      (name === 'write_code' && windowBlocksWrite(state.draft, state.inWindow)) ||
-      (state.inWindow && (name === 'view_building' || name === 'massing'))
-    ) {
+    } else if (state.inWindow && name === 'massing') {
       done = { status: 'window-blocked', text: WINDOW_BLOCKED };
     } else {
       // safeParse 成功后 data 是对象（6 个 schema 都是 strictObject）
       const args = checked.data as Readonly<Record<string, unknown>>;
-      done = await execute(name, args, call, index === lastView, state, ctx, out);
+      try {
+        ctx.onToolBeforeExecute?.(index, call.id);
+        done = await execute(name, args, call, index === lastView, state, ctx, out);
+      } catch (error) {
+        if (isAbortError(error) || signalAborted(ctx.signal)) {
+          out.stop ??= 'cancelled';
+          done = { status: 'cancelled', text: TOOL_ABORTED_TEXT };
+        } else {
+          // 宿主缺陷：为当前调用写可读 error 结果并补齐后续调用配对，最后仍把原异常交回 runner。
+          out.stop = 'internal-error';
+          if (!hasHostError) {
+            hasHostError = true;
+            hostError = error;
+          }
+          done = { status: 'internal-error', text: `工具执行异常（internal-error）：${hostErrorText(error)}` };
+        }
+      }
+      if (signalAborted(ctx.signal)) {
+        const stopNow = currentStop();
+        if (stopNow !== 'internal-error' && stopNow !== 'sandbox-unsupported') {
+          out.stop ??= 'cancelled';
+        }
+      }
     }
     ctx.store.append('tool.result', ctx.turn, {
       callId: call.id,
@@ -470,20 +833,37 @@ export async function runToolCalls(
       wallMs: Math.max(0, Math.round(ctx.clock() - started)),
     });
     out.toolMessages.push({ role: 'tool', tool_call_id: call.id, content: done.text });
-    out.summaries.push({ name, arguments: raw, result: done.text });
-    if (out.stop !== null) break;
+    out.summaries.push({ name, arguments: raw, result: done.text, status: done.status });
   }
+  if (hasHostError) throw hostError;
   return out;
 }
 
-/** 交付提交的那一版（§4.4）：交付图失败不阻止交付，写 renderMissing。 */
+function assertDeliveryActive(ctx: ToolContext): void {
+  if (signalAborted(ctx.signal)) throw abortError('交付已取消');
+  if (ctx.remainingWallMs !== undefined && ctx.remainingWallMs() <= 0) throw abortError('交付已超过墙钟上限');
+}
+
+/** 交付提交的那一版（§4.4）：交付图失败不阻止交付，写 renderMissing；取消/墙钟已到时不再写交付事件。 */
 export async function deliver(
   sub: NonNullable<TurnTools['submitted']>,
   state: ToolState,
   ctx: ToolContext,
 ): Promise<{ readonly codeVersion: number; readonly hash: string }> {
+  assertDeliveryActive(ctx);
   const started = ctx.clock();
-  const r = await ctx.render(sub.archive.archive, DEFAULT_REQUESTS.deliver);
+  let r: RenderResult;
+  try {
+    const renderPromise =
+      ctx.signal === undefined
+        ? ctx.render(sub.archive.archive, DEFAULT_REQUESTS.deliver)
+        : ctx.render(sub.archive.archive, DEFAULT_REQUESTS.deliver, { signal: ctx.signal });
+    r = await raceWithAbort(renderPromise, ctx.signal);
+  } catch (error) {
+    if (isAbortError(error) || signalAborted(ctx.signal)) throw abortError('交付渲染被中止');
+    throw error;
+  }
+  assertDeliveryActive(ctx);
   const wallMs = (): number => Math.max(0, Math.round(ctx.clock() - started));
   const files: { path: string; bytes: Uint8Array }[] = [
     { path: 'building.ts', bytes: encoder.encode(sub.draft.code) },
@@ -499,25 +879,33 @@ export async function deliver(
       ? null
       : ctx.deliveryNote({ codeVersion: sub.draft.version, hash: sub.archive.hash });
   // 有生成器但证据不可用时，写“不可用”而不是回退到模型自述。
-  const note = hasGenerator ? (generatedNote ?? UNAVAILABLE_DELIVERY_NOTE) : state.note;
+  const baseNote = hasGenerator ? (generatedNote ?? UNAVAILABLE_DELIVERY_NOTE) : state.note;
+  const risk =
+    state.lastCheck !== null && state.lastCheck.version === sub.draft.version && state.lastCheck.outcome === 'ok'
+      ? checkRiskOf(state.lastCheckResult?.measures)
+      : null;
+  const riskSection =
+    risk === null
+      ? ''
+      : `\n\n## 最后检查提示（非阻断）\n- 第 v${String(sub.draft.version)} 版成功检查：尚有${checkRiskText(risk)}。\n- 以上为 check_code 测量事实，不改变提交接受结果。\n`;
+  const note =
+    riskSection === '' ? baseNote : baseNote === '' ? riskSection.trimStart() : `${baseNote.trimEnd()}${riskSection}`;
   if (hasGenerator && state.note !== '') {
     files.push({ path: 'designer-note.md', bytes: encoder.encode(state.note) });
   }
   if (note !== '') files.push({ path: 'note.md', bytes: encoder.encode(note) });
   const renders: { view: string; png: Ref }[] = [];
+  const renderRecords: { view: string; png: Ref; pixelsPerCell: number; frameFill: number }[] = [];
   let renderMissing: string | undefined;
   if (r.kind === 'ok') {
-    writeRenderVersion(state, ctx, r.version);
-    const images = r.images.map((im) => {
+    for (const im of r.images) {
       const png = blob(ctx.store, im.png);
       renders.push({ view: im.view, png });
       files.push({ path: `render/${im.view}.png`, bytes: im.png });
-      return { view: im.view, png, pixelsPerCell: im.pixelsPerCell, frameFill: im.frameFill };
-    });
-    ctx.store.append('render.result', ctx.turn, { purpose: 'deliver', kind: 'ok', images, wallMs: wallMs() });
+      renderRecords.push({ view: im.view, png, pixelsPerCell: im.pixelsPerCell, frameFill: im.frameFill });
+    }
   } else {
     renderMissing = `交付渲染失败：${r.kind}`;
-    ctx.store.append('render.result', ctx.turn, { purpose: 'deliver', kind: r.kind, images: [], wallMs: wallMs() });
   }
   const body = {
     code: blob(ctx.store, sub.draft.code),
@@ -531,6 +919,20 @@ export async function deliver(
     ...(renderMissing === undefined ? {} : { renderMissing }),
   };
   files.push({ path: 'delivery.json', bytes: encoder.encode(`${JSON.stringify(body, null, 2)}\n`) });
+  // 最终提交前再判定一次取消/墙钟；此前不写交付文件与交付相关事件。
+  // 之后同步写入一旦开始，落盘即视为交付已提交，runner 以 deliver 成功返回为准。
+  assertDeliveryActive(ctx);
+  if (r.kind === 'ok') {
+    writeRenderVersion(state, ctx, r.version);
+    ctx.store.append('render.result', ctx.turn, {
+      purpose: 'deliver',
+      kind: 'ok',
+      images: renderRecords,
+      wallMs: wallMs(),
+    });
+  } else {
+    ctx.store.append('render.result', ctx.turn, { purpose: 'deliver', kind: r.kind, images: [], wallMs: wallMs() });
+  }
   ctx.store.writeDelivery(files);
   ctx.store.append('delivery', ctx.turn, body);
   return { codeVersion: sub.draft.version, hash: sub.archive.hash };

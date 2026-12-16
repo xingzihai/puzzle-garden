@@ -34,6 +34,30 @@ describe('createVirtualTime', () => {
     await assert.rejects(vt.sleep(1, c.signal), { name: 'AbortError' });
     assert.equal(vt.clock(), 0, '取消的计时器不推进时钟');
   });
+
+  it('passiveSleep 不主动推进虚拟时钟；有主动计时器驱动时按最早到期一起触发', async () => {
+    const vt = createVirtualTime();
+    const activeCtrl = new AbortController();
+    let fired = false;
+    void vt.passiveSleep(60_000, new AbortController().signal).then(() => {
+      fired = true;
+      activeCtrl.abort();
+    });
+    await new Promise((resolveFn) => setTimeout(resolveFn, 20));
+    assert.equal(vt.clock(), 0, '只有被动计时器时不能拨动时钟');
+    assert.equal(fired, false);
+    assert.equal(vt.pending(), 1);
+
+    const timeout = vt
+      .sleep(600_000, activeCtrl.signal)
+      .then(() => 'timeout')
+      .catch((error: unknown) => (error instanceof Error ? error.name : String(error)));
+    await new Promise((resolveFn) => setTimeout(resolveFn, 20));
+    assert.equal(fired, true);
+    assert.equal(vt.clock(), 60_000, '被动墙钟 60s 比主动超时 600s 更早到期，由主动计时器驱动');
+    assert.equal(await timeout, 'AbortError');
+    assert.equal(vt.pending(), 0);
+  });
 });
 
 describe('planFetch', () => {

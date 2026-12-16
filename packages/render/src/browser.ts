@@ -318,6 +318,13 @@ export class BrowserHost {
     return this.#launch();
   }
 
+  async #discardFailure(error: unknown): Promise<never> {
+    // 初始化中途断开时 Puppeteer 也可能只报告主框架尚未就绪。主动关闭前先核对连接。
+    const failure = mapFailure(error, this.#browser);
+    await this.discard();
+    throw failure;
+  }
+
   async #initPage(page: Page, width: number, height: number): Promise<InitInfo> {
     const init = await page.evaluate(
       (w: number, h: number) => {
@@ -349,10 +356,8 @@ export class BrowserHost {
     try {
       page = await this.#openPage(deadline, sceneBuffer, counter);
     } catch (error) {
-      await this.discard();
-      throw mapFailure(error);
+      return this.#discardFailure(error);
     }
-    let failure: BrowserFailure | undefined;
     try {
       const init = await this.#initPage(page, width, height);
       const faceCount = await page.evaluate(async () => {
@@ -379,10 +384,8 @@ export class BrowserHost {
       }
       return { dataUrls, blockedRequests: counter.blocked, init, faceCount, chrome };
     } catch (error) {
-      failure = mapFailure(error);
+      return this.#discardFailure(error);
     }
-    await this.discard();
-    throw failure;
   }
 
   /** 页面关闭 2 s 内没完成（卡死）返回 false，由调用方丢弃浏览器。 */
@@ -413,8 +416,7 @@ export class BrowserHost {
     try {
       page = await this.#openPage(deadline, new Uint8Array(0), counter);
     } catch (error) {
-      await this.discard();
-      throw mapFailure(error);
+      return this.#discardFailure(error);
     }
     try {
       const browser = this.#browser;
@@ -425,18 +427,19 @@ export class BrowserHost {
       if (!closed) await this.discard();
       return { chrome, init, cpuModel: cpus()[0]?.model ?? '' };
     } catch (error) {
-      const failure = mapFailure(error);
-      await this.discard();
-      throw failure;
+      return this.#discardFailure(error);
     }
   }
 }
 
-function mapFailure(error: unknown): BrowserFailure {
+function mapFailure(error: unknown, browser: Browser | undefined): BrowserFailure {
   if (error instanceof BrowserFailure) return error;
   const message = error instanceof Error ? error.message : String(error);
   if (/timed? ?out|Timeout/i.test(message)) return new BrowserFailure('timeout', message);
-  if (/Target closed|Session closed|Protocol error|disconnected|Connection closed/i.test(message)) {
+  if (
+    browser?.connected === false ||
+    /Target closed|Session closed|Protocol error|disconnected|Connection closed/i.test(message)
+  ) {
     return new BrowserFailure('crashed', message);
   }
   return new BrowserFailure('page-error', message);

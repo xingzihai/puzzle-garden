@@ -1,5 +1,5 @@
 /**
- * 建模包的唯一数据 schema 与推导类型（docs/MODELING-SPEC.md §3）。
+ * 建模包的唯一数据 schema 与推导类型（docs/GEOMETRY-RENDERING.md §4.1）。
  *
  * 负责：公共选项 / 变换、Part 与 ModelDocument、source 可辨识联合（box / revolve / extrude / surface）的严格
  * 只读结构；有限浮点范围与 -0 规范化；轮廓的简单性（重复 / 共线 / 自交 / 退化为零面积）校验；旋转母线的半径与高度

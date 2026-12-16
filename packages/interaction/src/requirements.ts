@@ -80,6 +80,36 @@ export const RequirementItem = z
   .readonly();
 export type RequirementItem = z.infer<typeof RequirementItem>;
 
+/**
+ * 只在模型提交边界清理同值的冗余字段。长列表中重复生成的 *_dup 可能耗尽整轮补丁；
+ * 正式字段缺失、两份不一致或未知字段一律交给严格校验，不能替模型选择或丢弃内容。
+ */
+export function deduplicateRequirementFields(items: unknown): { items: unknown; count: number } {
+  if (!Array.isArray(items) || items.length > REQUIREMENTS_MAX) return { items, count: 0 };
+  const shape = RequirementItem.unwrap().shape;
+  let count = 0;
+  const cleaned = items.map((item: unknown) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) return item;
+    const record = item as Record<string, unknown>;
+    const redundant = Object.keys(record).filter((key) => {
+      if (!key.endsWith('_dup')) return false;
+      const canonical = key.slice(0, -4);
+      if (!Object.hasOwn(shape, canonical) || !Object.hasOwn(record, canonical)) return false;
+      const a = record[key];
+      const b = record[canonical];
+      if (Array.isArray(a) && Array.isArray(b)) {
+        return a.length === b.length && a.every((value: unknown, index) => value === b[index]);
+      }
+      return a === b;
+    });
+    count += redundant.length;
+    return redundant.length === 0
+      ? item
+      : Object.fromEntries(Object.entries(record).filter(([key]) => !redundant.includes(key)));
+  });
+  return { items: count === 0 ? items : cleaned, count };
+}
+
 /** 功能空间的需求（不是几何空间；几何在 DesignScheme.spaces）。 */
 export const RequirementSpace = z
   .strictObject({
@@ -237,6 +267,168 @@ export const RequirementDecision = z
   .readonly();
 export type RequirementDecision = z.infer<typeof RequirementDecision>;
 
+// 工具提交可能同时存在局部字段错误和悬空引用。独立读取 id / 引用字段，
+// 使修补提示也能执行正常情况下会被局部类型错误短路的图级校验。
+const idOnly = z.object({ id: Identifier });
+const requirementRefs = idOnly.extend({ requirementIds: z.array(Identifier).readonly() });
+const linkFields = z.object({
+  requirements: z.array(idOnly).readonly(),
+  spaces: z.array(idOnly.extend({ adjacency: z.array(Identifier).readonly() })).readonly(),
+  site: z.object({ outdoorZones: z.array(idOnly).readonly() }).nullable(),
+  constraints: z.array(idOnly).readonly(),
+  preferences: z.array(idOnly).readonly(),
+  ambiguities: z.array(requirementRefs).readonly(),
+  conflicts: z.array(requirementRefs).readonly(),
+  missing: z.array(idOnly).readonly(),
+  capabilities: z.array(requirementRefs).readonly(),
+  decisions: z.array(requirementRefs).readonly(),
+});
+
+function validateGraphLinks(graph: z.infer<typeof linkFields>, ctx: z.RefinementCtx): void {
+  const requirementIds = new Set<string>();
+  graph.requirements.forEach((requirement, index) => {
+    if (requirementIds.has(requirement.id)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['requirements', index, 'id'],
+        message: `需求 id 重复：${requirement.id}`,
+      });
+    }
+    requirementIds.add(requirement.id);
+  });
+
+  const spaceIds = new Set<string>();
+  graph.spaces.forEach((space, index) => {
+    if (spaceIds.has(space.id)) {
+      ctx.addIssue({ code: 'custom', path: ['spaces', index, 'id'], message: `需求空间 id 重复：${space.id}` });
+    }
+    spaceIds.add(space.id);
+  });
+  graph.spaces.forEach((space, index) => {
+    space.adjacency.forEach((reference, refIndex) => {
+      if (!spaceIds.has(reference)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['spaces', index, 'adjacency', refIndex],
+          message: `需求空间 ${space.id} 引用了不存在的相邻空间 ${reference}`,
+        });
+      }
+    });
+  });
+
+  const checkRequirementReferences = (
+    refs: readonly string[],
+    path: readonly (string | number)[],
+    owner: string,
+  ): void => {
+    refs.forEach((reference, refIndex) => {
+      if (!requirementIds.has(reference)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [...path, refIndex],
+          message: `${owner} 引用了不存在的需求 ${reference}`,
+        });
+      }
+    });
+  };
+
+  const checkUnique = (ids: readonly string[], path: string, label: string): void => {
+    const seen = new Set<string>();
+    ids.forEach((id, index) => {
+      if (seen.has(id)) {
+        ctx.addIssue({ code: 'custom', path: [path, index, 'id'], message: `${label} id 重复：${id}` });
+      }
+      seen.add(id);
+    });
+  };
+
+  checkUnique(
+    graph.constraints.map((item) => item.id),
+    'constraints',
+    '约束',
+  );
+  checkUnique(
+    graph.preferences.map((item) => item.id),
+    'preferences',
+    '偏好',
+  );
+  checkUnique(
+    graph.ambiguities.map((item) => item.id),
+    'ambiguities',
+    '歧义',
+  );
+  checkUnique(
+    graph.conflicts.map((item) => item.id),
+    'conflicts',
+    '冲突',
+  );
+  checkUnique(
+    graph.missing.map((item) => item.id),
+    'missing',
+    '缺失项',
+  );
+  checkUnique(
+    graph.capabilities.map((item) => item.id),
+    'capabilities',
+    '能力项',
+  );
+  checkUnique(
+    graph.decisions.map((item) => item.id),
+    'decisions',
+    '决策',
+  );
+  checkUnique(graph.site?.outdoorZones.map((item) => item.id) ?? [], 'site.outdoorZones', '场地区域');
+
+  graph.ambiguities.forEach((ambiguity, index) => {
+    checkRequirementReferences(
+      ambiguity.requirementIds,
+      ['ambiguities', index, 'requirementIds'],
+      `歧义 ${ambiguity.id}`,
+    );
+  });
+  graph.conflicts.forEach((conflict, index) => {
+    checkRequirementReferences(conflict.requirementIds, ['conflicts', index, 'requirementIds'], `冲突 ${conflict.id}`);
+  });
+  graph.capabilities.forEach((capability, index) => {
+    checkRequirementReferences(
+      capability.requirementIds,
+      ['capabilities', index, 'requirementIds'],
+      `能力项 ${capability.id}`,
+    );
+  });
+
+  // 决策是方案层面的取舍，落点可以是需求、约束或能力项；其他集合仍只允许引用需求。
+  const decisionReferenceIds = new Set([
+    ...requirementIds,
+    ...graph.constraints.map((constraint) => constraint.id),
+    ...graph.capabilities.map((capability) => capability.id),
+  ]);
+  graph.decisions.forEach((decision, index) => {
+    decision.requirementIds.forEach((reference, refIndex) => {
+      if (!decisionReferenceIds.has(reference)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['decisions', index, 'requirementIds', refIndex],
+          message: `决策 ${decision.id} 引用了不存在的 id ${reference}（只允许 requirements / constraints / capabilities）`,
+        });
+      }
+    });
+  });
+}
+
+const linkCheck = linkFields.superRefine(validateGraphLinks);
+
+/** 只补充校验提示。最终提交仍须通过完整 RequirementGraph。 */
+export function requirementRepairError(candidate: unknown, error: z.ZodError): z.ZodError {
+  const links = linkCheck.safeParse(candidate);
+  if (links.success) return error;
+  const reported = new Set(error.issues.map((issue) => JSON.stringify(issue.path)));
+  const hidden = links.error.issues.filter(
+    (issue) => issue.code === 'custom' && !reported.has(JSON.stringify(issue.path)),
+  );
+  return hidden.length === 0 ? error : new z.ZodError([...error.issues, ...hidden]);
+}
+
 /** 需求图完整结构；数组顺序保留输入顺序，报告按原顺序输出。 */
 export const RequirementGraph = z
   .strictObject({
@@ -254,140 +446,6 @@ export const RequirementGraph = z
     capabilities: z.array(RequirementCapability).max(CAPABILITIES_MAX).readonly(),
     decisions: z.array(RequirementDecision).max(DECISIONS_MAX).readonly(),
   })
-  .superRefine((graph, ctx) => {
-    const requirementIds = new Set<string>();
-    graph.requirements.forEach((requirement, index) => {
-      if (requirementIds.has(requirement.id)) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['requirements', index, 'id'],
-          message: `需求 id 重复：${requirement.id}`,
-        });
-      }
-      requirementIds.add(requirement.id);
-    });
-
-    const spaceIds = new Set<string>();
-    graph.spaces.forEach((space, index) => {
-      if (spaceIds.has(space.id)) {
-        ctx.addIssue({ code: 'custom', path: ['spaces', index, 'id'], message: `需求空间 id 重复：${space.id}` });
-      }
-      spaceIds.add(space.id);
-    });
-    graph.spaces.forEach((space, index) => {
-      space.adjacency.forEach((reference, refIndex) => {
-        if (!spaceIds.has(reference)) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['spaces', index, 'adjacency', refIndex],
-            message: `需求空间 ${space.id} 引用了不存在的相邻空间 ${reference}`,
-          });
-        }
-      });
-    });
-
-    const checkRequirementReferences = (
-      refs: readonly string[],
-      path: readonly (string | number)[],
-      owner: string,
-    ): void => {
-      refs.forEach((reference, refIndex) => {
-        if (!requirementIds.has(reference)) {
-          ctx.addIssue({
-            code: 'custom',
-            path: [...path, refIndex],
-            message: `${owner} 引用了不存在的需求 ${reference}`,
-          });
-        }
-      });
-    };
-
-    const checkUnique = (ids: readonly string[], path: string, label: string): void => {
-      const seen = new Set<string>();
-      ids.forEach((id, index) => {
-        if (seen.has(id)) {
-          ctx.addIssue({ code: 'custom', path: [path, index, 'id'], message: `${label} id 重复：${id}` });
-        }
-        seen.add(id);
-      });
-    };
-
-    checkUnique(
-      graph.constraints.map((item) => item.id),
-      'constraints',
-      '约束',
-    );
-    checkUnique(
-      graph.preferences.map((item) => item.id),
-      'preferences',
-      '偏好',
-    );
-    checkUnique(
-      graph.ambiguities.map((item) => item.id),
-      'ambiguities',
-      '歧义',
-    );
-    checkUnique(
-      graph.conflicts.map((item) => item.id),
-      'conflicts',
-      '冲突',
-    );
-    checkUnique(
-      graph.missing.map((item) => item.id),
-      'missing',
-      '缺失项',
-    );
-    checkUnique(
-      graph.capabilities.map((item) => item.id),
-      'capabilities',
-      '能力项',
-    );
-    checkUnique(
-      graph.decisions.map((item) => item.id),
-      'decisions',
-      '决策',
-    );
-    checkUnique(graph.site?.outdoorZones.map((item) => item.id) ?? [], 'site.outdoorZones', '场地区域');
-
-    graph.ambiguities.forEach((ambiguity, index) => {
-      checkRequirementReferences(
-        ambiguity.requirementIds,
-        ['ambiguities', index, 'requirementIds'],
-        `歧义 ${ambiguity.id}`,
-      );
-    });
-    graph.conflicts.forEach((conflict, index) => {
-      checkRequirementReferences(
-        conflict.requirementIds,
-        ['conflicts', index, 'requirementIds'],
-        `冲突 ${conflict.id}`,
-      );
-    });
-    graph.capabilities.forEach((capability, index) => {
-      checkRequirementReferences(
-        capability.requirementIds,
-        ['capabilities', index, 'requirementIds'],
-        `能力项 ${capability.id}`,
-      );
-    });
-
-    // 决策是方案层面的取舍，落点可以是需求、约束或能力项；其他集合仍只允许引用需求。
-    const decisionReferenceIds = new Set([
-      ...requirementIds,
-      ...graph.constraints.map((constraint) => constraint.id),
-      ...graph.capabilities.map((capability) => capability.id),
-    ]);
-    graph.decisions.forEach((decision, index) => {
-      decision.requirementIds.forEach((reference, refIndex) => {
-        if (!decisionReferenceIds.has(reference)) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['decisions', index, 'requirementIds', refIndex],
-            message: `决策 ${decision.id} 引用了不存在的 id ${reference}（只允许 requirements / constraints / capabilities）`,
-          });
-        }
-      });
-    });
-  })
+  .superRefine(validateGraphLinks)
   .readonly();
 export type RequirementGraph = z.infer<typeof RequirementGraph>;

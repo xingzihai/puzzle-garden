@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- runner 剧本按 §10 逐场景回归；窗口先于首稿的用例与现有共享辅助同文件。 */
+/* runner 剧本按 §10 逐场景回归；窗口先于首稿的用例与现有共享辅助同文件。 */
 /**
  * runner 的剧本测试（AGENT-SPEC §10，除需要真沙箱 / 真 Chrome 的 success 与 replay）。
  *
@@ -19,19 +19,24 @@ import { writeArchive } from '@pg/core/archive';
 import { hashGrid } from '@pg/core/hash';
 import { API_VERSION, createWorld, rect } from '@pg/geometry';
 import { createClient } from '@pg/llm/client';
+import type { ChatClient } from '@pg/llm/client';
 import { createScriptedFetch, createVirtualTime, ScriptSchema } from '@pg/llm/mock';
 import type { Script } from '@pg/llm/mock';
+import { PRICING } from '@pg/llm/pricing';
 import type { ChatRequest } from '@pg/llm/schema';
 import type { RenderRequest, RenderResult } from '@pg/render/render';
 import type { PrecheckResult } from '@pg/sandbox/precheck';
 import type { RunResult } from '@pg/sandbox/run';
 import { deriveTrace } from '@pg/store/derive';
-import type { Event, RunLimits } from '@pg/store/events';
+import type { Event, EventBody, EventType, RunLimits } from '@pg/store/events';
 import { createRunDir, openRunDir } from '@pg/store/run-dir';
+import type { RunWriter } from '@pg/store/run-dir';
 
+import { windowToolsFor } from './facts.ts';
 import type { PromptVariant } from './prompt/system.ts';
 import { runRun } from './runner.ts';
-import type { RunOutcome, RunnerDeps } from './runner.ts';
+import type { ExternalVersions, RunnerDeps, RunnerInput, RunOutcome } from './runner.ts';
+import type { RunnerTarget, TargetSession } from './target.ts';
 
 const registry = loadRegistry();
 const FALLBACK_ASSETS = {
@@ -103,15 +108,15 @@ function fakeRun(code: string): RunResult {
     wallMs: 9,
   };
 }
-function fakeRender(requests: RenderRequest[]): RunnerDeps['render'] {
+function fakeRender(requests: RenderRequest[], png: Uint8Array = PNG): RunnerDeps['render'] {
   return (_archive, request) => {
     requests.push(request);
     const result: RenderResult = {
       kind: 'ok',
       images: request.views.map((view) => ({
         view,
-        png: PNG,
-        sha256: createHash('sha256').update(PNG).digest('hex'),
+        png,
+        sha256: createHash('sha256').update(png).digest('hex'),
         // prettier-ignore
         camera: { position: [0, 0, 0], target: [0, 0, 0], up: [0, 1, 0], left: -1, right: 1, top: 1, bottom: -1, near: 0.1, far: 9 },
         pixelsPerCell: 11,
@@ -127,6 +132,34 @@ function fakeRender(requests: RenderRequest[]): RunnerDeps['render'] {
     return Promise.resolve(result);
   };
 }
+/** 按视角返回不同 PNG 的假渲染（不记录 renders；用于图片淘汰/预算测试）。 */
+function renderViews(pngFor: (view: RenderRequest['views'][number]) => Uint8Array): RunnerDeps['render'] {
+  return (_archive, request) => {
+    const result: RenderResult = {
+      kind: 'ok',
+      images: request.views.map((view) => {
+        const png = pngFor(view);
+        return {
+          view,
+          png,
+          sha256: createHash('sha256').update(png).digest('hex'),
+          // prettier-ignore
+          camera: { position: [0, 0, 0], target: [0, 0, 0], up: [0, 1, 0], left: -1, right: 1, top: 1, bottom: -1, near: 0.1, far: 9 },
+          pixelsPerCell: 11,
+          bbox: [0, 0, 10, 10],
+          frameFill: 0.5,
+        };
+      }),
+      // prettier-ignore
+      scene: { cells: 1, faces: 6, belowGround: 0, skipped: 0, fallbackColor: [], simplified: {}, blockedRequests: 0, officialCells: 0, assets: FALLBACK_ASSETS },
+      // prettier-ignore
+      version: { protocol: 1, chrome: 'c', puppeteer: 'p', three: 't', flags: [], webglRenderer: 'w', cpuModel: 'cpu', assets: FALLBACK_ASSETS },
+      wallMs: 3,
+    };
+    return Promise.resolve(result);
+  };
+}
+
 function loadScript(name: string): Script {
   return ScriptSchema.parse(JSON.parse(readFileSync(join(SCRIPTS, `${name}.json`), 'utf8')) as unknown);
 }
@@ -149,14 +182,22 @@ interface RunOptions {
   readonly script?: Script;
   /** 把虚拟时间的 sleep 交给 runner：墙钟到点取消请求。 */
   readonly wallTimer?: boolean;
+  /** 自定义 fetch（覆盖默认剧本 fetch，用于 HTTP 200 流内错误等剧本不表达的路径）。 */
+  readonly fetch?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly runCode?: RunnerDeps['check']['runCode'];
+  readonly gates?: RunnerDeps['check']['gates'];
+  /** 假渲染用的 PNG 字节；缺省 PNG 常量。 */
+  readonly png?: Uint8Array;
+  /** 自定义假渲染（覆盖默认 fakeRender，用于按视角给不同图片）。 */
+  readonly render?: RunnerDeps['render'];
   /** system 提示变体（决策 #84），缺省 base。 */
   readonly variant?: PromptVariant;
   /** 种子稿：当前稿从这段代码开始（分段实验第 2 段）。 */
   readonly initialDraft?: { readonly code: string };
   /** 两层实验第 2 层：上一阶段的设计文档与渲染图（作为第三条 user 消息）。 */
   readonly initialDesign?: string;
+  readonly designAuthority?: 'fixed' | 'free';
   readonly initialImages?: readonly { readonly name: string; readonly png: Uint8Array }[];
 }
 
@@ -165,7 +206,7 @@ async function runScript(name: string, limits: RunLimits = DEFAULT_LIMITS, optio
   const vt = createVirtualTime();
   const client = createClient({
     config: { baseUrl: 'https://mock.invalid', apiKey: 'test-key', timeoutMs: 600_000 },
-    fetch: createScriptedFetch(script, 11),
+    fetch: options.fetch ?? createScriptedFetch(script, 11),
     sleep: vt.sleep,
     clock: vt.clock,
   });
@@ -180,6 +221,7 @@ async function runScript(name: string, limits: RunLimits = DEFAULT_LIMITS, optio
       mode: 'script',
       variant: options.variant ?? 'base',
       ...(options.initialDraft === undefined ? {} : { initialDraft: options.initialDraft }),
+      ...(options.designAuthority === undefined ? {} : { designAuthority: options.designAuthority }),
       ...(options.initialDesign === undefined ? {} : { initialDesign: options.initialDesign }),
       ...(options.initialImages === undefined ? {} : { initialImages: options.initialImages }),
       script: { name: script.name, sha256: 'a'.repeat(64) },
@@ -190,9 +232,10 @@ async function runScript(name: string, limits: RunLimits = DEFAULT_LIMITS, optio
       check: {
         prechecker: { check: (code) => Promise.resolve(fakePrecheck(code)) },
         runCode: options.runCode ?? ((input) => Promise.resolve(fakeRun(input.code))),
+        ...(options.gates === undefined ? {} : { gates: options.gates }),
         registry,
       },
-      render: fakeRender(renders),
+      render: options.render ?? fakeRender(renders, options.png),
       store,
       clock: vt.clock,
       ...(options.wallTimer === true ? { sleep: vt.sleep } : {}),
@@ -283,6 +326,42 @@ function assertDelivered(ran: Ran, codeVersion: number): void {
 }
 
 describe('runner 剧本（AGENT-SPEC §10）', () => {
+  it('Studio 将推理留给已展示的画面，空回复后回到快速调用，保持请求可复核', async () => {
+    const script = inline('studio-review', [
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'write_design', arguments: { content: '自主设计' } }],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'write_code', arguments: { code: 'const x = 0;' } },
+            { name: 'check_code', arguments: {} },
+          ],
+        },
+      },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'view_building', arguments: {} }] } },
+      { reply: { kind: 'message', content: '查看画面' } },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '已复核' } }] } },
+    ]);
+    const ran = await runScript('studio-review', DEFAULT_LIMITS, { script, variant: 'studio' });
+    assertRecord(ran);
+    assertDelivered(ran, 1);
+    assert.deepEqual(
+      [1, 2, 3, 4, 5].map((n) => ran.request(n).thinking?.type),
+      ['disabled', 'disabled', 'disabled', 'enabled', 'disabled'],
+    );
+    const facts = ran.of('facts').map((e) => ran.blobText(e.body.text.sha256));
+    assert.match(facts[0] ?? '', /write_code/);
+    assert.match(facts[1] ?? '', /两个对角全景/u);
+    assert.match(facts[2] ?? '', /已返回双视角全景/u);
+  });
+
   it('variant：缺省 base，craft 记进 run.start.versions 且 system 含范例（决策 #84）', async () => {
     const inline = (name: string): Script => ({ ...loadScript('no-tool'), name });
     const base = await runScript('variant-base', undefined, { script: inline('variant-base') });
@@ -303,6 +382,50 @@ describe('runner 剧本（AGENT-SPEC §10）', () => {
     const craftSys = craft.of('prompt.system')[0];
     assert.ok(craftSys !== undefined);
     assert.ok(craft.blobText(craftSys.body.system.sha256).includes('## 范例代码'));
+  });
+
+  it('固定方案在施工期可直接读，拒绝改写且提交保留原文', async () => {
+    const initialDesign = '# 原建筑方案';
+    const script = inline('immutable-design', [
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'read_design', arguments: {} },
+            { name: 'write_design', arguments: { content: '# 篡改' } },
+            { name: 'read_design', arguments: {} },
+          ],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'write_code', arguments: { code: 'export default function build(w: World): void {}\n' } },
+            { name: 'check_code', arguments: {} },
+          ],
+        },
+      },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '完成' } }] } },
+    ]);
+    const ran = await runScript('immutable-design', DEFAULT_LIMITS, {
+      script,
+      initialDesign,
+      designAuthority: 'fixed',
+    });
+    assert.equal(
+      ran.request(1).tools.some((tool) => tool.function.name === 'write_design'),
+      false,
+    );
+    const results = ran.of('tool.result').map((e) => e.body);
+    assert.deepEqual(
+      results.filter((r) => r.name === 'read_design').map((r) => ran.blobText(r.text.sha256)),
+      [initialDesign, initialDesign],
+    );
+    assert.equal(results.find((r) => r.name === 'write_design')?.status, 'rejected');
+    assert.equal(readFileSync(join(ran.reader.dir, 'delivery', 'design.md'), 'utf8'), initialDesign);
   });
 
   it('两层第 2 层：initialDesign + 两张 initialImages 进第 3 条消息；图片计入 imageBytes / images', async () => {
@@ -412,6 +535,56 @@ describe('runner 剧本（AGENT-SPEC §10）', () => {
     assert.equal(stopOf(ran), 'no-tool');
   });
 
+  it('初始参考图短名 "south" 不参与立面淘汰：多次看南立面后仍保留且计入图片预算', async () => {
+    const initialPng = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9, 9]);
+    const initialB64 = Buffer.from(initialPng).toString('base64');
+    const script = inline('retain-initial-ref', [
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'check_code', arguments: {} }] } },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'view_building', arguments: { views: ['south'] } }],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'view_building', arguments: { views: ['south'] } }],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'view_building', arguments: { views: ['south'] } }],
+        },
+      },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '完成' } }] } },
+    ]);
+    const ran = await runScript('retain-initial-ref', DEFAULT_LIMITS, {
+      script,
+      initialDraft: { code: 'export default function build(w: World): void {}\n' },
+      initialImages: [{ name: 'south', png: initialPng }],
+      render: renderViews((view) => Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 1, view.length])),
+    });
+    assertRecord(ran);
+    const request5 = ran.request(5);
+    const urls: string[] = [];
+    for (const message of request5.messages) {
+      if (message.role !== 'user' || typeof message.content === 'string') continue;
+      for (const part of message.content) {
+        if (part.type === 'image_url') urls.push(part.image_url.url);
+      }
+    }
+    assert.equal(urls.length, 3, '初始参考图 + 最近 2 张南立面迭代图');
+    assert.ok(urls.includes(`data:image/png;base64,${initialB64}`), '初始参考图不应被立面淘汰裁掉');
+    assert.equal(ran.of('llm.request')[4]?.body.images, 3);
+    assert.equal(stopOf(ran), null);
+    assert.equal(ran.of('delivery').length, 1);
+  });
+
   it('precheck-fix：第 2 次请求的 tool 消息含 TS2820 与 stone_bricks；交付', async () => {
     const ran = await runScript('precheck-fix');
     assertRecord(ran);
@@ -489,22 +662,145 @@ describe('runner 剧本（AGENT-SPEC §10）', () => {
     assert.equal(ran.of('delivery').length, 0);
   });
 
-  it('window：第 5 轮请求的事实行含"进入提交窗口"；窗口内 edit_code 可用、view_building 被拒；第 6 轮后 max-turns', async () => {
+  it('成功执行但骨架门槛未过时，下一次请求保留阻断原因，提交仍拒绝', async () => {
+    const script = inline('gate-feedback', [
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'check_code', arguments: {} }] } },
+      {
+        expect: { lastUserIncludes: ['骨架门槛未过 1 项', '结构跨度：x 9 不在 15–20'] },
+        reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '完成' } }] },
+      },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'read_code', arguments: {} }] } },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'check_code', arguments: {} }] } },
+    ]);
+    const ran = await runScript(
+      'gate-feedback',
+      { ...DEFAULT_LIMITS, maxTurns: 4, submitWindow: 1 },
+      {
+        script,
+        initialDraft: { code: 'export default function build(w: World): void {}\n' },
+        gates: { structureSpans: { x: [15, 20], z: [8, 10] } },
+      },
+    );
+    assertRecord(ran);
+    assert.equal(stopOf(ran), 'max-turns');
+    assert.equal(ran.of('submit')[0]?.body.accepted, false);
+    assert.equal(ran.of('delivery').length, 0);
+    for (const e of ran.of('facts')) {
+      const text = ran.blobText(e.body.text.sha256);
+      assert.match(text, /骨架门槛未过 1 项/);
+      assert.doesNotMatch(text, /看图提醒|考虑提交/);
+    }
+  });
+
+  it('事实行看图软提醒：检查成功但当前版本未看图时提示；看完同版后消失', async () => {
+    const script = inline('view-freshness', [
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'write_code', arguments: { code: 'export default function build(w: World): void {}\n' } },
+            { name: 'check_code', arguments: {} },
+          ],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'view_building', arguments: { views: ['iso-se'] } }],
+        },
+      },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '完成' } }] } },
+    ]);
+    const ran = await runScript('view-freshness', DEFAULT_LIMITS, { script });
+    assertRecord(ran);
+    const facts = ran.of('facts').map((event) => ran.blobText(event.body.text.sha256));
+    assert.equal(facts.length, 2);
+    assert.match(
+      facts[0] ?? '',
+      /看图提醒：当前稿第 v1 版尚未看过图（还没有看图）；提交前建议先 view_building 核对当前版本。/,
+    );
+    assert.ok(!facts[1]?.includes('看图提醒'));
+    assert.ok(ran.of('delivery').length === 1);
+  });
+
+  it('进度软提示：连续多轮无新版本可测改善后进入事实行，不阻止后续工具或提交', async () => {
+    const steps: Script['steps'] = [
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'write_code', arguments: { code: 'const x = 0;\n' } },
+            { name: 'check_code', arguments: {} },
+          ],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'edit_code', arguments: { edits: [{ find: '0', replace: '1' }] } }],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'edit_code', arguments: { edits: [{ find: '1', replace: '2' }] } }],
+        },
+      },
+    ];
+    for (let i = 0; i < 8; i += 1) {
+      // 交替参数避免连续同名同参数同结果触发 stuck 护栏（这里验证的是进度软提示）。
+      steps.push({
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'read_code', arguments: i % 2 === 0 ? { from: 1, to: 1 } : { from: 1, to: 2 } }],
+        },
+      });
+    }
+    steps.push({
+      reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '完成' } }] },
+    });
+    const script = inline('progress-soft', steps);
+    const ran = await runScript('progress-soft', DEFAULT_LIMITS, { script });
+    assertRecord(ran);
+    assert.equal(stopOf(ran), null);
+    const facts = ran.of('facts').map((event) => ran.blobText(event.body.text.sha256));
+    assert.ok(!facts[2]?.includes('进度提示'), '第 3 轮尚未达到停滞阈值');
+    assert.match(facts.at(-1) ?? '', /进度提示：已 10 轮无可测改善（上次第 1 轮 v1，2 次新版本检查未改善）/);
+    assert.match(facts.at(-1) ?? '', /当前 v3 悬空 0、夹层 \d+、体素 \d+；运行期最好悬空 0/);
+    assert.match(facts.at(-1) ?? '', /建议聚焦最高杠杆修复，或核对当前版本后考虑提交/);
+    assert.ok(ran.of('delivery').length === 1);
+  });
+
+  it('window：提交窗口仍可 edit_code / view_building / check_code；只停用 massing；第 6 轮后 max-turns', async () => {
     const ran = await runScript('window', { ...DEFAULT_LIMITS, maxTurns: 6, submitWindow: 2 });
     assertRecord(ran);
     assert.equal(stopOf(ran), 'max-turns');
     const lastUser = ran.request(5).messages.at(-1);
     assert.ok(lastUser?.role === 'user' && typeof lastUser.content === 'string');
-    assert.match(lastUser.content, /进入提交窗口：剩余 2 轮，只能使用 read_code、edit_code、check_code、submit。/);
+    assert.ok(
+      lastUser.content.includes(`进入提交窗口：剩余 2 轮，只能使用 ${windowToolsFor(false).join('、')}。`),
+      lastUser.content.slice(-200),
+    );
     assert.ok(!JSON.stringify(ran.request(4).messages.at(-1)).includes('提交窗口'));
     const turn5 = ran.of('tool.result').filter((e) => e.turn === 5);
     assert.deepEqual(
       turn5.map((e) => [e.body.name, e.body.status]),
       [
         ['edit_code', 'ok'],
-        ['view_building', 'window-blocked'],
+        ['view_building', 'ok'],
         ['check_code', 'ok'],
       ],
+    );
+    assert.equal(
+      ran.of('check.result').filter((e) => e.turn === 5).length,
+      2,
+      'edit_code 自动检查后同轮 check_code 复用结果但照常写 check.result 事件',
     );
     assert.equal(ran.of('turn.start').length, 7);
     assert.equal(ran.of('llm.request').length, 6);
@@ -597,6 +893,24 @@ describe('runner 剧本（AGENT-SPEC §10）', () => {
     assertDelivered(ran, 2);
   });
 
+  it('种子稿为空串/纯空白时不写 seed code.version，与目标 v0 保持一致', async () => {
+    for (const code of ['', ' \n\t']) {
+      const script = inline(`empty-seed-${String(code.length)}`, [
+        { reply: { kind: 'message', content: '好' } },
+        { reply: { kind: 'message', content: '好' } },
+        { reply: { kind: 'message', content: '好' } },
+      ]);
+      const ran = await runScript(`empty-seed-${String(code.length)}`, DEFAULT_LIMITS, {
+        script,
+        initialDraft: { code },
+      });
+      assert.equal(ran.of('code.version').length, 0);
+      const facts = ran.of('facts')[0];
+      assert.ok(facts !== undefined);
+      assert.match(ran.blobText(facts.body.text.sha256), /当前稿：还没有代码/);
+    }
+  });
+
   it('fc7468 回归：费用窗口在首稿前进入，请求 3 明示 v0 例外，write_code 不被拒，交付 v2', async () => {
     // 第 2 轮的断流按预留全额记，重试成功后触发费用窗口（fc7468 的失败路径）。
     const ran = await runScript('window-v0', { ...DEFAULT_LIMITS, maxCostCny: 1.0 });
@@ -685,6 +999,99 @@ describe('runner 剧本（AGENT-SPEC §10）', () => {
     assert.equal(lastUser.content.filter((p) => p.type === 'image_url').length, 2);
     assert.equal(ran.of('versions.render').length, 1);
     assertDelivered(ran, 1);
+  });
+
+  it('图片预算按实际保留量：多次缓存命中看图不累计触发 image-budget，请求体始终 2 张', async () => {
+    const bigPng = new Uint8Array(1_500_000);
+    const base64Len = Buffer.from(bigPng).toString('base64').length;
+    const script = inline('image-budget-cache-hit', [
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'check_code', arguments: {} }] } },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        reply: {
+          kind: 'message' as const,
+          content: null,
+          toolCalls: [{ name: 'view_building', arguments: i % 2 === 0 ? {} : { views: ['iso-nw', 'iso-se'] } }],
+        },
+      })),
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '完成' } }] } },
+    ]);
+    const ran = await runScript('image-budget-cache-hit', DEFAULT_LIMITS, {
+      script,
+      initialDraft: { code: 'export default function build(w: World): void {}\n' },
+      png: bigPng,
+    });
+    assertRecord(ran);
+    assertDelivered(ran, 1);
+    assert.equal(ran.renders.length, 3, '10 次看图只按两个视角顺序各渲染 1 次（另 1 次是交付图）');
+    const requests = ran.of('llm.request');
+    assert.equal(requests.length, 12);
+    for (const request of requests.slice(2)) {
+      assert.equal(request.body.images, 2);
+      assert.equal(request.body.imageBytes, base64Len * 2);
+    }
+    assert.deepEqual(
+      toolResults(ran)
+        .filter((r) => r.name === 'view_building')
+        .map((r) => r.status),
+      Array.from({ length: 10 }, () => 'ok'),
+    );
+    const end = ran.of('run.end')[0];
+    assert.equal(end?.body.totals.images, 2);
+    assert.equal(end.body.totals.imageBytes, base64Len * 2);
+  });
+
+  it('图片预算随旧图淘汰扣减：iso-se + iso-nw 覆盖后只计当前保留的 A+B', async () => {
+    const pngA = new Uint8Array(100).fill(1);
+    const pngB = new Uint8Array(200).fill(2);
+    const aLen = Buffer.from(pngA).toString('base64').length;
+    const bLen = Buffer.from(pngB).toString('base64').length;
+    const script = inline('image-evict', [
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'check_code', arguments: {} }] } },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'view_building', arguments: { views: ['iso-se'] } }],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'view_building', arguments: { views: ['iso-nw'] } }],
+        },
+      },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [{ name: 'view_building', arguments: { views: ['iso-se', 'iso-nw'] } }],
+        },
+      },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '完成' } }] } },
+    ]);
+    const ran = await runScript('image-evict', DEFAULT_LIMITS, {
+      script,
+      initialDraft: { code: 'export default function build(w: World): void {}\n' },
+      render: renderViews((view) => (view === 'iso-se' ? pngA : pngB)),
+    });
+    assertRecord(ran);
+    assert.equal(stopOf(ran), null);
+    assert.equal(ran.of('llm.request').length, 5);
+    assert.deepEqual(
+      ran.of('llm.request').map((e) => [e.body.images, e.body.imageBytes]),
+      [
+        [0, 0],
+        [0, 0],
+        [1, aLen],
+        [2, aLen + bLen],
+        [2, aLen + bLen],
+      ],
+    );
+    const end = ran.of('run.end')[0];
+    assert.equal(end?.body.totals.images, 2);
+    assert.equal(end.body.totals.imageBytes, aLen + bLen);
+    assert.equal(ran.of('delivery').length, 1);
   });
 
   it('degenerate：请求被取消；追加截断 assistant（无 tool_calls）与带提醒的事实行；连续第 2 次 degenerate-loop', async () => {
@@ -811,6 +1218,53 @@ describe('runner 边角路径', () => {
     }
   });
 
+  for (const status of [429, 503] as const) {
+    it(`花费：HTTP 200 流内 ${String(status)} 重试按实际 reserve 计入护栏，紧预算不超限`, async () => {
+      const script = inline(`stream-http-${String(status)}`, [{ reply: { kind: 'message', content: '好' } }]);
+      const scriptedFetch = createScriptedFetch(script, 11);
+      let calls = 0;
+      const rawErrorFetch: typeof fetch = (input, init) => {
+        calls += 1;
+        if (calls > 1) return scriptedFetch(input, init);
+        const bytes = new TextEncoder().encode(
+          `data: ${JSON.stringify({ error: { message: '上游流内限流或故障', status } })}\n\n`,
+        );
+        return Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(bytes);
+                controller.close();
+              },
+            }),
+            { status: 200 },
+          ),
+        );
+      };
+      const ran = await runScript(
+        `stream-http-${String(status)}`,
+        { ...DEFAULT_LIMITS, maxCostCny: 0.1 },
+        { script, worldDts: SHORT_DTS, fetch: rawErrorFetch },
+      );
+      assertRecord(ran);
+      assert.equal(stopOf(ran), 'cost-budget');
+      assert.equal(ran.of('llm.request').length, 1);
+      assert.deepEqual(
+        ran.of('llm.attempt').map((a) => [a.body.outcome, a.body.charge, a.body.failure?.code]),
+        [['stopped-by-guard', 'reserve', status === 429 ? 'http_429' : 'http_5xx']],
+      );
+      const request1 = ran.of('llm.request')[0];
+      assert.ok(request1 !== undefined);
+      assert.equal(ran.of('llm.attempt')[0]?.body.settledCny, request1.body.reserve.cny);
+      assert.ok(ran.outcome.costCny !== null && ran.outcome.costCny <= 0.1 + 1e-12);
+      const costGuard = ran.of('guard').find((g) => g.body.name === 'cost' && g.body.action === 'stop');
+      assert.ok(costGuard !== undefined);
+      assert.equal(costGuard.turn, 1);
+      assert.equal(costGuard.body.value, 0);
+      assert.equal(costGuard.body.limit, 2_000);
+    });
+  }
+
   it('外部取消（Ctrl-C）→ stop cancelled', async () => {
     const controller = new AbortController();
     controller.abort();
@@ -845,6 +1299,52 @@ describe('runner 边角路径', () => {
     );
   });
 
+  it('同错重复反馈（R3）：不同参数同类错误连续 2 次提醒、6 次 stop stuck', async () => {
+    const miss = (find: string) => ({
+      reply: {
+        kind: 'message' as const,
+        content: null,
+        toolCalls: [
+          {
+            name: 'edit_code',
+            arguments: { edits: [{ find, replace: 'export default function build(w: World): void {}' }] },
+          },
+        ],
+      },
+    });
+    const script = inline('same-error', [
+      miss('missing-a'),
+      miss('missing-b'),
+      { ...miss('missing-c'), expect: { lastUserIncludes: ['连续 2 次同类错误'] } },
+      miss('missing-d'),
+      miss('missing-e'),
+      miss('missing-f'),
+    ]);
+    const ran = await runScript('same-error', DEFAULT_LIMITS, { script });
+    assertRecord(ran);
+    assert.equal(stopOf(ran), 'stuck');
+    assert.deepEqual(
+      ran.of('guard').map((g) => [g.body.name, g.body.action, g.body.value, g.body.limit]),
+      [
+        ['stuck', 'warn', 2, 6],
+        ['stuck', 'warn', 3, 6],
+        ['stuck', 'warn', 4, 6],
+        ['stuck', 'warn', 5, 6],
+        ['stuck', 'stop', 6, 6],
+      ],
+    );
+    const facts = ran.of('facts');
+    const warningFacts = facts.filter((event) => ran.blobText(event.body.text.sha256).includes('连续 2 次同类错误'));
+    assert.equal(warningFacts.length, 1);
+    assert.match(ran.blobText(warningFacts[0]?.body.text.sha256 ?? ''), /先读错误与相关代码\/调整策略/);
+    // run.start 现在也持久化 replayInputs（variant / model）。
+    const start = ran.of('run.start')[0];
+    assert.ok(start !== undefined);
+    assert.ok(start.body.replayInputs !== undefined);
+    assert.equal(start.body.replayInputs.variant, 'base');
+    assert.equal(start.body.replayInputs.model, 'deepseek-flash');
+  });
+
   it('宿主缺陷（没有 bwrap）→ stop sandbox-unsupported', async () => {
     const script = inline('unsupported', [
       { reply: { kind: 'message', content: null, toolCalls: [WRITE, { name: 'check_code', arguments: {} }] } },
@@ -857,19 +1357,42 @@ describe('runner 边角路径', () => {
     assert.equal(stopOf(ran), 'sandbox-unsupported');
   });
 
-  it('不可预期的异常：照样写 run.end internal-error 与 trace，再抛出', async () => {
+  it('不可预期的异常：写 run.end internal-error 与 trace、补齐工具配对，再抛出', async () => {
     const script = inline('throws', [
-      { reply: { kind: 'message', content: null, toolCalls: [WRITE, { name: 'check_code', arguments: {} }] } },
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [WRITE, { name: 'check_code', arguments: {} }, { name: 'read_code', arguments: {} }],
+        },
+      },
     ]);
     await assert.rejects(
       runScript('throws', DEFAULT_LIMITS, { script, runCode: () => Promise.reject(new Error('意外')) }),
       /意外/,
     );
-    const events = openRunDir(join(ROOT, 'run-throws')).events();
+    const reader = openRunDir(join(ROOT, 'run-throws'));
+    const events = reader.events();
     const end = events.at(-1);
     assert.ok(end?.type === 'run.end');
     assert.equal(end.body.stopReason, 'internal-error');
     assert.ok(existsSync(join(ROOT, 'run-throws', 'trace.json')));
+    const calls = events.filter((event) => event.type === 'tool.call');
+    const results = events.filter((event) => event.type === 'tool.result');
+    assert.deepEqual(
+      results.map((event) => [event.body.callId, event.body.status]),
+      calls.map((event, index) => [event.body.callId, index === 0 ? 'ok' : index === 1 ? 'internal-error' : 'stopped']),
+    );
+    const failing = results[1];
+    assert.ok(failing !== undefined);
+    const text = new TextDecoder().decode(reader.blob(failing.body.text.sha256));
+    assert.match(text, /工具执行异常（internal-error）：意外/);
+    const skipped = results[2];
+    assert.ok(skipped !== undefined);
+    assert.match(
+      new TextDecoder().decode(reader.blob(skipped.body.text.sha256)),
+      /本轮已停止（internal-error），未执行/,
+    );
   });
 
   it('limit = 0 关闭花费护栏：照常请求与结算', async () => {
@@ -907,5 +1430,348 @@ describe('runner 边角路径', () => {
     assert.equal(deriveTrace(ran.events).totals.costCny, null);
     assert.equal(deriveTrace(ran.events.filter((e) => e.type !== 'run.end')).totals.costCny, null);
     await assert.rejects(runScript('sol-invalid', DEFAULT_LIMITS, { script, model: 'gpt-6.1-sol' }), /关闭金额限制/);
+  });
+});
+
+describe('runner 重试快照与生命周期兜底', () => {
+  it('重试时按发送前快照计算预留与护栏指标：新增工具结果与图片不丢失', async () => {
+    const script = inline('retry-snapshot', [
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'write_code', arguments: { code: 'export default function build(w: World): void {}\n' } },
+            { name: 'check_code', arguments: {} },
+            { name: 'view_building', arguments: {} },
+          ],
+        },
+      },
+      { reply: { kind: 'drop', afterBytes: 30 } },
+      { reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit', arguments: { note: '完成' } }] } },
+    ]);
+    const calibration = await runScript('retry-snapshot-cal', DEFAULT_LIMITS, { script });
+    const firstAttempt = calibration.of('llm.attempt').find((a) => a.turn === 1 && a.body.outcome === 'ok');
+    assert.ok(firstAttempt !== undefined);
+    const settledCny = firstAttempt.body.settledCny;
+    assert.ok(settledCny !== null);
+    const secondRequest = calibration.of('llm.request').at(1);
+    assert.ok(secondRequest !== undefined);
+    const inputUpper = secondRequest.body.reserve.inputUpper;
+    assert.ok(inputUpper !== null);
+    assert.equal(secondRequest.body.images, 2);
+
+    const OCTA = 1e8;
+    const missWeight = PRICING.peak.cacheMiss * 100;
+    const outputWeight = PRICING.peak.output * 100;
+    const limitOcta =
+      Math.round(settledCny * OCTA) + 2 * inputUpper * missWeight + 40_000 * outputWeight + 1_500 * outputWeight;
+    const limitCny = (limitOcta + 0.25) / OCTA;
+    const ran = await runScript('retry-snapshot-limit', { ...DEFAULT_LIMITS, maxCostCny: limitCny }, { script });
+    assertRecord(ran);
+    assert.equal(stopOf(ran), 'cost-budget');
+    const requests = ran.of('llm.request');
+    assert.equal(requests.length, 2);
+    const limitedRequest = requests.at(1);
+    assert.ok(limitedRequest !== undefined);
+    assert.equal(limitedRequest.body.reserve.inputUpper, inputUpper);
+    assert.equal(limitedRequest.body.reserve.maxTokens, 40_000);
+    assert.equal(limitedRequest.body.images, 2);
+    const costGuard = ran.of('guard').find((g) => g.body.name === 'cost' && g.body.action === 'stop');
+    assert.ok(costGuard !== undefined);
+    assert.equal(costGuard.turn, 2);
+    // 预留本身因 maxTokens < 2000 返回 stop，cost 护栏按既有语义记 plannedMaxTokens=0。
+    assert.equal(costGuard.body.value, 0);
+    assert.equal(costGuard.body.limit, 2_000);
+    const turn2Attempts = ran
+      .of('llm.attempt')
+      .filter((a) => a.turn === 2)
+      .map((a) => [a.body.outcome, a.body.charge]);
+    assert.deepEqual(turn2Attempts, [['stopped-by-guard', 'reserve']]);
+    assert.equal(ran.of('llm.attempt').find((a) => a.turn === 2)?.body.settledCny, limitedRequest.body.reserve.cny);
+  });
+
+  const LIFECYCLE_VERSIONS: ExternalVersions = {
+    git: { commit: 'test', dirty: false, diff: null },
+    node: '24',
+    precheck: 'p',
+    sandbox: 's',
+    target: 'modeling',
+    modelingApi: 2,
+    modelingDts: 'd',
+    modelFormat: 2,
+  };
+  const unusedClient: ChatClient = {
+    complete: () => Promise.reject(new Error('client 不应被调用')),
+  };
+  const lifecycleSession = (): TargetSession => ({
+    runTools: () =>
+      Promise.resolve({
+        toolMessages: [],
+        images: [],
+        summaries: [],
+        measures: null,
+        stop: null,
+        submitted: false,
+      }),
+    formatFacts: () => '事实',
+    deliver: () => Promise.reject(new Error('不应交付')),
+    finish: () => ({}),
+  });
+  const lifecycleTarget = (over: Partial<RunnerTarget> = {}): RunnerTarget => ({
+    kind: 'modeling',
+    factsFormat: 1,
+    tools: [],
+    system: () => 'system',
+    create: () => lifecycleSession(),
+    ...over,
+  });
+  const lifecycleInput = {
+    task: { raw: '任务', fed: '任务', source: null },
+    seed: 1,
+    limits: { maxTurns: 4, maxCostCny: 3.5, wallMs: 60_000, submitWindow: 1 },
+    mode: 'script' as const,
+    variant: 'base' as const,
+    config: null,
+  };
+
+  function trackedStore(inner: RunWriter, failOn?: EventType): RunWriter & { readonly closedCount: number } {
+    let closed = 0;
+    const wrapped: RunWriter & { readonly closedCount: number } = {
+      dir: inner.dir,
+      runId: inner.runId,
+      get closedCount() {
+        return closed;
+      },
+      append<T extends EventType>(type: T, turn: number | null, body: EventBody<T>): number {
+        if (type === failOn) throw new Error(`append ${type} 失败`);
+        return inner.append(type, turn, body);
+      },
+      putBlob(bytes: Uint8Array) {
+        return inner.putBlob(bytes);
+      },
+      writeDelivery(files: Parameters<RunWriter['writeDelivery']>[0]) {
+        inner.writeDelivery(files);
+      },
+      close() {
+        closed += 1;
+        inner.close();
+      },
+    };
+    return wrapped;
+  }
+
+  async function exerciseLifecycle(
+    label: string,
+    options: {
+      readonly target: RunnerTarget;
+      readonly versions?: ExternalVersions;
+      readonly failOn?: EventType;
+      readonly overrides?: Partial<RunnerInput>;
+      /** run.start 是否已成功写入（决定是否允许/需要 run.end 与 trace）。 */
+      readonly started: boolean;
+      readonly error: RegExp;
+    },
+  ): Promise<void> {
+    const store = trackedStore(createRunDir(ROOT, `life-${label}`), options.failOn);
+    await assert.rejects(
+      runRun(
+        { ...lifecycleInput, ...options.overrides },
+        {
+          target: options.target,
+          client: unusedClient,
+          store,
+          clock: () => 0,
+          countTokens: (text) => text.length,
+          versions: options.versions ?? LIFECYCLE_VERSIONS,
+        },
+      ),
+      options.error,
+    );
+    assert.equal(store.closedCount, 1, '失败也必须关闭 store');
+    let events: readonly Event[];
+    try {
+      events = openRunDir(store.dir).events();
+    } catch {
+      events = [];
+    }
+    if (!options.started) {
+      assert.equal(
+        events.some((event) => event.type === 'run.start'),
+        false,
+      );
+      assert.equal(
+        events.some((event) => event.type === 'run.end'),
+        false,
+        '早失败不得留下孤立 run.end',
+      );
+      assert.equal(existsSync(join(store.dir, 'trace.json')), false, '早失败不得写无 run.start 的 trace');
+    } else {
+      const end = events.at(-1);
+      assert.ok(end?.type === 'run.end');
+      assert.equal(end.body.stopReason, 'internal-error');
+      const trace = JSON.parse(readFileSync(join(store.dir, 'trace.json'), 'utf8')) as {
+        readonly stopReason: string;
+      };
+      assert.equal(trace.stopReason, 'internal-error');
+    }
+  }
+
+  it('墙钟在 check 长调用中途到点：signal 透传到 runCode，后续工具补 stopped 配对', async () => {
+    let observedSignal: AbortSignal | undefined;
+    const script = inline('wall-check', [
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'write_code', arguments: { code: 'export default function build(w: World): void {}\n' } },
+            { name: 'check_code', arguments: {} },
+            { name: 'read_code', arguments: {} },
+          ],
+        },
+      },
+    ]);
+    const ran = await runScript(
+      'wall-check',
+      { ...DEFAULT_LIMITS, wallMs: 60_000 },
+      {
+        script,
+        wallTimer: true,
+        runCode: (_input, options) => {
+          observedSignal = options?.signal;
+          return new Promise<RunResult>((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                reject(new DOMException('aborted', 'AbortError'));
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+    );
+    assert.equal(stopOf(ran), 'wall');
+    assert.equal(observedSignal?.aborted, true);
+    assert.equal(ran.of('check.result').length, 0);
+    assert.deepEqual(
+      ran.of('tool.result').map((event) => [event.body.name, event.body.status]),
+      [
+        ['write_code', 'ok'],
+        ['check_code', 'cancelled'],
+        ['read_code', 'stopped'],
+      ],
+    );
+    assert.deepEqual(
+      ran.of('tool.call').map((event) => event.body.callId),
+      ran.of('tool.result').map((event) => event.body.callId),
+    );
+  });
+
+  it('交付渲染途中墙钟到点：signal 透传、放弃交付且不写 delivery 事件', async () => {
+    const script = inline('wall-deliver', [
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'write_code', arguments: { code: 'export default function build(w: World): void {}\n' } },
+            { name: 'check_code', arguments: {} },
+            { name: 'submit', arguments: { note: '完成' } },
+          ],
+        },
+      },
+    ]);
+    let renderSignal: AbortSignal | undefined;
+    const ran = await runScript(
+      'wall-deliver',
+      { ...DEFAULT_LIMITS, wallMs: 60_000 },
+      {
+        script,
+        wallTimer: true,
+        render: (_archive, _request, options) => {
+          renderSignal = options?.signal;
+          return new Promise<RenderResult>((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                reject(new DOMException('aborted', 'AbortError'));
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+    );
+    assert.equal(stopOf(ran), 'wall');
+    assert.equal(renderSignal?.aborted, true);
+    assert.equal(ran.outcome.delivery, null);
+    assert.equal(ran.of('delivery').length, 0);
+    assert.equal(existsSync(join(ROOT, 'run-wall-deliver', 'delivery')), false);
+    const trace = JSON.parse(readFileSync(join(ROOT, 'run-wall-deliver', 'trace.json'), 'utf8')) as {
+      readonly delivered: boolean;
+      readonly stopReason: string | null;
+    };
+    assert.equal(trace.delivered, false);
+    assert.equal(trace.stopReason, 'wall');
+  });
+
+  it('run.start 之前的早失败不写 run.end/trace；之后失败写 internal-error、关闭 store 并保留原异常', async () => {
+    await exerciseLifecycle('target-mismatch', {
+      target: lifecycleTarget(),
+      versions: { ...LIFECYCLE_VERSIONS, target: 'voxel' } as unknown as ExternalVersions,
+      started: false,
+      error: /target 与 versions\.target 不一致/,
+    });
+    await exerciseLifecycle('system-throws', {
+      target: lifecycleTarget({
+        system: () => {
+          throw new Error('system boom');
+        },
+      }),
+      started: false,
+      error: /system boom/,
+    });
+    await exerciseLifecycle('gpt-unmetered', {
+      target: lifecycleTarget(),
+      overrides: { model: 'gpt-6.1-sol' },
+      started: false,
+      error: /关闭金额限制/,
+    });
+    await exerciseLifecycle('limits-invalid', {
+      target: lifecycleTarget(),
+      overrides: { limits: { ...lifecycleInput.limits, maxTurns: 3 } },
+      error: /Too small|Invalid|maxTurns|expected/i,
+      started: false,
+    });
+    await exerciseLifecycle('append-start', {
+      target: lifecycleTarget(),
+      failOn: 'run.start',
+      started: false,
+      error: /append run\.start 失败/,
+    });
+    await exerciseLifecycle('create-throws', {
+      target: lifecycleTarget({
+        create: () => {
+          throw new Error('create boom');
+        },
+      }),
+      started: true,
+      error: /create boom/,
+    });
+    await exerciseLifecycle('append-prompt', {
+      target: lifecycleTarget(),
+      failOn: 'prompt.system',
+      started: true,
+      error: /append prompt\.system 失败/,
+    });
+    await exerciseLifecycle('append-seed', {
+      target: lifecycleTarget(),
+      overrides: { initialDraft: { code: 'export default function build(w: World): void {}\n' } },
+      failOn: 'code.version',
+      started: true,
+      error: /append code\.version 失败/,
+    });
   });
 });

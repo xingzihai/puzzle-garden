@@ -3,6 +3,7 @@ import type { ChatClient } from '@pg/llm/client';
 
 import type { DesignConflict } from './design-conflict.ts';
 import type { DesignIntent } from './design-intent.ts';
+import { designSelfCheckSummary } from './design-self-check.ts';
 import type { DesignFacts, DesignWarning } from './design-expand.ts';
 import type { SubmissionOutputMode } from './generate.ts';
 import { createIntentHost, proposeIntent } from './generate-intent.ts';
@@ -46,6 +47,8 @@ export async function generateIntentDesign(input: GenerateIntentDesignInput): Pr
   }
   const schemeId = input.schemeId ?? input.previousScheme?.meta.id ?? 'scheme-draft';
   const scope = input.scope ?? input.previousScheme?.meta.scope ?? 'exterior+interior';
+  const previousSelfCheck =
+    input.previousScheme === undefined ? undefined : designSelfCheckSummary(input.previousScheme);
   const host = createIntentHost(input.requirements, {
     schemeId,
     revision: input.revision,
@@ -58,6 +61,7 @@ export async function generateIntentDesign(input: GenerateIntentDesignInput): Pr
     answers: input.exchanges,
     ...(input.previousIntent === undefined ? {} : { previousIntent: input.previousIntent }),
     ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
+    ...(previousSelfCheck === undefined || previousSelfCheck === '' ? {} : { previousSelfCheck }),
     ...(input.outputMode === undefined ? {} : { outputMode: input.outputMode }),
     ...(input.onProgress === undefined ? {} : { onProgress: input.onProgress }),
   });

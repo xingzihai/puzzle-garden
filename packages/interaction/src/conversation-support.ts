@@ -10,6 +10,7 @@ import type { BuildBrief } from './build.ts';
 import type { ConversationIO } from './conversation-types.ts';
 import { designConflictFromDatum, designConflictFromGateIssue, isOpenBlockingConflict } from './design-conflict.ts';
 import type { DesignConflict, DesignConflictOptionAction } from './design-conflict.ts';
+import { designSelfCheckSummary } from './design-self-check.ts';
 import { deriveFloorDatum } from './floor-datum.ts';
 import type { BriefIssue } from './lint.ts';
 import type { ClarificationExchange } from './prompts.ts';
@@ -222,6 +223,8 @@ export function showScheme(io: ConversationIO, scheme: DesignSchemeType, require
   io.say(`- 关键取舍：${decisions.length === 0 ? '无额外决策' : decisions.join('；')}`);
   io.say(`- 必须项：${musts.length === 0 ? '无' : musts.join('；')}`);
   io.say(`- 未决：${scheme.open.length === 0 ? '无' : scheme.open.map((item) => item.question).join('；')}`);
+  const selfCheck = designSelfCheckSummary(scheme).replaceAll('\n', '；');
+  io.say(`- 设计自检（事实）：${selfCheck.length <= 900 ? selfCheck : `${selfCheck.slice(0, 899)}…`}`);
   io.say(
     `- 完整设计报告：确认后写入会话目录的 design.md（当前 ${String(compileDesignReport(scheme, requirements).length)} 字符）。`,
   );

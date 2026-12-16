@@ -145,6 +145,16 @@ export const BuildMust = z
   .readonly();
 export type BuildMust = z.infer<typeof BuildMust>;
 
+/** 结构化禁止项：文本仍是权威，id 用于 ledger / BuildSheet / review 追踪到同一规则。 */
+export const BuildForbiddenRule = z
+  .strictObject({
+    id: Identifier,
+    text: Text,
+    source: z.enum(['base', 'scheme', 'constraint', 'legacy']),
+  })
+  .readonly();
+export type BuildForbiddenRule = z.infer<typeof BuildForbiddenRule>;
+
 /** 机器约束；所有数字都来自 DesignScheme 或由 bounds 派生。 */
 export const BuildSpec = z
   .strictObject({
@@ -170,10 +180,58 @@ export const BuildSpec = z
     counts: BuildCounts,
     budget: SchemeBudget,
     forbidden: z.array(Text).max(50).readonly(),
+    /** 与 forbidden 一一对应的结构化规则；旧 spec 缺省，消费方用 specForbiddenRules 回退。 */
+    forbiddenRules: z.array(BuildForbiddenRule).max(50).readonly().optional(),
     musts: z.array(BuildMust).max(MUSTS_MAX).readonly(),
   })
   .readonly();
 export type BuildSpec = z.infer<typeof BuildSpec>;
+
+/**
+ * 读取结构化禁项。spec.forbidden 的文本是权威顺序：每条文本匹配对应结构条目，
+ * 缺失则补 legacy id（不丢禁项）；不在 forbidden 文本里的孤立 forbiddenRules 不提升（不虚增），
+ * 因此 forbidden=[] 时即使残留 forbiddenRules 也返回空数组。
+ */
+export function specForbiddenRules(
+  spec: Pick<BuildSpec, 'forbidden' | 'forbiddenRules'>,
+): readonly BuildForbiddenRule[] {
+  const declared = spec.forbiddenRules ?? [];
+  const used = new Set<string>();
+  const rules: BuildForbiddenRule[] = [];
+  for (const [index, text] of spec.forbidden.entries()) {
+    const match = declared.find((rule) => rule.text === text && !used.has(rule.id));
+    if (match !== undefined) {
+      used.add(match.id);
+      rules.push(match);
+    } else {
+      rules.push({ id: `forbidden-legacy-${String(index + 1)}`, text, source: 'legacy' });
+    }
+  }
+  return rules;
+}
+
+/**
+ * 禁项文本 → 已有覆盖检查 id 的保守映射（只认能直接证明该禁项的专用检查；未命中则空数组，不猜测）。
+ * 供 BuildSheet 展示、review 反查证据中的违反检查；不产生 met 判定。
+ * 不绑定 check:flush（入口不齐平不能证明禁台阶 / 坡道）或 check:absence:mezzanine
+ * （厚楼板会被误报成夹层），这些不确定项保持 unverified，交由人工确认。
+ */
+export function forbiddenCheckIdsForText(
+  _spec: Pick<BuildSpec, 'openings' | 'entranceSide'>,
+  text: string,
+): readonly string[] {
+  const ids = new Set<string>();
+  if (/(?:隔间|隔墙|门厅|走廊|操作间|设备间|厨房)/u.test(text)) ids.add('check:absence:partition');
+  if (/(?:檐下平台|露台|室外分区|檐廊|庭院|铺装)/u.test(text)) {
+    ids.add('check:absence:eave-platform');
+    ids.add('check:absence:base-platform');
+  }
+  if (/(?:水槽|热水|给排水|上下水|机电)/u.test(text)) ids.add('check:absence:counter-service');
+  if (/(?:落地门|落地窗)/u.test(text)) ids.add('check:absence:glass-door');
+  // “地下空间展示 / 动态电梯”不等于结构里出现了楼梯或地下层，避免把屋面 stair 方块误归成禁项违反。
+  if (/(?:楼梯|地下层|地下室|basement|stairs)/iu.test(text)) ids.add('check:absence:stairs-basement');
+  return [...ids].sort();
+}
 
 /**
  * 与 tools/build-sheet.ts 的 entranceOpening 同口径：按 BuildSpec / scheme 原始顺序取第一个非窗洞口，

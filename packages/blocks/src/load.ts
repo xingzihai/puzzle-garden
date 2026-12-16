@@ -1,5 +1,5 @@
 /**
- * 从 assets/ 读方块数据并建注册表（docs/BLOCKS-SPEC.md §2、§3）。只在 Node 里用。
+ * 从 assets/ 读方块数据并建注册表（docs/GEOMETRY-RENDERING.md §2）。只在 Node 里用。
  *
  * 负责：找到并读取两份 JSON。不负责：校验与查询（registry.ts）、缓存（每次调用都重新读，由调用方持有结果）。
  */

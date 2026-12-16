@@ -1,3 +1,4 @@
+/* 全部事件体 schema 集中在一个纯文件，新增可选字段超过 600 行。 */
 /**
  * 事件 schema（MODEL-SPEC §7.2、§7.3，C1/C7/C8）。
  *
@@ -183,7 +184,18 @@ const SharedVersions = z.strictObject({
   prompt: z.string(),
   /** system 提示变体（决策 #84）：base 只放约定段，craft 另附做法提示与范例，craft2 换 DECOR-PLAN §3 表面装饰段，craft-small 面向 1–3 层小体量与室内，v02hint 附 v0.2 删减稿；skeleton / detail 是分段实验的骨架段与细部段；blueprint / refine 是两层实验的骨架层与细化层。旧 run 没有该键。 */
   promptVariant: z.optional(
-    z.enum(['base', 'craft', 'v02hint', 'craft2', 'craft-small', 'skeleton', 'detail', 'blueprint', 'refine']),
+    z.enum([
+      'base',
+      'craft',
+      'v02hint',
+      'craft2',
+      'craft-small',
+      'skeleton',
+      'detail',
+      'blueprint',
+      'refine',
+      'studio',
+    ]),
   ),
   factsFormat: z.int(),
   model: z.enum(['deepseek-flash', 'gpt-6.1-sol']),
@@ -221,6 +233,25 @@ const RunStartParent = z.strictObject({
   turn: z.int().min(1),
 });
 
+/**
+ * 回放所需的运行输入快照（run.start.replayInputs，可选以兼容旧记录）：
+ * 只保存影响提示 / 工具 / 初始消息的公开输入，大文本与图片按内容寻址存 blob；绝不保存 apiKey 或 live 配置。
+ */
+const ReplayInputsBody = z.strictObject({
+  variant: z
+    .enum(['base', 'craft', 'v02hint', 'craft2', 'craft-small', 'skeleton', 'detail', 'blueprint', 'refine', 'studio'])
+    .optional(),
+  model: z.enum(['deepseek-flash', 'gpt-6.1-sol']).optional(),
+  initialDraft: Ref.optional(),
+  initialDesign: Ref.optional(),
+  initialBuildSheet: Ref.optional(),
+  requireDesign: z.boolean().optional(),
+  requireRoute: z.union([z.boolean(), z.literal('built')]).optional(),
+  gates: Ref.optional(),
+  designAuthority: z.enum(['free', 'fixed']).optional(),
+  initialImages: z.array(z.strictObject({ name: z.string(), png: Ref })).optional(),
+});
+
 const RunStartBody = z.strictObject({
   task: z.strictObject({
     sha256: Sha256,
@@ -236,6 +267,7 @@ const RunStartBody = z.strictObject({
   replayOf: z.optional(z.string()),
   script: z.optional(z.strictObject({ name: z.string(), sha256: Sha256 })),
   parent: z.optional(RunStartParent),
+  replayInputs: z.optional(ReplayInputsBody),
   accounting: z.enum(['metered', 'unmetered']).optional(),
   limits: RunLimits,
   guardConstants: z.strictObject({
@@ -320,7 +352,7 @@ const ToolCallBody = z.strictObject({
   parse: z.enum(['ok', 'invalid-json', 'invalid-args']),
 });
 
-/** 工具自己的结果分类，不用布尔 `ok`（v0.2 `ok=true` 漏报 diff 失败，`v02:docs/LESSONS.md` §3.4）。 */
+/** 工具自己的结果分类，不用布尔 `ok`（v0.2 `ok=true` 漏报 diff 失败）。 */
 const ToolResultBody = z.strictObject({
   callId: z.string().min(1),
   name: z.string().min(1),
@@ -336,6 +368,27 @@ const CodeVersionBody = z.strictObject({
   lines: z.int().min(0),
 });
 
+/** 工具自己的 check 状态分类，与 agent 的 CheckStatus 同集合；`run.kind` 不能区分测量 / 门槛异常。 */
+export const CheckStatus = z.enum([
+  'ok',
+  'precheck-failed',
+  'precheck-too-large',
+  'precheck-timeout',
+  'precheck-out-of-memory',
+  'build-error',
+  'run-timeout',
+  'run-out-of-memory',
+  'run-output-too-large',
+  'run-crashed',
+  'run-too-large',
+  'run-assets-too-large',
+  'measurement-error',
+  'gates-error',
+  'sandbox-unsupported',
+  'internal-error',
+]);
+export type CheckStatus = z.infer<typeof CheckStatus>;
+
 const CheckResultBody = z.strictObject({
   codeVersion: z.int().min(1),
   codeSha: Sha256,
@@ -343,6 +396,8 @@ const CheckResultBody = z.strictObject({
     .int()
     .min(0)
     .max(2 ** 32 - 1),
+  /** 真实 check 状态；旧记录缺省，仍可解析。 */
+  status: z.optional(CheckStatus),
   precheck: PrecheckSummary,
   run: z.nullable(RunSummary),
   archive: z.optional(Ref),
@@ -418,9 +473,28 @@ const SubrunResultBody = z.strictObject({
   image: z.optional(Ref),
 });
 
+/**
+ * 外部取消发生的位置（`run.end.cancel`，可选以兼容旧记录）：strict 回放按记录时点触发取消。
+ * - request：请求阶段取消（有 `attempt` 表示该尝试记了 failure.class='cancelled'；缺省表示尚未尝试）；
+ * - backoff：在 `attempt` 记 retry 后的退避等待中取消；
+ * - tool：工具阶段取消（`toolIndex` 缺省表示尚未分发任何工具；`started` 表示已进入该工具执行）；
+ * - deliver：交付渲染阶段取消。
+ */
+export const RunCancel = z.strictObject({
+  turn: z.int().min(1),
+  phase: z.enum(['request', 'backoff', 'tool', 'deliver']),
+  attempt: z.int().min(1).optional(),
+  delayMs: z.int().min(0).optional(),
+  toolIndex: z.int().min(0).optional(),
+  callId: z.string().min(1).optional(),
+  started: z.boolean().optional(),
+});
+export type RunCancel = z.infer<typeof RunCancel>;
+
 const RunEndBody = z.strictObject({
   stopReason: z.nullable(StopReason),
   failure: z.optional(LlmFailure),
+  cancel: z.optional(RunCancel),
   totals: z.strictObject({
     turns: z.int().min(0),
     requests: z.int().min(0),

@@ -42,13 +42,14 @@ function project(frame: ViewFrame, camera: CameraSpec, p: Vec, w: number, h: num
   return [w / 2 + dot(rel, x) * frame.pixelsPerCell, h / 2 - dot(rel, y) * frame.pixelsPerCell];
 }
 
-const EXTERIOR_VIEWS = ['south', 'east', 'north', 'west', 'top', 'iso-se', 'iso-nw'] as const;
+const OBLIQUE_VIEWS = ['iso-se', 'iso-nw', 'iso-sw', 'iso-ne'] as const;
+const EXTERIOR_VIEWS = ['south', 'east', 'north', 'west', 'top', ...OBLIQUE_VIEWS] as const;
 
-test('VIEW_NAMES：7 个外部视角 + interior / cutaway，顺序固定', () => {
+test('VIEW_NAMES：9 个外部视角 + interior / cutaway，顺序固定', () => {
   assert.deepEqual([...VIEW_NAMES], [...EXTERIOR_VIEWS, 'interior', 'cutaway']);
 });
 
-test('7 个外部视角 × 3 种画幅：8 角都在画面内，pixelsPerCell = H/(2h)', () => {
+test('9 个外部视角 × 3 种画幅：8 角都在画面内，pixelsPerCell = H/(2h)', () => {
   for (const view of EXTERIOR_VIEWS) {
     for (const [w, h] of RATIOS) {
       const frame = viewFrame(view, BBOX, w, h);
@@ -109,8 +110,20 @@ test('cutaway：东南斜视 + 水平裁剪屋面 + 近侧墙裁剪；结果确�
   assert.equal(thin.camera.clippingPlanes?.length, 1);
 });
 
+test('四个斜视方位正确、仰角均为 30°、比例一致', () => {
+  const expected = { 'iso-se': [1, 1], 'iso-nw': [-1, -1], 'iso-sw': [-1, 1], 'iso-ne': [1, -1] };
+  const reference = viewFrame('iso-se', BBOX, 1024, 768);
+  for (const view of OBLIQUE_VIEWS) {
+    const frame = viewFrame(view, BBOX, 1024, 768);
+    const d = unit(sub(frame.camera.position, frame.camera.target));
+    assert.deepEqual([Math.sign(d[0]), Math.sign(d[2])], expected[view], view);
+    assert.ok(Math.abs(d[1] - 0.5) < 1e-9);
+    assert.ok(Math.abs(frame.pixelsPerCell - reference.pixelsPerCell) < 1e-9);
+  }
+});
+
 test('斜视留白 ≥ 全幅 4.5% − 1 像素', () => {
-  for (const view of ['iso-se', 'iso-nw'] as const) {
+  for (const view of OBLIQUE_VIEWS) {
     const [w, h] = [1024, 768];
     const frame = viewFrame(view, BBOX, w, h);
     const [x0, y0, x1, y1] = frame.bbox;
@@ -165,4 +178,35 @@ test('每种画幅下 8 角都在画面内（含 16:9）', () => {
   const frame = viewFrame('iso-se', BBOX, 1600, 900);
   const [x0, y0, x1, y1] = frame.bbox;
   assert.ok(x0 >= 0 && y0 >= 0 && x1 <= 1600 && y1 <= 900);
+});
+
+test('室内平视避让长轴两侧的书架和低座凳，沿用确定的空闲站位', () => {
+  const room = { min: [7, 1, 5], max: [22, 5, 15] } as const;
+  const occupied = (x: number, y: number, z: number): boolean =>
+    ((x === 8 || x === 21) && z >= 8) || (y === 1 && z === 6);
+  const shot = () => viewFrame('interior', room, 1280, 960, room, occupied).camera;
+  const [x, y, z] = shot().position;
+  assert.ok(x > 8 && x < 22 && z > 6 && z < 15);
+  assert.equal(y, 2.6);
+  for (const h of [1, 2]) assert.ok(!occupied(Math.floor(x), h, Math.floor(z)));
+  assert.deepEqual(shot(), shot());
+  assert.deepEqual(
+    viewFrame('interior', room, 1280, 960, room, () => true),
+    viewFrame('interior', room, 1280, 960, room),
+  );
+});
+
+test('大场地上的小房间按墙内侧切开，室内镜头越过外墙并使用透视', () => {
+  const site = { min: [-10, 0, -10], max: [40, 16, 36] } as const;
+  const room = { min: [4, 1, 4], max: [15, 4, 13] } as const;
+  const inside = viewFrame('interior', site, 1024, 768, room).camera;
+  assert.ok(inside.position[0] > 5 && inside.position[0] < 7);
+  assert.equal(inside.position[1], 2.6);
+  assert.equal(inside.fov, 72);
+  const planes = viewFrame('cutaway', site, 1024, 768, room).camera.clippingPlanes;
+  assert.deepEqual(
+    planes?.map((plane) => plane.constant),
+    [3.99, 14.99, 12.99],
+  );
+  assert.deepEqual(viewFrame('iso-se', site, 1024, 768, room), viewFrame('iso-se', site, 1024, 768));
 });

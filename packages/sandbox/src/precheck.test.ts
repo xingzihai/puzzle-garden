@@ -182,6 +182,39 @@ describe('precheck 验收 5：超时与内存', () => {
       await prechecker.close();
     }
   });
+
+  test('signal 中止进行中的预检：终止 worker、以 AbortError 拒绝，之后重建可继续', async () => {
+    const prechecker = createPrechecker(declaration, { timeoutMs: 5000 });
+    try {
+      assert.deepEqual(await prechecker.check(entry('void w;')), { kind: 'ok' });
+      const controller = new AbortController();
+      const pending = prechecker.check(pathological(), { signal: controller.signal });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      controller.abort();
+      await assert.rejects(pending, (error: unknown) => error instanceof Error && error.name === 'AbortError');
+      assert.deepEqual(await prechecker.check(entry('void w;')), { kind: 'ok' });
+    } finally {
+      await prechecker.close();
+    }
+  });
+
+  test('signal 已中止或等待 worker 就绪时中止：立即拒绝且不泄漏等待', async () => {
+    const prechecker = createPrechecker(declaration);
+    try {
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await assert.rejects(
+        prechecker.check(entry('void w;'), { signal: preAborted.signal }),
+        (error: unknown) => error instanceof Error && error.name === 'AbortError',
+      );
+      const controller = new AbortController();
+      const pending = prechecker.check(entry('void w;'), { signal: controller.signal });
+      controller.abort();
+      await assert.rejects(pending, (error: unknown) => error instanceof Error && error.name === 'AbortError');
+    } finally {
+      await prechecker.close();
+    }
+  });
 });
 
 describe('precheck 接口细节', () => {

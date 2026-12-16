@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 
 import type { Message } from '@pg/llm/schema';
 
-import { initialContextMessage, newContent } from './request-content.ts';
+import { imageStatsOf, initialContextMessage, newContent } from './request-content.ts';
 
 describe('newContent', () => {
   it('文本按 UTF-8 字节、图片按张数计，图片块不重复计文本', () => {
@@ -21,6 +21,27 @@ describe('newContent', () => {
       counted.bytes,
       new TextEncoder().encode(JSON.stringify(messages[0])).length + new TextEncoder().encode('看').length,
     );
+  });
+});
+
+describe('imageStatsOf', () => {
+  it('只统计请求上下文里保留的 user image_url 块，字节按 base64 去前缀', () => {
+    const messages: Message[] = [
+      { role: 'system', content: '系统' },
+      { role: 'user', content: '普通文本' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'iso-se' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+          { type: 'text', text: 'top' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,BBBBCCCC' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'c', content: 'ok' },
+    ];
+    assert.deepEqual(imageStatsOf(messages), { bytes: 12, images: 2 });
+    assert.deepEqual(imageStatsOf([{ role: 'user', content: '无图' }]), { bytes: 0, images: 0 });
   });
 });
 

@@ -130,5 +130,11 @@ test('showScheme 打印标题、空间、关键取舍与未决项', () => {
   assert.match(text, /主要空间：喝茶区/);
   assert.match(text, /关键取舍：/);
   assert.match(text, /未决：/);
+  assert.match(text, /设计自检（事实）：/);
+  assert.match(text, /体量：占地 12×10m/);
+  assert.match(text, /屋面：gable 30°/);
+  assert.match(text, /室内：记录 3，家具 10 件，空房\/无家具 0/);
   assert.match(text, /design\.md/);
+  const selfCheckLine = lines.find((line) => line.startsWith('- 设计自检（事实）：')) ?? '';
+  assert.ok(selfCheckLine.length <= 910, `自检行过长：${String(selfCheckLine.length)}`);
 });

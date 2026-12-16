@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- BuildSheet 的机器合同、显式映射与 markdown 渲染共用同一份派生逻辑。 */
+/* BuildSheet 的机器合同、显式映射与 markdown 渲染共用同一份派生逻辑。 */
 /**
  * BuildSpec → BuildSheet：施工层的机器合同与人类可读摘要（PHASE1-TRUTH-CHAIN §1B）。
  *
@@ -21,6 +21,10 @@ import type {
 import {
   FLOOR_DATUM_OPTIONS,
   ID_MAX,
+  forbiddenCheckIdsForText,
+  selectEntranceOpening,
+  specForbiddenRules,
+  type BuildForbiddenRule,
   type BuildSpec,
   type FloorDatum,
   type FloorDatumBand,
@@ -78,6 +82,16 @@ export interface BuildSheetMust {
 
 export type BuildSheetConflict = FloorDatumConflict;
 
+/** BuildSheet 机器合同中的禁项行：status 永远是 unverified，absence 不靠启发式声称满足。 */
+export interface BuildSheetForbiddenRule {
+  readonly id: string;
+  readonly text: string;
+  readonly source: BuildForbiddenRule['source'];
+  /** 可映射到的已有覆盖检查 id；空数组表示没有专用自动检查，需要人工确认。 */
+  readonly checkIds: readonly string[];
+  readonly status: 'unverified';
+}
+
 interface BuildSheetObjectBase {
   readonly id: string;
   readonly bounds: ExpectedObject['bounds'];
@@ -89,11 +103,21 @@ interface BuildSheetObjectBase {
   readonly unverifiedReason: string | null;
 }
 
+/** 同一投影对象采用多种材质时，保留构件原始分区，避免用主材覆盖整面立面。 */
+export interface BuildSheetMaterialRegion {
+  readonly elementId: string;
+  readonly bounds: BuildSpec['bounds'];
+  readonly materialId: string;
+  readonly materialBlock: string | null;
+}
+
 export interface BuildSheetWall extends BuildSheetObjectBase {
   readonly kind: 'wall';
+  readonly materialRegions?: readonly BuildSheetMaterialRegion[];
 }
 export interface BuildSheetSlab extends BuildSheetObjectBase {
   readonly kind: 'slab';
+  readonly materialRegions?: readonly BuildSheetMaterialRegion[];
 }
 export interface BuildSheetRoof extends BuildSheetObjectBase {
   readonly kind: 'roof';
@@ -181,6 +205,8 @@ export interface BuildSheetContent {
   readonly unlinkedMustIds: readonly string[];
   readonly mustLinkage: BuildSheetMustLinkage;
   readonly conflicts: readonly BuildSheetConflict[];
+  /** 与 BuildSpec.forbidden 同序的禁项行；把用户禁项从纯文本提升为可追踪合同。 */
+  readonly forbiddenRules: readonly BuildSheetForbiddenRule[];
 }
 
 export interface BuildSheet extends BuildSheetContent {
@@ -228,29 +254,30 @@ function frameMaterial(spec: BuildSpec, opening: ExpectedOpening): ResolvedMater
   return resolved(spec, frame);
 }
 
-/**
- * 墙对象是多个墙段的 union；BuildSheet 只能写一种主材。取墙段里面积最大的材质，
- * 与 `check:material:wall/structure` 的期望口径一致；不要退回 `structure.material`
- * （它可能是楼板/结构默认材，和墙段声明不一致）。
- */
-function wallMaterialOf(spec: BuildSpec): string {
+/** 每层墙或板各投影成一个对象，按同层同类构件的体积选主材，同量按 id 排序。 */
+function primaryMaterial(
+  spec: BuildSpec,
+  object: Extract<ExpectedObject, { kind: 'wall' | 'slab' }>,
+): string | undefined {
   const cellsByMaterial = new Map<string, number>();
   for (const element of spec.elements) {
-    if (element.kind !== 'wall') continue;
+    if (element.kind !== object.kind || `${element.kind}:${element.level}` !== object.id) continue;
     const [minX, minY, minZ] = element.bounds.min;
     const [maxX, maxY, maxZ] = element.bounds.max;
     const cells = (maxX - minX) * (maxY - minY) * (maxZ - minZ);
     cellsByMaterial.set(element.material, (cellsByMaterial.get(element.material) ?? 0) + cells);
   }
   const ranked = [...cellsByMaterial.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
-  return ranked[0]?.[0] ?? spec.structure.material;
+  return ranked[0]?.[0];
 }
 
 function materialFor(spec: BuildSpec, object: ExpectedObject): ResolvedMaterial {
   switch (object.kind) {
     case 'wall':
-      return resolved(spec, wallMaterialOf(spec));
+      return resolved(spec, primaryMaterial(spec, object) ?? spec.structure.material);
     case 'slab': {
+      const material = primaryMaterial(spec, object);
+      if (material !== undefined) return resolved(spec, material);
       const floor = firstWithRole(spec, 'floor');
       return floor ?? resolved(spec, spec.structure.material);
     }
@@ -258,7 +285,10 @@ function materialFor(spec: BuildSpec, object: ExpectedObject): ResolvedMaterial 
       return resolved(spec, spec.roof.material);
     case 'opening': {
       if (object.subtype === 'door') return { id: null, name: null, block: 'air', role: null };
-      const glass = firstWithRole(spec, 'glass');
+      // fill 也允许自由文本，仅采纳可解析的玻璃材质引用。
+      const fill = spec.openings.find((entry) => `opening:${entry.id}` === object.id)?.fill;
+      const glass =
+        spec.materials.find((entry) => entry.role === 'glass' && entry.id === fill) ?? firstWithRole(spec, 'glass');
       return glass ?? { id: null, name: null, block: 'glass', role: null };
     }
   }
@@ -391,6 +421,25 @@ function buildMusts(
   };
 }
 
+/** 保留主材段以便识别转角等有重叠声明的格。缺少材质声明时不把引用 id 当方块名。 */
+function materialRegions(
+  spec: BuildSpec,
+  object: Extract<ExpectedObject, { kind: 'wall' | 'slab' }>,
+  primary: ResolvedMaterial,
+): Pick<BuildSheetWall, 'materialRegions'> {
+  const segments = spec.elements.filter(
+    (element) => element.kind === object.kind && `${element.kind}:${element.level}` === object.id,
+  );
+  if (segments.every((element) => element.material === primary.id)) return {};
+  const regions = segments.map((element) => ({
+    elementId: element.id,
+    bounds: element.bounds,
+    materialId: element.material,
+    materialBlock: declared(spec, element.material)?.block ?? null,
+  }));
+  return regions.some((region) => region.materialBlock !== primary.block) ? { materialRegions: regions } : {};
+}
+
 function buildObject(spec: BuildSpec, object: ExpectedObject, mustIds: readonly string[]): BuildSheetObject {
   const material = materialFor(spec, object);
   const base = {
@@ -405,9 +454,8 @@ function buildObject(spec: BuildSpec, object: ExpectedObject, mustIds: readonly 
   };
   switch (object.kind) {
     case 'wall':
-      return { ...base, kind: 'wall' };
     case 'slab':
-      return { ...base, kind: 'slab' };
+      return { ...base, kind: object.kind, ...materialRegions(spec, object, material) };
     case 'roof':
       return {
         ...base,
@@ -510,20 +558,6 @@ function bandOf(openings: BuildSpec['openings'], window: boolean): readonly Floo
 }
 
 /**
- * 入口取 BuildSpec.entranceSide（Design 已批准的新增字段；尚未落地时回退北侧）的第一个非窗洞口；
- * 没有匹配侧时回退北侧第一个，再回退第一个非窗洞口。
- */
-function entranceOpening(spec: BuildSpec): BuildSpec['openings'][number] | undefined {
-  const declared = (spec as BuildSpec & { readonly entranceSide?: BuildSpec['openings'][number]['side'] }).entranceSide;
-  const candidates = spec.openings.filter((opening) => opening.kind !== 'window');
-  return (
-    (declared === undefined ? undefined : candidates.find((opening) => opening.side === declared)) ??
-    candidates.find((opening) => opening.side === 'north') ??
-    candidates[0]
-  );
-}
-
-/**
  * BuildSpec → FloorDatum 同口径派生。Design 的 deriveFloorDatum 以 DesignScheme 为输入；
  * BuildSpec 已经带着 levels / siteBounds / structure.floorThickness / openings，因此这里只复用
  * 同一套字段、冲突文案与选项，不另造 floorY。真正的跨实现一致性由 floor-datum-crosscheck 测试锁定。
@@ -538,7 +572,7 @@ function deriveDatum(spec: BuildSpec): {
   const gradeY = siteTopY(spec);
   const flushMusts = spec.musts.filter((must) => isFlushMustText(must.text));
   const flushRequired = flushMusts.length > 0;
-  const entrance = entranceOpening(spec);
+  const entrance = selectEntranceOpening(spec);
   const entryThresholdY = entrance?.bounds.min[1] ?? standingY;
   const entryTransition = entrance === undefined ? 'unknown' : gradeY === standingY ? 'flush' : 'one-step';
   const unresolved = flushRequired && entryTransition !== 'flush';
@@ -599,9 +633,9 @@ function buildLayers(spec: BuildSpec): BuildSheetLayers {
   return {
     priority: ['opening', 'structure', 'decoration'],
     recipe: [
-      'opening：先按对象表挖洞口；门填 air、窗填玻璃，框用 frameMaterial。',
+      'opening：按对象表挖洞口；门填 air、窗填玻璃，框用 frameMaterial。洞外同宽同高的一格净空须避开线脚、灯具和檐口。',
       'structure：墙、楼板、屋面按半开 bounds 与材质建造，不得移动或缩放。',
-      'decoration：家具、线脚、景观只做装饰，不得改变结构 bounds 或洞口。',
+      'decoration：家具、线脚、景观不得改变结构 bounds 或洞口。装饰只写空位，写进已有墙、屋面或楼板会被覆盖。',
     ],
     materials: spec.materials.map((material) => ({
       id: material.id,
@@ -649,27 +683,6 @@ function buildMustLinkage(musts: readonly BuildSheetMust[]): BuildSheetMustLinka
   };
 }
 
-/** 纯派生：同一 BuildSpec 永远得到逐字节一致的 JSON（markdown 也确定）。 */
-/** expected 投影默认按 1 格楼板；BuildSheet 用实际 floorThickness 校正首层楼板包络。 */
-function withSlabTop(
-  objects: readonly ExpectedObject[],
-  slabTopY: number,
-  standingY: number,
-  levelId: string,
-): readonly ExpectedObject[] {
-  return objects.map((object) =>
-    object.kind === 'slab' && object.id === `slab:${levelId}`
-      ? {
-          ...object,
-          bounds: {
-            min: [object.bounds.min[0], slabTopY, object.bounds.min[2]] as const,
-            max: [object.bounds.max[0], standingY, object.bounds.max[2]] as const,
-          },
-        }
-      : object,
-  );
-}
-
 /**
  * 只接受 planner 本体返回、且与当前 spec 的 scheme id / revision 完全一致的 verified map。
  * 伪造、复制或跨方案复用的 map 一律当作空映射，既不报错也不进入 verified。
@@ -692,8 +705,7 @@ export function buildBuildSheet(
   verifiedObjects: Readonly<Record<string, readonly string[]>> = {},
 ): BuildSheet {
   const { datum, conflict } = deriveDatum(spec);
-  const projection = projectExpectedObjects(spec);
-  const objects = withSlabTop(projection.objects, datum.slabTopY, datum.standingY, firstLevel(spec).id);
+  const { objects } = projectExpectedObjects(spec);
   const furnitureProjection = projectExpectedFurniture(spec);
   const coverageProjection = projectCoverageObjects(spec);
   const trustedObjects = trustedPlannerObjectMap(spec, verifiedObjects);
@@ -704,6 +716,13 @@ export function buildBuildSheet(
   ];
   const { musts, unlinkedMustIds } = buildMusts(spec, allProjected, trustedObjects);
   const byObject = mustsByObject(musts);
+  const forbiddenRules: readonly BuildSheetForbiddenRule[] = specForbiddenRules(spec).map((rule) => ({
+    id: rule.id,
+    text: rule.text,
+    source: rule.source,
+    checkIds: forbiddenCheckIdsForText(spec, rule.text),
+    status: 'unverified',
+  }));
   const content: BuildSheetContent = {
     schemaVersion: 2,
     tool: 'build-sheet',
@@ -724,6 +743,7 @@ export function buildBuildSheet(
     unlinkedMustIds,
     mustLinkage: buildMustLinkage(musts),
     conflicts: conflict === null ? [] : [conflict],
+    forbiddenRules,
   };
   return { ...content, markdown: renderBuildSheetMarkdown(content) };
 }
@@ -839,10 +859,30 @@ function renderMarkdown(sheet: BuildSheetContent): string {
   lines.push('');
   lines.push('| id | kind | bounds | 材质 | 形式 / 洞口 | mustIds |');
   lines.push('| --- | --- | --- | --- | --- | --- |');
-  for (const object of [...sheet.objects, ...sheet.furnitureObjects, ...sheet.coverageObjects]) {
+  for (const object of [...sheet.objects, ...sheet.furnitureObjects]) {
     lines.push(
       `| \`${object.id}\` | ${object.kind} | ${rowBounds(object)} | ${materialText(object)} | ${objectDetail(object)} | ${object.mustIds.length === 0 ? '—' : object.mustIds.join(', ')} |`,
     );
+  }
+  // 全量检查目录保存在 JSON。只展示关联要求的检查，避免把未启用的 absence 探针写成施工禁项。
+  const linkedChecks = sheet.coverageObjects.filter((object) => object.mustIds.length > 0);
+  if (linkedChecks.length > 0) {
+    lines.push('', '## 关联检查', '');
+    for (const check of linkedChecks) lines.push(`- \`${check.id}\` → ${check.mustIds.join(', ')}`);
+  }
+  const regions = sheet.objects.flatMap((object) =>
+    object.kind === 'wall' || object.kind === 'slab'
+      ? (object.materialRegions ?? []).map((region) => ({ object, region }))
+      : [],
+  );
+  if (regions.length > 0) {
+    lines.push('', '## 材质分区', '', '对象表列出主材。按下表分区施工，异材质重叠处保留主材并核对设计。', '');
+    lines.push('| 对象 | 构件 | bounds（半开） | 材质 |', '| --- | --- | --- | --- |');
+    for (const { object, region } of regions) {
+      lines.push(
+        `| \`${object.id}\` | \`${region.elementId}\` | ${formatBounds(region.bounds)} | ${region.materialBlock ?? '未声明'} · ${region.materialId} |`,
+      );
+    }
   }
   lines.push('', '## 材料 / 层次做法', '');
   lines.push(`- 优先级：${sheet.layers.priority.join(' > ')}`);
@@ -866,7 +906,18 @@ function renderMarkdown(sheet: BuildSheetContent): string {
     // objectIds 已展示的投影对象不再在 declared 后缀里重复；这里只剩 declared-only / namespaced 引用。
     const declaredExtras = must.declaredObjectIds.filter((id) => !must.objectIds.includes(id));
     const declaredObjects = declaredExtras.length === 0 ? '' : `；declared: ${declaredExtras.join(', ')}`;
-    lines.push(`- \`${must.id}\` [${must.source}] (${must.linkScope}${reason}) → ${objects}${declaredObjects}`);
+    lines.push(
+      `- \`${must.id}\` [${must.source}] (${must.linkScope}${reason}) ${must.text.replace(/\s+/gu, ' ')} → ${objects}${declaredObjects}`,
+    );
+  }
+  lines.push('', `## 禁止项（${String(sheet.forbiddenRules.length)}）`, '');
+  if (sheet.forbiddenRules.length === 0) {
+    lines.push('- 无禁项。');
+  } else {
+    for (const rule of sheet.forbiddenRules) {
+      const checks = rule.checkIds.length === 0 ? '未绑定自动检查（需人工确认）' : `检查 ${rule.checkIds.join(', ')}`;
+      lines.push(`- \`${rule.id}\` [${rule.source}] ${rule.status} → ${rule.text}（${checks}）`);
+    }
   }
   lines.push('', '## 冲突', '');
   if (sheet.conflicts.length === 0) {

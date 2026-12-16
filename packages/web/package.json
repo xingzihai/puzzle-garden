@@ -3,13 +3,11 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "本地三维建筑草模查看器与只读服务",
+  "description": "函数草模无头渲染（供建模 agent 截图）；不提供常驻网页查看器",
   "exports": {
-    "./server": "./src/server.ts",
     "./model-render": "./src/model-render.ts"
   },
   "dependencies": {
-    "@pg/design": "*",
     "@pg/modeling": "*",
     "puppeteer-core": "25.17.0",
     "three": "0.186.0"

@@ -1,7 +1,7 @@
 /**
  * model-render.ts 的真实 Chrome 集成测试：`renderModelViews` 端到端产出 overall / top / side 三张 PNG。
  *
- * 走真实 `startMassingServer({ model })` + 真实 puppeteer-core + /usr/bin/google-chrome，
+ * 走真实 `startModelRenderServer({ model })` + 真实 puppeteer-core + /usr/bin/google-chrome，
  * 验证返回顺序、PNG 魔数、三视角两两不同，以及结束后没有自己启动的 Chrome 残留。
  * 单元编排（假服务 / 假浏览器）在 model-render.test.ts。
  */

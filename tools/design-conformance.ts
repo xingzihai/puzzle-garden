@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 首版把载入 / provenance / 屋面判定 / CLI 放在同一离线工具里，避免为一张卡拆出多份半成品。 */
+/* 首版把载入 / provenance / 屋面判定 / CLI 放在同一离线工具里，避免为一张卡拆出多份半成品。 */
 /**
  * 离线 design-conformance：BuildSpec（期望）+ building.pgar（实际）→ ConformanceReport。
  * 屋面 form / pitch / eave / ridge + 窗遮挡 / 窗几何 + 门宽 / 门高 / 门槛高差 / 门内 1m 净空；
@@ -655,6 +655,42 @@ function unverifiedRoof(reason: string, blocks: readonly string[], severity: Sev
   return { checks, actual };
 }
 
+/**
+ * 偶数跨的对称双坡在格心间达到最高点，两个相邻格会同时成为脊线。
+ * 除了完整、对称的顶面，还核对脊下实际厚度。陡坡允许跟随相邻列高差补棱，
+ * 但从檐到脊层层填实的台阶不能仅凭顶面轮廓认成双坡。
+ */
+function pairedGableRidge(
+  grid: Grid,
+  names: ReadonlySet<string>,
+  tops: readonly Cell[],
+  axis: Axis,
+  profile: readonly { readonly coord: number; readonly height: number }[],
+): boolean {
+  const half = profile.length / 2;
+  const peak = profile[half - 1];
+  const next = profile[half - 2];
+  const eave = profile[0];
+  const bounds = boundsOf(tops);
+  if (!peak || !next || !eave || !bounds || peak.height <= next.height) return false;
+  if ((bounds.max[0] - bounds.min[0] + 1) * (bounds.max[2] - bounds.min[2] + 1) !== tops.length) return false;
+  if (!profile.every((p, i) => p.height === profile[profile.length - 1 - i]?.height && p.height <= peak.height))
+    return false;
+  const thickness = (x: number, y: number, z: number): number => {
+    let depth = 0;
+    while (y - depth >= Y_MIN && names.has(grid.get(x, y - depth, z)?.state.name ?? '')) depth += 1;
+    return depth;
+  };
+  const fill = Math.max(0, peak.height - next.height - 1);
+  for (const point of tops) {
+    if (point.y !== peak.height) continue;
+    const edge = point[axis] === peak.coord ? eave.coord : bounds.max[axis === 'x' ? 0 : 2];
+    const edgeThickness = thickness(axis === 'x' ? edge : point.x, eave.height, axis === 'z' ? edge : point.z);
+    if (thickness(point.x, point.y, point.z) > edgeThickness + fill) return false;
+  }
+  return true;
+}
+
 export function evaluateRoof(spec: Spec, grid: Grid): RoofEvaluation {
   const blocks = materialBlocks(spec);
   if (spec.roof.segments !== undefined && spec.roof.segments.length > 1) {
@@ -741,7 +777,12 @@ export function evaluateRoof(spec: Spec, grid: Grid): RoofEvaluation {
   let form: ActualForm;
   if (maxHeight === minHeight) form = 'flat';
   else if (slopeAxis === null) form = 'hip';
-  else if (ridgeWidth !== null && ridgeWidth > 1) form = 'stepped';
+  else if (
+    ridgeWidth !== null &&
+    ridgeWidth > 1 &&
+    (ridgeWidth !== 2 || !pairedGableRidge(grid, names, tops, slopeAxis, profile))
+  )
+    form = 'stepped';
   else if (ridgeCoords.length > 0) {
     const ridgeFirst = Math.min(...ridgeCoords);
     const ridgeLast = Math.max(...ridgeCoords);

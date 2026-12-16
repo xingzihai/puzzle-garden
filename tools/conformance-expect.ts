@@ -53,6 +53,18 @@ export function projectExpectedObjects(spec: BuildSpec): ExpectedProjection {
   }
 
   for (const level of spec.levels) {
+    // 旧方案的建筑包络可能包含屋脊。仅在楼层、檐口与墙段一致时收回到墙顶，
+    // 避免把屋面体积也砌成外墙，或截短独立女儿墙。
+    const storeyTop = level.elevation + level.height;
+    const segments = spec.elements.filter((element) => element.kind === 'wall' && element.level === level.id);
+    const wallTop =
+      !multiLevel &&
+      storeyTop < spec.bounds.max[1] &&
+      spec.roof.eaveHeight === storeyTop &&
+      segments.length > 0 &&
+      segments.every((wall) => wall.bounds.max[1] === storeyTop)
+        ? storeyTop
+        : spec.bounds.max[1];
     const wallReason =
       multiLevel || spec.bounds.max[1] <= level.elevation
         ? multiLevel
@@ -64,7 +76,7 @@ export function projectExpectedObjects(spec: BuildSpec): ExpectedProjection {
       kind: 'wall',
       bounds: box(
         [spec.bounds.min[0], level.elevation, spec.bounds.min[2]],
-        [spec.bounds.max[0], spec.bounds.max[1], spec.bounds.max[2]],
+        [spec.bounds.max[0], wallTop, spec.bounds.max[2]],
       ),
       unverifiedReason: wallReason,
     });
@@ -72,7 +84,7 @@ export function projectExpectedObjects(spec: BuildSpec): ExpectedProjection {
       id: `slab:${level.id}`,
       kind: 'slab',
       bounds: box(
-        [spec.bounds.min[0], level.elevation - 1, spec.bounds.min[2]],
+        [spec.bounds.min[0], level.elevation - spec.structure.floorThickness, spec.bounds.min[2]],
         [spec.bounds.max[0], level.elevation, spec.bounds.max[2]],
       ),
       unverifiedReason: multiLevel ? 'multi-level slab envelope projection is not supported by the first cut' : null,

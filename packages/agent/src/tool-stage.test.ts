@@ -228,6 +228,119 @@ async function exercise(scenario: Scenario): Promise<void> {
   }
 }
 
+it('交付落盘期间跨墙钟：已提交的 delivery 事件与文件被认可，outcome 与 trace 一致', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pg-deliver-boundary-'));
+  try {
+    const state = { now: 0 };
+    const store = createRunDir(root, 'deliver-boundary');
+    const complete: TargetTurn = {
+      toolMessages: [],
+      summaries: [],
+      images: [],
+      measures: null,
+      stop: null,
+      submitted: true,
+    };
+    const target: RunnerTarget = {
+      kind: 'modeling',
+      factsFormat: 1,
+      tools: [
+        { type: 'function', function: { name: 'submit', description: '测试提交', parameters: { type: 'object' } } },
+      ],
+      system: () => '测试交付提交边界',
+      create: () => ({
+        formatFacts: () => '测试事实',
+        finish: () => ({}),
+        runTools: () => Promise.resolve(complete),
+        deliver: (ctx) => {
+          ctx.store.writeDelivery([{ path: 'marker.txt', bytes: new TextEncoder().encode('committed') }]);
+          ctx.store.append('delivery', ctx.turn, {
+            code: ctx.store.putBlob(new TextEncoder().encode('code')),
+            archive: ctx.store.putBlob(Uint8Array.from([1])),
+            hash: 'a'.repeat(64),
+            codeVersion: 1,
+            renders: [],
+          });
+          // 模拟同步落盘期间墙钟到点：交付文件与事件已经落盘。
+          state.now = 60_000;
+          return Promise.resolve({ codeVersion: 1, hash: 'a'.repeat(64) });
+        },
+      }),
+    };
+    const client = createClient({
+      config: { baseUrl: 'https://mock.invalid', apiKey: 'test-key', timeoutMs: 600_000 },
+      clock: () => state.now,
+      sleep: (_ms, signal) =>
+        new Promise<void>((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              reject(new DOMException('aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        }),
+      fetch: createScriptedFetch(
+        ScriptSchema.parse({
+          name: 'deliver-boundary',
+          task: '交付边界',
+          steps: [
+            {
+              reply: {
+                kind: 'message',
+                content: null,
+                toolCalls: [{ name: 'submit', arguments: {} }],
+              },
+            },
+          ],
+        }),
+        1,
+      ),
+    });
+    const outcome = await runRun(
+      {
+        task: { raw: '交付边界', fed: '交付边界', source: null },
+        seed: 0,
+        mode: 'script',
+        variant: 'base',
+        config: null,
+        limits: { wallMs: 60_000, maxTurns: 4, maxCostCny: 3.5, submitWindow: 1 },
+      },
+      {
+        target,
+        store,
+        clock: () => state.now,
+        countTokens: (text) => text.length,
+        versions: {
+          target: 'modeling',
+          modelingApi: 2,
+          modelingDts: 'd',
+          modelFormat: 2,
+          git: { commit: 'test', dirty: false, diff: null },
+          node: '24',
+          precheck: 'p',
+          sandbox: 's',
+        },
+        client,
+      },
+    );
+    assert.equal(outcome.stopReason, null);
+    assert.deepEqual(outcome.delivery, { codeVersion: 1, hash: 'a'.repeat(64) });
+    const events = openRunDir(store.dir).events();
+    assert.equal(events.filter((event) => event.type === 'delivery').length, 1);
+    const end = events.at(-1);
+    assert.ok(end?.type === 'run.end');
+    assert.equal(end.body.stopReason, null);
+    const trace = deriveTrace(events);
+    assert.equal(trace.delivered, true);
+    assert.equal(trace.stopReason, null);
+    assert.deepEqual(trace.delivery, { codeVersion: 1, hash: 'a'.repeat(64) });
+    assert.equal(existsSync(join(store.dir, 'delivery', 'marker.txt')), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('工具执行中墙钟取消：停止 wall，同轮后续不执行，迟来 submit 不交付', async () => {
   await exercise('deadline');
   await exercise('both');

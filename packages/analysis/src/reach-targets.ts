@@ -1,5 +1,5 @@
 /**
- * 可达目标（docs/ANALYSIS-SPEC.md §5.3，AGENT-SPEC §5 C17）：从存档调用表推出"应当能走到"的站立点。
+ * 可达目标（docs/GEOMETRY-RENDERING.md §5，AGENT-SPEC §5 C17）：从存档调用表推出"应当能走到"的站立点。
  *
  * 负责：每个 `floorPlate` 调用、每个带 `parapet` 的 `kind: 'flat'` 的 `roof` 调用各推出一个站立点；
  *       推不出的调用逐个列出原因；无女儿墙的平顶记进 `skipped`（有意不作目标）。

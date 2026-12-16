@@ -210,6 +210,35 @@ describe('encodeSse 往返（经 sse.ts 拼装）', () => {
     assert.deepEqual(out.response.rawArguments, original.rawArguments);
   });
 
+  it('旧记录稀疏/乱序 rawArguments.index 重映射到最终位置并恢复非法参数原文', () => {
+    const original = response({
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'call_3', type: 'function', function: { name: 'write_code', arguments: '{}' } },
+          { id: 'call_7', type: 'function', function: { name: 'read_code', arguments: '{}' } },
+        ],
+      },
+      // 旧拼装按供应方 index 排序后依次 push：provider 3 -> 最终位置 0，provider 7 -> 最终位置 1。
+      rawArguments: [
+        { index: 3, text: '{"code":"截断的' },
+        { index: 7, text: '{oops' },
+      ],
+      finishReason: 'length',
+    });
+    const out = assemble(encodeSse(original, mulberry32(12)));
+    assert.equal(out.kind, 'ok');
+    assert.deepEqual(
+      out.response.message.tool_calls?.map((call) => call.function.arguments),
+      ['{}', '{}'],
+    );
+    assert.deepEqual(out.response.rawArguments, [
+      { index: 0, text: '{"code":"截断的' },
+      { index: 1, text: '{oops' },
+    ]);
+  });
+
   it('reasoning_content 往返', () => {
     const original = response({
       message: { role: 'assistant', content: '结论', reasoning_content: '先想一想。' },

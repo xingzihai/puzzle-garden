@@ -11,6 +11,19 @@ import { CONNECT_PAINTS, faceTint, legacyBoxes, PAINT as PAINT_VALUES } from './
 
 export const PAINT = PAINT_VALUES;
 
+/** 无本地材质包时用于区分表面纹理的 v2 调色板标记，0 保持旧版通用材质。 */
+export const SURFACE = {
+  plain: 0,
+  plank: 1,
+  beam: 2,
+  masonry: 3,
+  tile: 4,
+  books: 5,
+  light: 6,
+  foliage: 7,
+  door: 8,
+} as const;
+
 /**
  * 协议版本 2：调色板项从 8 字节扩到 12 字节，新增 u16 模型 id，指向页面单独请求的官方模型包。
  * 版本 1 的 8 字节旧格表仍可解析（model 视为 0），旧场景不会因为升级而读不了。
@@ -50,6 +63,7 @@ export interface PaletteEntry {
   readonly rgb: readonly [number, number, number];
   /** v2：官方模型 id；0 表示走旧的简化几何。v1 解析结果恒为 0。 */
   readonly model: number;
+  readonly surface?: number;
 }
 
 export interface SceneCell {
@@ -73,7 +87,7 @@ export interface FaceGroup {
   readonly positions: Float32Array;
   readonly colors: Uint8Array;
   readonly indices: Uint32Array;
-  /** 每顶点 UV；没有官方纹理时全 0，材质不会启用贴图。 */
+  /** 每顶点 UV；没有图集时存放简化材质编号和主轴。 */
   readonly uvs: Float32Array;
 }
 
@@ -129,6 +143,7 @@ export function parseScene(buffer: Uint8Array): ParsedScene {
       params: [buffer[offset + 1] ?? 0, buffer[offset + 2] ?? 0, buffer[offset + 3] ?? 0, buffer[offset + 7] ?? 0],
       rgb: [buffer[offset + 4] ?? 0, buffer[offset + 5] ?? 0, buffer[offset + 6] ?? 0],
       model,
+      surface: header.version === PROTOCOL_VERSION_V1 ? 0 : (buffer[offset + 10] ?? 0),
     });
     offset += stride;
   }
@@ -231,11 +246,11 @@ function atlasUv(
       tv = (z1 - cz) / dz;
       break;
     case 4:
-      tu = (x1 - cx) / dx;
+      tu = (cx - x0) / dx;
       tv = (y1 - cy) / dy;
       break;
     default:
-      tu = (cx - x0) / dx;
+      tu = (x1 - cx) / dx;
       tv = (y1 - cy) / dy;
       break;
   }
@@ -250,15 +265,16 @@ function atlasUv(
   return [u / pack.atlas.width, v / pack.atlas.height];
 }
 
-function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack): MeshResult {
+/** 宿主可在计数时复用格表。查询用实际世界坐标，含 y=0 的真实铺装。 */
+type InspectScene = (scene: ParsedScene, at: (x: number, y: number, z: number) => number) => void;
+
+function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack, inspect?: InspectScene): MeshResult {
   const [sx, sy, sz] = scene.size;
   const [ox, oy, oz] = scene.origin;
   const table = new Uint16Array(sx * sy * sz);
   for (const cell of scene.cells) table[(cell.dy * sz + cell.dz) * sx + cell.dx] = cell.palette + 1;
 
-  /** 返回世界坐标 (x,y,z) 处邻格的画法；y ≤ 0 视为 cube（地面，RENDER-SPEC §7.1）；越界是空气。 */
-  function paintAt(x: number, y: number, z: number): number {
-    if (y <= 0) return PAINT.cube;
+  function at(x: number, y: number, z: number): number {
     const dx = x - ox;
     const dy = y - oy;
     const dz = z - oz;
@@ -266,6 +282,13 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack): Mes
     const slot = table[(dy * sz + dz) * sx + dx] ?? 0;
     if (slot === 0) return PAINT.skip;
     return scene.palette[slot - 1]?.paint ?? PAINT.skip;
+  }
+
+  inspect?.(scene, at);
+
+  /** 仅渲染剔面时把 y ≤ 0 当成地面（RENDER-SPEC §7.1）。 */
+  function paintAt(x: number, y: number, z: number): number {
+    return y <= 0 ? PAINT.cube : at(x, y, z);
   }
 
   function occludes(x: number, y: number, z: number): boolean {
@@ -403,7 +426,9 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack): Mes
         const [u, v] = atlasUv(pack, textured, face, box, corner);
         uvs.push(u, v);
       } else {
-        uvs.push(whiteU, whiteV);
+        // 未绑定图集时 UV 通道空闲，按面传递简化材质编号及主轴。
+        if (pack === undefined) uvs.push(entry.surface ?? 0, entry.params[0]);
+        else uvs.push(whiteU, whiteV);
       }
     }
     const tinted = textured?.tint === true;
@@ -452,9 +477,10 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack): Mes
     ];
     const boxes = legacyBoxes(paint, entry.params, connected);
     for (const legacy of boxes) {
-      const [x0, y0, z0, x1, y1, z1] = legacy;
+      const [x0, y0, z0, x1, y1, z1, rgb] = legacy;
+      const part = rgb === undefined || !emit ? entry : { ...entry, rgb, surface: SURFACE.plain };
       const box: MeshPackBox = { from: [x0, y0, z0], to: [x1, y1, z1], faces: [] };
-      for (let face = 0; face < 6; face += 1) emitFace(entry, paint, wx, wy, wz, box, face, undefined);
+      for (let face = 0; face < 6; face += 1) emitFace(part, paint, wx, wy, wz, box, face, undefined);
     }
   }
 
@@ -476,8 +502,8 @@ function buildMesh(scene: ParsedScene, emit: boolean, pack?: MeshModelPack): Mes
 }
 
 /** 只数面、不生成顶点（宿主侧上限检查与面数核对用）。 */
-export function countFaces(buffer: Uint8Array, pack?: MeshModelPack): number {
-  return buildMesh(parseScene(buffer), false, pack).faces;
+export function countFaces(buffer: Uint8Array, pack?: MeshModelPack, inspect?: InspectScene): number {
+  return buildMesh(parseScene(buffer), false, pack, inspect).faces;
 }
 
 /** 生成面缓冲（页面侧建几何用）。 */

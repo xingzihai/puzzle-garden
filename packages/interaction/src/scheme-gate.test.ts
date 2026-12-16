@@ -202,6 +202,42 @@ test('入口归属只认入口 / 门 must；声明侧只有窗时不把窗当入
   assert.ok(!reportValue.issues.some((candidate) => candidate.code.startsWith('door-clearance-')));
 });
 
+test('门内净空按进深分组，不把前文的长凳尺寸或其它已满足条款算作失败', () => {
+  const base = RUN7.requirements.find((item) => item.id === 'req-door-clear-1m')!;
+  const requirements = graphWith([base.id], [{ ...base, id: 'deep', text: '4m 的长凳靠墙，门内保留 3 米净空。' }]);
+  const check = reportWith(REV2, requirements);
+  assert.deepEqual(issueOf(check, 'door-clearance-3m').mustIds, ['deep']);
+  assert.ok(!check.issues.some((item) => item.code === 'door-clearance-1m'));
+  assert.ok(check.checkedMustIds.includes(base.id));
+  const noEntrance = DesignScheme.parse({ ...REV2, openings: REV2.openings.filter((item) => item.kind === 'window') });
+  assert.ok(reportWith(noEntrance, requirements).uncheckedMustIds.includes(base.id));
+});
+
+test('上下层家具投影重叠不构成入口或桌台通道阻挡', () => {
+  const main = REV2.interiors[0]!;
+  const counter = main.furnitureSpecs.find((item) => item.kind === 'counter')!;
+  const upper = (x: number, z: number) =>
+    DesignScheme.parse({
+      ...REV2,
+      levels: [...REV2.levels, { id: 'f2', name: '楼上', elevation: 5, height: 4 }],
+      spaces: [
+        ...REV2.spaces,
+        { ...REV2.spaces[0], id: 'upper', level: 'f2', bounds: { min: [2, 5, 2], max: [12, 9, 10] } },
+      ],
+      interiors: [
+        { ...main, furnitureSpecs: main.furnitureSpecs.filter((item) => item.id !== counter.id) },
+        {
+          ...main,
+          id: 'upper-interior',
+          spaceId: 'upper',
+          furnitureSpecs: [{ ...counter, bounds: { min: [x, 5, z], max: [x + 1, 6, z + 2] } }],
+        },
+      ],
+    });
+  assert.ok(report(upper(3, 3)).passed);
+  assert.ok(report(upper(7, 5)).passed);
+});
+
 test('入口净宽变异：2m → 3m 报 entrance-width-2m', () => {
   const scheme = DesignScheme.parse({
     ...REV2,

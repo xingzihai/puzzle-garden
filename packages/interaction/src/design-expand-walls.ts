@@ -1,4 +1,3 @@
-/* eslint-disable max-lines */
 /** 墙段拓扑、共享墙去重与洞口展开；由 design-expand.ts 调用，不读写外部状态。 */
 import type { Bounds } from './primitives.ts';
 import { IntentValidationError } from './design-intent.ts';
@@ -443,6 +442,9 @@ export function buildEnvelope(
     }
     const hostMetrics = metricsFor(host);
     const isEntrance = opening.role === 'entrance';
+    if (isEntrance && opening.kind === 'window') {
+      fail('entrance-invalid', `openings.${opening.id}.kind`, '窗不能作为入口，请使用 door、gate 或 opening');
+    }
     const isDoorLike = isEntrance || opening.kind === 'door' || opening.kind === 'gate';
     const entranceNeedsExterior = isEntrance && !host.exterior;
     let placement: OpeningPlacement | null = null;
@@ -457,7 +459,18 @@ export function buildEnvelope(
         isDoorLike ? 'entrance-door' : 'window',
       );
       const fullWidth = candidatesForRelocation.find((candidate) => candidate.available >= opening.width);
-      if (fullWidth !== undefined) {
+      // 单独占一面的外窗优先保留采光、看景方向。其他墙段同向且能放全宽时仍优先换段。
+      // 有门窗竞争这面墙时保留原有避让策略，避免缩窄后又被入口挤掉。
+      const keepWindowSide =
+        opening.kind === 'window' &&
+        !isEntrance &&
+        host.exterior &&
+        hostMetrics.available > 0 &&
+        fullWidth?.side !== opening.side &&
+        !intent.openings.some(
+          (other) => other.id !== opening.id && other.roomId === opening.roomId && other.side === opening.side,
+        );
+      if (fullWidth !== undefined && !keepWindowSide) {
         placement = placementOn(fullWidth.host, fullWidth.side, room, opening.width, null);
         relocated = placement !== null;
       }
@@ -583,8 +596,10 @@ export function buildEnvelope(
       acceptedByHost.set(candidate.host.id, accepted);
       continue;
     }
-    const hostStart = alongStart(candidate.host);
-    const hostEnd = alongEnd(candidate.host);
+    // 避让时沿用首次选位的两端退距，否则移到转角的洞会被施工骨架跳过。
+    const { start, inset, available } = metricsFor(candidate.host);
+    const hostStart = start + inset;
+    const hostEnd = hostStart + available;
     const occupied = [...accepted].sort((a, b) => a.start - b.start);
     const gaps: { readonly start: number; readonly end: number }[] = [];
     let cursor = hostStart;
@@ -648,6 +663,13 @@ export function buildEnvelope(
   const resolved = [...acceptedByHost.values()].flat().sort((a, b) => a.order - b.order);
   const entrance = resolved.find((candidate) => candidate.role === 'entrance');
   if (entrance === undefined) fail('entrance-invalid', 'openings', '至少需要一个 entrance 洞口');
+  // SchemeOpening 不保留 role。方案门和施工单以入口侧第一个非窗洞口为准，
+  // 因此只在同侧有更早声明的副门时提前入口，其他洞口仍保持原顺序。
+  const firstDoor = resolved.findIndex((item) => item.side === entrance.side && item.kind !== 'window');
+  if (resolved[firstDoor] !== entrance) {
+    resolved.splice(resolved.indexOf(entrance), 1);
+    resolved.splice(firstDoor, 0, entrance);
+  }
   if (entrance.side !== intent.site.entrance.side) {
     warn(
       'entrance-side-updated',

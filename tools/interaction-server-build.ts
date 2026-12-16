@@ -159,6 +159,7 @@ function describeEvent(event: DesignBuildEvent): string | null {
     case 'tool.result':
       return `工具结果 ${displayText(event.body.status, 'unknown')}`;
     case 'check.result': {
+      if (event.body.status !== undefined) return `检查：${event.body.status}`;
       if (event.body.precheck.kind !== 'ok') return '检查：precheck-failed';
       const run = event.body.run;
       if (run === null) return '检查：not-finished';

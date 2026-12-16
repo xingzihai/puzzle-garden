@@ -25,7 +25,7 @@ import { checkCode } from '@pg/agent/tools/check';
 import { submit } from '@pg/agent/tools/submit';
 import { buildBuildSheet } from './build-sheet.ts';
 import { buildFixture } from './conformance-matrix-fixtures.ts';
-import { buildConformanceDiffReport, loadArchive, loadSpec } from './conformance-diff.ts';
+import { compareConformance, loadArchive, loadSpec } from './conformance-diff.ts';
 import { projectExpectedFurniture } from './coverage-evidence.ts';
 import { buildRun7PerfectGrid } from './fixtures/run7-perfect-grid.ts';
 
@@ -34,15 +34,6 @@ const FIXTURE_DIR = fileURLToPath(new URL('./fixtures/conformance-run9-v2/', imp
 const RUN9_SPEC = join(FIXTURE_DIR, 'build-spec.json');
 const RUN9_ARCHIVE = join(FIXTURE_DIR, 'building.pgar');
 const TEA_HOUSE_SPEC = fileURLToPath(new URL('./fixtures/live-run-20261022/build-spec.json', import.meta.url));
-
-/**
- * ConformanceDiffReport 是生产 shadow 报告（含 spec / archive 元数据），与 check_code 的 DiffReport
- * 共享 items / summary / notCompared / context / notes，但没有 measurement 字段。check_code 只读取
- * 共享部分，因此这里仅做类型桥接，运行时保持同一份 canonical 对象。
- */
-function asDiffReport(report: ReturnType<typeof buildConformanceDiffReport>): DiffReport {
-  return report as unknown as DiffReport;
-}
 
 function okRun(grid: Grid, archive: Uint8Array): RunResult {
   const hash = hashGrid(grid);
@@ -79,7 +70,14 @@ async function runCheck(
       runCode: () => Promise.resolve(okRun(grid, archive)),
       registry,
       expectedObjects,
-      ...(conformanceReport === undefined ? {} : { conformanceReport }),
+      ...(conformanceReport === undefined
+        ? {}
+        : {
+            onCheckArchive: (checked: Uint8Array) => {
+              assert.deepEqual(checked, archive);
+              return { report: conformanceReport };
+            },
+          }),
       ...(expectedFurniture === undefined ? {} : { expectedFurniture }),
       clock: () => {
         now += 1;
@@ -99,7 +97,7 @@ describe('WS1：check_code 逐对象 diff（report-only）', () => {
     const archive = readFileSync(RUN9_ARCHIVE);
     const sheet = buildBuildSheet(spec);
     // 与 conformance-shadow 相同：同一份 spec / archive / grid，走 grid-backed evaluateOpenings 口径。
-    const canonicalReport = buildConformanceDiffReport({
+    const { diff: canonicalReport, report: persisted } = compareConformance({
       spec,
       grid,
       registry,
@@ -109,7 +107,10 @@ describe('WS1：check_code 逐对象 diff（report-only）', () => {
       archiveSha256,
       archiveBytes: bytes,
     });
-    const result = await runCheck(grid, archive, sheet.expectedObjects, asDiffReport(canonicalReport));
+    assert.equal(canonicalReport.items, persisted.items);
+    assert.equal(canonicalReport.summary, persisted.summary);
+    assert.equal('measurement' in persisted, false);
+    const result = await runCheck(grid, archive, sheet.expectedObjects, canonicalReport);
 
     const report = result.conformance;
     assert.ok(report !== undefined);

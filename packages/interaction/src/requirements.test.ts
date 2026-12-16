@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { exampleRequirements } from './example.ts';
-import { RequirementGraph } from './requirements.ts';
+import { deduplicateRequirementFields, RequirementGraph } from './requirements.ts';
 
 function messages(value: unknown): string {
   const result = RequirementGraph.safeParse(value);
@@ -25,6 +25,27 @@ test('需求 id 重复被拒绝', () => {
   const base = exampleRequirements();
   const duplicate = { ...base, requirements: [...base.requirements, base.requirements[0]!] };
   assert.match(messages(duplicate), /需求 id 重复：req-use/);
+});
+
+test('只有正式字段与副本完全相同才去重，冲突、字段缺失与未知字段仍须修补', () => {
+  const base = exampleRequirements();
+  const item = base.requirements[0]!;
+  const identical = Object.freeze({ ...item, text_dup: item.text, affects_dup: [...item.affects] });
+  const input = [identical];
+  assert.deepEqual(deduplicateRequirementFields(input), { items: [item], count: 2 });
+  assert.equal(identical.text_dup, item.text);
+  const { text, ...other } = item;
+  for (const wrong of [
+    { ...item, text_dup: '不同要求' },
+    { ...other, text_dup: text },
+    { ...item, note: text, note_dup: text },
+  ]) {
+    const raw = [wrong, ...base.requirements.slice(1)];
+    const result = deduplicateRequirementFields(raw);
+    assert.equal(result.count, 0);
+    assert.equal(result.items, raw);
+    assert.equal(RequirementGraph.safeParse({ ...base, requirements: result.items }).success, false);
+  }
 });
 
 test('冲突引用不存在的需求被拒绝', () => {

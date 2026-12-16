@@ -66,6 +66,59 @@ export function truncatedFailure(code: 'insufficient_system_resource' | 'aborted
   return makeFailure({ class: 'truncated', code, status: null, retriable: true, message: `生成被中断：${code}` });
 }
 
+export interface ServerFailureInput {
+  readonly message: string;
+  readonly status?: number | null;
+  readonly retriable?: boolean;
+}
+
+/**
+ * SSE / 服务端在响应流里返回的错误（HTTP 200 之后）。带 HTTP 状态时沿用 httpFailure 的分类；
+ * 其余按可重试性归类：可重试或未知归 transport/network，明确永久错误归 invalid-response/server-error。
+ */
+export function serverFailure(input: ServerFailureInput): LlmFailure {
+  const status = input.status ?? null;
+  if (status !== null) {
+    if (status === 429) {
+      return makeFailure({
+        class: 'http',
+        code: 'http_429',
+        status,
+        retriable: true,
+        message: input.message,
+      });
+    }
+    if (status >= 400 && status < 500) {
+      return makeFailure({
+        class: 'http',
+        code: 'http_4xx',
+        status,
+        retriable: false,
+        message: input.message,
+      });
+    }
+    if (status >= 500 && status < 600) {
+      return makeFailure({
+        class: 'http',
+        code: 'http_5xx',
+        status,
+        retriable: true,
+        message: input.message,
+      });
+    }
+  }
+  if (input.retriable === false) {
+    return makeFailure({
+      class: 'invalid-response',
+      code: 'server-error',
+      status: null,
+      retriable: false,
+      message: input.message,
+    });
+  }
+  return makeFailure({ class: 'transport', code: 'network', status: null, retriable: true, message: input.message });
+}
+
 /** 调用方 signal 取消。不可重试，按预留全额结算。 */
 export function cancelledFailure(): LlmFailure {
   return makeFailure({

@@ -1,5 +1,6 @@
 /** 世界的基础构件与锚点关系；宿主合成在闭包外单独暴露，不提供模型执行或 I/O。 */
 import { isAir, type BlockTable } from '@pg/core/block-state';
+import { XZ_MIN, XZ_MAX, Y_MIN, Y_MAX } from '@pg/core/coord';
 import {
   parse,
   plinthSchema,
@@ -18,9 +19,9 @@ import {
   enclosureSchema,
   pavingSchema,
 } from './schema.ts';
-import type { Surface, Facade, Side } from './schema.ts';
+import type { Surface, Facade, Side, Point } from './schema.ts';
 import { bounds, expand, boxWrites, openingWrites, type OpeningSpan } from './shapes.ts';
-import { Writer } from './writer.ts';
+import { Writer, isWriteLayer } from './writer.ts';
 import { createMassingImport, type WorldOptions } from './massing-import.ts';
 import { createSurfaceShell } from './shell.ts';
 import { stairPlan, stepsPlan, thresholdScan, doorBlockedError, commonFootprint } from './circulation.ts';
@@ -54,7 +55,6 @@ export type {
   WorldHost,
   SurfaceReference,
 } from './world-types.ts';
-
 /** `options.callSite`：成功登记一次调用时取一次源码行号；`options.massing`：宿主注入的草模资产（§5.2）。 */
 export function createWorld(table: BlockTable, options: WorldOptions = {}): WorldHost {
   const writer = new Writer(table, options.callSite);
@@ -133,14 +133,27 @@ export function createWorld(table: BlockTable, options: WorldOptions = {}): Worl
     ...createMassingImport(writer, options.massing),
     ...createSurfaceShell(writer),
     set(x, y, z, block, writeLayer) {
-      const point = parse(pointSchema, [x, y, z]);
+      // set 的输入固定为三个标量。非法坐标仍先交给同一 schema，保留错误顺序与文案。
+      const point: Point = [x, y, z];
+      if (
+        !Number.isSafeInteger(x) ||
+        !Number.isSafeInteger(y) ||
+        !Number.isSafeInteger(z) ||
+        x < XZ_MIN ||
+        x > XZ_MAX ||
+        y < Y_MIN ||
+        y > Y_MAX ||
+        z < XZ_MIN ||
+        z > XZ_MAX
+      )
+        parse(pointSchema, point);
       const state = writer.material(block);
-      if (writeLayer !== undefined) parse(writeLayerSchema, writeLayer);
+      if (writeLayer !== undefined && !isWriteLayer(writeLayer)) parse(writeLayerSchema, writeLayer);
       if (isAir(state) && writeLayer !== undefined && writeLayer !== 'opening') {
         throw new Error(`writeLayer=${writeLayer} 不合法：空气必须写入 opening 层`);
       }
       const layer = isAir(state) ? 'opening' : (writeLayer ?? 'structure');
-      writer.commit('set', { point, block, writeLayer: layer }, boxWrites(point, point, state, layer));
+      writer.commit('set', { point, block, writeLayer: layer }, [{ x, y, z, state, writeLayer: layer }]);
     },
     box(from, to, block, writeLayer) {
       const a = parse(pointSchema, from);
@@ -322,7 +335,7 @@ export function createWorld(table: BlockTable, options: WorldOptions = {}): Worl
           );
       }
       // 重复参数不能把原本越界的 at 悄悄移回立面。
-      openingWrites({ ...p, sill: baseSill }, air, fill, frame, canopy, mullion, facadeInfo);
+      const basePlan = openingWrites({ ...p, sill: baseSill }, air, fill, frame, canopy, mullion, facadeInfo);
       const copies = [{ at: p.at, sill: baseSill }];
       if (p.repeat !== undefined && 'every' in p.repeat) {
         const rim = p.frame?.width ?? 0;
@@ -357,9 +370,10 @@ export function createWorld(table: BlockTable, options: WorldOptions = {}): Worl
         // S1：sill 改从该层站立面（楼板顶面 = 层底 y + 楼板厚 1）起算，sill 0 的门与楼面齐平。
         for (const i of p.repeat.storeys) copies.push({ at: p.at, sill: p.sill + i * storeyHeight + 1 });
       }
-      const plans = copies.map((copy) =>
-        openingWrites({ ...p, ...copy }, air, fill, frame, canopy, mullion, facadeInfo),
-      );
+      const baseCopy = copies.length === 1 && copies[0]?.at === p.at && copies[0].sill === baseSill;
+      const plans = baseCopy
+        ? [basePlan]
+        : copies.map((copy) => openingWrites({ ...p, ...copy }, air, fill, frame, canopy, mullion, facadeInfo));
       const first = plans[0];
       if (first === undefined) throw new Error('opening.repeat 没有可放置的洞');
       // R6 对称：新开的门 / 院门若已被此前楼梯堵死，整次调用失败。

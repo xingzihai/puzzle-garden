@@ -1,5 +1,5 @@
 /**
- * 函数草模查看器端到端集成测试（MODELING-SPEC §4）：真实 `startMassingServer({ model })` + puppeteer-core。
+ * 函数草模无头渲染页端到端集成测试（MODELING-SPEC §4）：真实 `startModelRenderServer({ model })` + puppeteer-core。
  *
  * 覆盖：`--model` 对应的模型模式加载（`/` 为 modelViewerHtml、`/api/model` 200）、mesh 页面模块 200、
  * 无页面 / 控制台错误；画布确实画出部件（像素统计）；整体 / 俯视 / 侧视切换改变画面；剖切轴与位置的 min/max/step
@@ -22,7 +22,7 @@ import type { Browser, ElementHandle, Page } from 'puppeteer-core';
 import { createModel } from '@pg/modeling/model';
 import type { ModelDocument } from '@pg/modeling/schema';
 
-import { startMassingServer } from './server.ts';
+import { startModelRenderServer } from './model-render-server.ts';
 
 const CHROME = '/usr/bin/google-chrome';
 /** 与 @pg/render 的 FLAGS 同款；web 不声明 @pg/render，故复制一份。 */
@@ -195,14 +195,14 @@ async function pickPart(page: Page, canvas: ElementHandle): Promise<SelectionDet
 const support = { ok: existsSync(CHROME) };
 
 test(
-  '函数草模查看器集成：加载、部件渲染、剖切与 source 文本',
+  '函数草模渲染页集成：加载、部件渲染、剖切与 source 文本',
   { timeout: 120_000, skip: support.ok ? false : `找不到 ${CHROME}` },
   async (t) => {
     rmSync(SHOT_DIR, { recursive: true, force: true });
     mkdirSync(SHOT_DIR, { recursive: true });
     const userDataDir = mkdtempSync(join(tmpdir(), `pg-model-viewer-${String(process.pid)}-`));
     const model = buildModel();
-    const server = await startMassingServer({ port: 0, model });
+    const server = await startModelRenderServer({ port: 0, model });
     let browser: Browser | undefined;
 
     t.after(async () => {

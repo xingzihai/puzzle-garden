@@ -192,6 +192,33 @@ describe('EVENT_SCHEMAS 坏样本', () => {
     assert.equal(schema.safeParse({ ...body, status: 'build-error', document: REF, documentHash: SHA }).success, false);
     assert.equal(schema.safeParse({ ...body, status: 'unknown' }).success, false);
   });
+
+  it('check.result 的 status 可选：旧事件缺省可解析，全部 CheckStatus 通过，未知状态拒绝', () => {
+    const legacy = GOOD_BODIES['check.result'] as Record<string, unknown>;
+    const schema = EVENT_SCHEMAS['check.result'];
+    assert.equal(schema.safeParse(legacy).success, true);
+    for (const status of [
+      'ok',
+      'precheck-failed',
+      'precheck-too-large',
+      'precheck-timeout',
+      'precheck-out-of-memory',
+      'build-error',
+      'run-timeout',
+      'run-out-of-memory',
+      'run-output-too-large',
+      'run-crashed',
+      'run-too-large',
+      'run-assets-too-large',
+      'measurement-error',
+      'gates-error',
+      'sandbox-unsupported',
+      'internal-error',
+    ]) {
+      assert.equal(schema.safeParse({ ...legacy, status }).success, true, status);
+    }
+    assert.equal(schema.safeParse({ ...legacy, status: 'unknown' }).success, false);
+  });
   for (const type of Object.keys(GOOD_BODIES) as EventType[]) {
     it(`${type} 多出未知字段时拒绝`, () => {
       const body = { ...(GOOD_BODIES[type] as Record<string, unknown>), unexpected: 1 };
@@ -428,6 +455,71 @@ describe('辅助 schema 边界', () => {
     assert.equal(EVENT_SCHEMAS['run.start'].safeParse({ ...base, parent }).success, true);
     assert.equal(EVENT_SCHEMAS['run.start'].safeParse({ ...base, parent: { ...parent, turn: 0 } }).success, false);
     assert.equal(EVENT_SCHEMAS['run.start'].safeParse({ ...base, parent: { ...parent, runId: '' } }).success, false);
+  });
+
+  it('run.start.replayInputs：可选；合法 refs 与枚举通过，旧记录缺省通过，未知键 / 坏值拒绝', () => {
+    const base = GOOD_BODIES['run.start'] as Record<string, unknown>;
+    assert.equal(EVENT_SCHEMAS['run.start'].safeParse(base).success, true, '旧记录缺 replayInputs 仍可解析');
+    const replayInputs = {
+      variant: 'refine',
+      model: 'deepseek-flash',
+      initialDraft: REF,
+      initialDesign: REF,
+      initialBuildSheet: REF,
+      requireDesign: true,
+      designAuthority: 'fixed',
+      initialImages: [{ name: 'iso-se.png', png: REF }],
+    };
+    assert.equal(EVENT_SCHEMAS['run.start'].safeParse({ ...base, replayInputs }).success, true);
+    assert.equal(
+      EVENT_SCHEMAS['run.start'].safeParse({ ...base, replayInputs: { ...replayInputs, model: 'other' } }).success,
+      false,
+    );
+    assert.equal(
+      EVENT_SCHEMAS['run.start'].safeParse({ ...base, replayInputs: { ...replayInputs, extra: 1 } }).success,
+      false,
+    );
+    assert.equal(
+      EVENT_SCHEMAS['run.start'].safeParse({ ...base, replayInputs: { initialImages: [{ name: 'x', png: {} }] } })
+        .success,
+      false,
+    );
+    // replayInputs 明确拒绝密钥 / live 配置（strictObject 未知键）。
+    for (const forbidden of [{ apiKey: 'sk-secret' }, { baseUrl: 'https://api.example' }, { config: {} }]) {
+      assert.equal(
+        EVENT_SCHEMAS['run.start'].safeParse({ ...base, replayInputs: { ...replayInputs, ...forbidden } }).success,
+        false,
+        JSON.stringify(forbidden),
+      );
+    }
+  });
+
+  it('run.end.cancel：旧记录缺省通过；合法取消阶段 / 工具位置通过；坏字段拒绝', () => {
+    const base = GOOD_BODIES['run.end'] as Record<string, unknown>;
+    assert.equal(EVENT_SCHEMAS['run.end'].safeParse(base).success, true);
+    const cancels = [
+      { turn: 1, phase: 'request' },
+      { turn: 2, phase: 'request', attempt: 1 },
+      { turn: 1, phase: 'backoff', attempt: 1, delayMs: 5000 },
+      { turn: 3, phase: 'tool' },
+      { turn: 3, phase: 'tool', toolIndex: 1, callId: 'call_1', started: true },
+      { turn: 1, phase: 'deliver' },
+    ];
+    for (const cancel of cancels) {
+      assert.equal(EVENT_SCHEMAS['run.end'].safeParse({ ...base, cancel }).success, true, JSON.stringify(cancel));
+    }
+    const bad = [
+      { turn: 0, phase: 'request' },
+      { turn: 1, phase: 'unknown' },
+      { turn: 1, phase: 'backoff', delayMs: -1 },
+      { turn: 1, phase: 'tool', toolIndex: -1 },
+      { turn: 1, phase: 'tool', started: 'yes' },
+      { turn: 1, phase: 'tool', callId: '' },
+      { turn: 1, phase: 'deliver', extra: 1 },
+    ];
+    for (const cancel of bad) {
+      assert.equal(EVENT_SCHEMAS['run.end'].safeParse({ ...base, cancel }).success, false, JSON.stringify(cancel));
+    }
   });
 
   it('render.result.purpose 接受 massing（决策 #115）', () => {

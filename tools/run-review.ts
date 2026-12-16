@@ -263,6 +263,15 @@ async function loadReviewInputs(
   return { expected, evidence, verifiedMustIds };
 }
 
+type CheckResultEvent = Extract<Event, { readonly type: 'check.result' }>;
+
+/** check.result 的检查通过判定：新事件按真实 status；旧事件缺 status 时回退 run.kind === 'ok'。 */
+function checkPassedOf(event: CheckResultEvent | null): boolean | null {
+  if (event === null) return null;
+  if (event.body.status !== undefined) return event.body.status === 'ok';
+  return event.body.run?.kind === 'ok';
+}
+
 /**
  * 默认评审 builder：从 run 的 events.jsonl 取最后一条 check.result 的执行摘要，
  * 结合交付事件 / result.delivery 与渲染图数量组装 ReviewRunFacts；
@@ -300,7 +309,7 @@ export async function defaultWebReviewBuilder(input: {
     failure: input.result.outcome.failure?.message ?? null,
     delivered: input.result.delivery !== null || hasDeliveryEvent,
     stopReason: input.result.outcome.stopReason,
-    checkPassed: lastCheck === null ? null : run?.kind === 'ok',
+    checkPassed: checkPassedOf(lastCheck),
     cells: okRun?.cells ?? null,
     bounds: okRun?.bounds ?? null,
     renders: input.result.renders.length,
@@ -347,7 +356,7 @@ function runFactsFromEvents(events: readonly Event[], runDir: string, spec: Buil
     failure: lastEnd?.body.failure?.message ?? null,
     delivered,
     stopReason,
-    checkPassed: lastCheck === null ? null : run?.kind === 'ok',
+    checkPassed: checkPassedOf(lastCheck),
     cells: okRun?.cells ?? null,
     bounds: okRun?.bounds ?? null,
     renders: deliveredRenders,

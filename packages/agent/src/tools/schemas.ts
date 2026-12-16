@@ -4,9 +4,10 @@
  *
  * 负责：参数 schema、给模型看的 JSON Schema（去掉 `$schema` 键，C19）与整体工具定义数组。
  * 不负责：执行工具（code-edit / submit / check / view / probe / plan / design / massing）、拼 ChatRequest（runner）。
- * 本文件是纯函数：只依赖 zod，不做 I/O。工具描述会影响 token 预算（§3.1），改动要重测。
+ * 本文件是纯函数：只依赖 zod 与纯取景约束，不做 I/O。工具描述会影响 token 预算（§3.1），改动要重测。
  */
 
+import { VIEW_NAMES, ViewFocusSchema, supportsFocus } from '@pg/render/camera';
 import { z } from 'zod';
 
 /** 工具名的唯一来源：system 提示、runner、测试都从这里取，保证同源（AGENT-SPEC §3.1）。 */
@@ -39,8 +40,7 @@ export function isMassingToolName(name: string): name is MassingToolName {
   return (MASSING_TOOL_NAMES as readonly string[]).includes(name);
 }
 
-/** 视图名（RENDER-SPEC §11）：与 @pg/render 的 ViewName 同集合；此处不 import render，避免运行时依赖。 */
-export const VIEW_NAMES = ['south', 'east', 'north', 'west', 'top', 'iso-se', 'iso-nw', 'interior', 'cutaway'] as const;
+export { VIEW_NAMES };
 
 /** 编辑条数上限（AGENT-SPEC §4.1）：模型一次最多改 20 处。 */
 export const MAX_EDITS = 20;
@@ -82,18 +82,30 @@ export const ReadCodeArgs = z.strictObject({
 
 export const CheckCodeArgs = z.strictObject({});
 
-export const ViewBuildingArgs = z.strictObject({
-  views: z.array(z.enum(VIEW_NAMES)).min(1).max(4).optional(),
-});
+export const ViewBuildingArgs = z
+  .strictObject({
+    views: z
+      .array(z.enum(VIEW_NAMES))
+      .min(1)
+      .max(4)
+      .refine((views) => new Set(views).size === views.length, { message: 'views 不能重复' })
+      .optional(),
+    focus: ViewFocusSchema.optional(),
+  })
+  .refine((args) => args.focus === undefined || supportsFocus(args.views ?? []), {
+    path: ['focus'],
+    message: 'focus 不支持 interior 或 cutaway，请选斜视、立面或 top',
+  });
 
 /** probe 单次最多查询的点数（与 tools/probe.ts 的 PROBE_MAX_POINTS 一致）。 */
 export const MAX_PROBE_POINTS = 32;
 
 const ProbePointArgs = z.array(z.int()).length(3);
 
-/** probe 参数：points / box / section 恰好给一个（Phase 3C）。 */
+/** probe 参数：points / box / section / route 恰好给一个（Phase 3C）。 */
 export const ProbeArgs = z
   .strictObject({
+    route: z.array(ProbePointArgs).min(2).max(8).optional(),
     points: z.array(ProbePointArgs).min(1).max(MAX_PROBE_POINTS).optional(),
     box: z
       .strictObject({
@@ -110,9 +122,9 @@ export const ProbeArgs = z
       .optional(),
   })
   .superRefine((value, ctx) => {
-    const count = [value.points, value.box, value.section].filter((item) => item !== undefined).length;
+    const count = [value.points, value.box, value.section, value.route].filter((item) => item !== undefined).length;
     if (count !== 1) {
-      ctx.addIssue({ code: 'custom', message: 'points / box / section 必须且只能提供一个' });
+      ctx.addIssue({ code: 'custom', message: 'points / box / section / route 必须且只能提供一个' });
     }
     if (value.box !== undefined) {
       const { min, max } = value.box;
@@ -204,19 +216,28 @@ export const TOOL_ARGS = {
 
 /** 与 §4 表一一对应的描述；改动即改变 `versions.tools`。 */
 const DESCRIPTIONS: Record<ToolName, string> = {
-  write_code: '整份写入当前稿（第一版，或推倒重来）。',
-  edit_code: '局部修改当前稿：每条 find 必须在当前稿里恰好出现 1 次（逐字匹配），任一条失败则全部不生效。',
+  write_code: '整份写入当前稿（第一版，或推倒重来）；写入后先 check_code 再 view_building。',
+  edit_code:
+    '局部修改当前稿：每条 find 必须在当前稿里恰好出现 1 次（逐字匹配），任一条失败则全部不生效；成功后会自动 check_code。',
   read_code: '带行号读当前稿；缺省全文，一次最多 400 行。',
-  check_code: '对当前稿做类型预检 → 执行 → 测量，作用于当前稿。',
-  view_building: '渲染最近一次执行成功的存档（缺省 iso-se 与 iso-nw），图附在本轮末尾。',
+  check_code:
+    '对当前稿做类型预检 → 执行 → 测量与质量事实（明度档/暴露平墙/洞口对齐/屋面顶面/体量），作用于当前稿；' +
+    'edit_code 已自动检查，write_code 后需要调用。',
+  view_building:
+    '渲染最近一次执行成功的存档，图附在本轮末尾。views 可传 1–4 个不同视角，缺省 iso-se 与 iso-nw。' +
+    '斜视按入口和临街面选，iso-se 东南、iso-nw 西北、iso-sw 西南、iso-ne 东北。' +
+    '局部放大可传 focus={min:[x,y,z],max:[x,y,z]}，只画半开盒 min≤坐标<max 内的方块，y≥0。' +
+    '局部仅支持斜视、立面和 top，不计全景检查。省略 focus 看整座建筑。',
   probe:
     '读取最近一次执行成功的存档，回答“这一格最终是什么、是谁写的”。' +
     'points 逐点返回最终方块与来源调用（最多 32 个）；box 汇总半开盒（最多 4096 格）并列出实体格（最多 40 个）；' +
-    'section 输出固定宽度 ASCII 剖面（axis=x 扫 z，axis=z 扫 x，行按 y 降序；最多 1200 格）。三种模式任选一种，不渲染图片。',
+    'section 输出固定宽度 ASCII 剖面（axis=x 扫 z，axis=z 扫 x，行按 y 降序；最多 1200 格）。' +
+    '超过上限的 box / section 会自动裁剪并标注原请求；route 给 2–8 个脚部坐标 [[x,y,z],…]，从第一个点按顺序实测每段能否步行及最短步数，支持悬空起点。四种模式任选一种，不渲染图片。',
   plan:
     '维护施工计划：read 读回当前计划；update 整体替换阶段与 must 清单（id / status / evidence）；' +
     'conflict 记录一条待解决冲突（不中断 run）。计划摘要会出现在每轮事实行里。',
-  submit: '宣布完成；只有当前稿已 check_code 且执行成功时才会被接受。',
+  submit:
+    '宣布完成；只有当前稿已 check_code 且执行成功时才会被接受（edit_code 已自动检查，write_code 后需先 check_code）。',
   write_design:
     '写入/整体替换本阶段的设计文档（骨架层与细化层都用；建议包含任务目标、验收标准、必须实现的重点、美术设计，以及用注释/公式表达重复规律）。',
   read_design: '读当前设计文档，没有时给出提示。',

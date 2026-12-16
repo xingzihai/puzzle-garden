@@ -1,0 +1,9 @@
+{
+  "lanternSupport": true,
+  "extent": {
+    "maxX": 11,
+    "maxZ": 13,
+    "maxHeight": 16
+  },
+  "potSupport": true
+}
