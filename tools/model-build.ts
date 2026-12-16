@@ -3,7 +3,7 @@
  *
  * 负责：参数解析；真实 `@pg/sandbox/modeling` 预检 + 执行；把 source.ts / model.json / manifest.json
  *   先写进同父目录的临时目录，成功后 rename 成目标目录（原子）；已存在目标目录一律拒绝，绝不留半个交付。
- * 不负责：Agent 循环（tools/model-agent.ts）、查看器（packages/web）。
+ * 不负责：Agent 循环（tools/model-agent.ts）、无头模型渲染（@pg/web/model-render）。
  *
  * 退出码：成功 0；执行失败或目标目录已存在 1；参数 / 读文件错误 2。
  * hash 直接取 sandbox 的 codeHash / documentHash，与 agent check 事件同口径，不另算一份。

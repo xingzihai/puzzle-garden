@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 
-import { createClient, IDLE_TIMEOUT_MS, MAX_ATTEMPTS } from './client.ts';
+import { createClient, IDLE_TIMEOUT_MS, LLM_CLIENT_VERSION, MAX_ATTEMPTS } from './client.ts';
 import type { AttemptRecord, ChatClient, CompleteOptions, RetryInfo } from './client.ts';
 import { isLlmError } from './errors.ts';
 import { createScriptedFetch, createVirtualTime, MockExhausted } from './mock.ts';
@@ -264,6 +264,32 @@ describe('重试与结算类别（C4）', () => {
     assert.equal(h.vt.clock(), 5_000);
   });
 
+  for (const status of [429, 503] as const) {
+    it(`HTTP 200 流内 ${String(status)}：beforeRetry 透传实际 charge=reserve，attempt 也按预留结算`, async () => {
+      const errorLine = `data: ${JSON.stringify({ error: { message: '上游流内限流或故障', status } })}\n\n`;
+      const scriptedFetch = createScriptedFetch({ name: 'stream-http-error', task: 't', steps: [hello] }, 7);
+      let calls = 0;
+      const h = harness(() => (input, init) => {
+        calls += 1;
+        if (calls === 1) return rawFetch([errorLine])(input, init);
+        return scriptedFetch(input, init);
+      });
+      const out = await h.client.complete(request(), h.opts());
+      assert.equal(out.kind, 'ok');
+      assert.deepEqual(
+        h.retries.map((r) => [r.attempt, r.charge, r.usage ?? null, r.failure.class, r.failure.code]),
+        [[2, 'reserve', null, 'http', status === 429 ? 'http_429' : 'http_5xx']],
+      );
+      assert.deepEqual(
+        h.attempts.map((a) => [a.outcome, a.charge, a.failure?.class ?? null, a.failure?.code ?? null]),
+        [
+          ['retry', 'reserve', 'http', status === 429 ? 'http_429' : 'http_5xx'],
+          ['ok', 'usage', null, null],
+        ],
+      );
+    });
+  }
+
   it('429 连续三次：退避 5 / 15 / 45 s', async () => {
     const h = harness(scripted([{ reply: { kind: 'http-error', status: 429, times: 3 } }, hello]));
     const out = await h.client.complete(request(), h.opts());
@@ -364,6 +390,10 @@ describe('重试与结算类别（C4）', () => {
     assert.equal(first.failure?.class, 'truncated');
     assert.equal(first.charge, 'usage');
     assert.ok(first.usage !== null);
+    const retry = h.retries[0];
+    assert.ok(retry !== undefined);
+    assert.equal(retry.charge, 'usage');
+    assert.deepEqual(retry.usage, first.usage);
   });
 
   it('连接失败（fetch 抛 TypeError）→ transport/network，记 ¥0 并重试', async () => {
@@ -613,5 +643,156 @@ describe('发送前校验与并发', () => {
     const h = harness(scripted([hello]));
     await h.client.complete(request(), h.opts());
     await assert.rejects(h.client.complete(request(), h.opts()), MockExhausted);
+  });
+});
+
+it('LLM_CLIENT_VERSION 当前为 6（拼装 / tool_call 校验规则或重试表改动时加 1）', () => {
+  assert.equal(LLM_CLIENT_VERSION, 6);
+});
+
+it('SSE event: error 归为可重试 transport 失败，重试后正常返回', async () => {
+  const good =
+    'data: {"id":"i","model":"deepseek-flash","choices":[{"index":0,"delta":{"content":"重试成功"},"finish_reason":"stop"}]}\n\n' +
+    'data: {"id":"i","model":"deepseek-flash","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":10}}\n\n' +
+    'data: [DONE]\n\n';
+  const h = harness(() => {
+    let calls = 0;
+    return (input, init) => {
+      calls += 1;
+      const bad = 'event: error\ndata: {"error":{"message":"上游流错误"}}\n\n';
+      return rawFetch([calls === 1 ? bad : good])(input, init);
+    };
+  });
+  const out = await h.client.complete(request(), h.opts());
+  assert.equal(out.kind, 'ok');
+  assert.equal(out.response.message.content, '重试成功');
+  assert.deepEqual(
+    h.attempts.map((a) => [a.outcome, a.charge, a.failure?.class ?? null, a.failure?.retriable ?? null]),
+    [
+      ['retry', 'reserve', 'transport', true],
+      ['ok', 'usage', null, null],
+    ],
+  );
+  assert.equal(h.urls.length, 2);
+});
+
+it('SSE 永久服务端错误（invalid_api_key）不重试，只尝试一次', async () => {
+  const h = harness(() =>
+    rawFetch([
+      'data: {"error":{"message":"invalid api key","type":"authentication_error","code":"invalid_api_key"}}\n\n',
+    ]),
+  );
+  const out = await h.client.complete(request(), h.opts());
+  assert.equal(out.kind, 'failed');
+  assert.equal(out.failure.class, 'invalid-response');
+  assert.equal(out.failure.code, 'server-error');
+  assert.equal(out.failure.retriable, false);
+  assert.deepEqual(
+    h.attempts.map((a) => [a.outcome, a.charge]),
+    [['final-failure', 'reserve']],
+  );
+  assert.equal(h.urls.length, 1);
+});
+
+function sseChunk(
+  delta: Record<string, unknown>,
+  finish: string | null = null,
+  usage?: Record<string, unknown>,
+): string {
+  const body: Record<string, unknown> = {
+    id: 'i',
+    model: 'deepseek-flash',
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  };
+  if (usage !== undefined) body['usage'] = usage;
+  return `data: ${JSON.stringify(body)}\n\n`;
+}
+
+describe('SSE tool_calls 严格校验与归一化', () => {
+  const badDeltas: readonly [string, Record<string, unknown>][] = [
+    [
+      '空 id',
+      {
+        tool_calls: [{ index: 0, id: '', type: 'function', function: { name: 'read_code', arguments: '{}' } }],
+      },
+    ],
+    ['缺 id', { tool_calls: [{ index: 0, type: 'function', function: { name: 'read_code', arguments: '{}' } }] }],
+    [
+      '空 name',
+      {
+        tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: '', arguments: '{}' } }],
+      },
+    ],
+    [
+      '非法 name',
+      {
+        tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'ReadCode', arguments: '{}' } }],
+      },
+    ],
+    [
+      'arguments 非字符串',
+      {
+        tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'read_code', arguments: {} } }],
+      },
+    ],
+    ['缺 index', { tool_calls: [{ id: 'a', type: 'function', function: { name: 'read_code', arguments: '{}' } }] }],
+    [
+      '重复 id',
+      {
+        tool_calls: [
+          { index: 0, id: 'dup', type: 'function', function: { name: 'write_code', arguments: '{}' } },
+          { index: 1, id: 'dup', type: 'function', function: { name: 'read_code', arguments: '{}' } },
+        ],
+      },
+    ],
+  ];
+
+  for (const [name, delta] of badDeltas) {
+    it(`${name} → invalid-response，不重试，记预留全额`, async () => {
+      const h = harness(() => rawFetch([sseChunk(delta)]));
+      const out = await h.client.complete(request(), h.opts());
+      assert.equal(out.kind, 'failed');
+      assert.equal(out.failure.class, 'invalid-response');
+      assert.equal(out.failure.code, 'invalid-response');
+      assert.equal(out.failure.retriable, false);
+      assert.deepEqual(
+        h.attempts.map((a) => [a.outcome, a.charge]),
+        [['final-failure', 'reserve']],
+      );
+      assert.equal(h.retries.length, 0);
+      assert.equal(h.urls.length, 1);
+    });
+  }
+
+  it('稀疏/乱序 index 归一化后 rawArguments.index 对齐最终位置，并保留多个调用', async () => {
+    const usage = {
+      prompt_tokens: 10,
+      completion_tokens: 3,
+      total_tokens: 13,
+      prompt_cache_hit_tokens: 1,
+      prompt_cache_miss_tokens: 9,
+    };
+    const raw =
+      sseChunk({
+        tool_calls: [
+          { index: 7, id: 'call_7', type: 'function', function: { name: 'read_code', arguments: '' } },
+          { index: 3, id: 'call_3', type: 'function', function: { name: 'write_code', arguments: '{"code":' } },
+        ],
+      }) +
+      sseChunk({ tool_calls: [{ index: 3, function: { arguments: '"x"}' } }] }) +
+      sseChunk({}, 'length', usage) +
+      'data: [DONE]\n\n';
+    const h = harness(() => rawFetch([raw]));
+    const out = await h.client.complete(request(), h.opts());
+    assert.equal(out.kind, 'ok');
+    assert.deepEqual(
+      out.response.message.tool_calls?.map((c) => [c.id, c.function.arguments]),
+      [
+        ['call_3', '{"code":"x"}'],
+        ['call_7', '{}'],
+      ],
+    );
+    assert.deepEqual(out.response.rawArguments, [{ index: 1, text: '' }]);
+    assert.equal(out.response.finishReason, 'length');
   });
 });

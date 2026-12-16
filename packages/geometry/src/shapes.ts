@@ -18,7 +18,21 @@ export function bounds(r: Footprint, y: number, height: number): Bounds {
 }
 
 export function expand(r: Footprint, distance: number): Footprint {
-  return rect(r.minX - distance, r.minZ - distance, r.maxX + distance, r.maxZ + distance);
+  const minX = r.minX - distance;
+  const minZ = r.minZ - distance;
+  const maxX = r.maxX + distance;
+  const maxZ = r.maxZ + distance;
+  // 内缩过量时先给出针对 thickness / project 的尺寸提示，不交给底层 rect() 只报参数顺序颠倒。
+  if (minX > maxX || minZ > maxZ) {
+    const shrink = -distance;
+    const maxShrink = Math.max(0, Math.min(Math.floor((r.maxX - r.minX) / 2), Math.floor((r.maxZ - r.minZ) / 2)));
+    throw new Error(
+      `占地内缩 ${String(shrink)} 格过大：x∈[${String(r.minX)}, ${String(r.maxX)}]（宽 ${String(r.maxX - r.minX + 1)}）、` +
+        `z∈[${String(r.minZ)}, ${String(r.maxZ)}]（深 ${String(r.maxZ - r.minZ + 1)}），每轴至少保留 1 格，` +
+        `最多可内缩 ${String(maxShrink)} 格（请减小 thickness / project 或加大 footprint）`,
+    );
+  }
+  return rect(minX, minZ, maxX, maxZ);
 }
 
 export function boxWrites(from: Point, to: Point, state: BlockState, writeLayer: Write['writeLayer']): Write[] {

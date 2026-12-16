@@ -142,6 +142,10 @@ export const ReviewProvenance = z
     unattributedHardFails: z.array(z.string().min(1).max(160)).max(100).readonly().optional(),
     /** 明确说明理由的全局阻断（如无 must 覆盖的家具缺失）；有值时 accept 必须阻断。 */
     globalBlockers: z.array(z.string().min(1).max(160)).max(100).readonly().optional(),
+    /** BuildSpec.forbiddenRules 的稳定 id 列表；用于追踪禁项而不强制逐条豁免。 */
+    forbiddenRuleIds: z.array(Identifier).max(100).readonly().optional(),
+    /** 可从证据反查到的禁项违反；有值时 accept 必须阻断。 */
+    forbiddenViolations: z.array(z.string().min(1).max(400)).max(100).readonly().optional(),
   })
   .readonly();
 export type ReviewProvenance = z.infer<typeof ReviewProvenance>;

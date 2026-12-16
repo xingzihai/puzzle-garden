@@ -1,5 +1,5 @@
 /**
- * 稀疏体素网格：区块存储、调色板、部件表、调用表、挖空记录（docs/CORE-SPEC.md §4）。
+ * 稀疏体素网格：区块存储、调色板、部件表、调用表、挖空记录（docs/GEOMETRY-RENDERING.md §1.2）。
  *
  * 负责：按"后写覆盖"记录每格的方块状态与来源（部件、调用），以及挖空的来源。
  * 不负责：写入冲突的优先级（开洞 > 结构 > 装饰，由 @pg/geometry 在写入前决定）、hash、存档字节。
@@ -289,6 +289,17 @@ export class Grid {
         };
       }
     }
+  }
+
+  /** 即使区块已无任何实体，也能在常数时间内区分挖空与无记录的空气。 */
+  carvedBy(x: number, y: number, z: number): CallDef | undefined {
+    checkCoord(x, y, z);
+    const cx = chunkCoord(x),
+      cy = chunkCoord(y),
+      cz = chunkCoord(z);
+    const i = ((y - cy * 16) << 8) | ((z - cz * 16) << 4) | (x - cx * 16);
+    const id = this.#carved.get(chunkKey(cx, cy, cz))?.get(i);
+    return id === undefined ? undefined : this.#calls.get(id);
   }
 
   /** 挖空记录；顺序不作保证。 */

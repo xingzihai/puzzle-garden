@@ -25,9 +25,8 @@ import type {
   DiffItem,
   DiffSeverity,
   DiffStatus,
-  DiffSummary,
+  DiffReport,
   ExpectedOpening,
-  NotComparedSummary,
 } from '@pg/analysis/object-diff';
 import { loadRegistry } from '@pg/blocks/load';
 import { readArchive } from '@pg/core/archive';
@@ -60,8 +59,7 @@ export interface ConformanceDiffOptions {
   readonly help: boolean;
 }
 
-export interface ConformanceDiffReport {
-  readonly schemaVersion: 1;
+export interface ConformanceDiffReport extends Omit<DiffReport, 'measurement'> {
   readonly tool: 'conformance-diff';
   readonly spec: {
     readonly path: string;
@@ -84,13 +82,6 @@ export interface ConformanceDiffReport {
     readonly coverage: AsBuiltObjectGraph['coverage'];
     readonly diagnostics: AsBuiltObjectGraph['diagnostics'];
   };
-  readonly notCompared: NotComparedSummary;
-  readonly context: {
-    readonly openings: readonly ActualOpeningContext[];
-  };
-  readonly summary: DiffSummary;
-  readonly items: readonly DiffItem[];
-  readonly notes: readonly string[];
 }
 
 export interface ConformanceDiffIo {
@@ -417,7 +408,7 @@ function buildUnmatchedOpeningItems(spec: Spec, openings: readonly ActualOpening
   return items;
 }
 
-export function buildConformanceDiffReport(input: {
+interface ConformanceDiffInput {
   readonly spec: Spec;
   readonly grid: Grid;
   readonly registry: ReturnType<typeof loadRegistry>;
@@ -428,7 +419,14 @@ export function buildConformanceDiffReport(input: {
   readonly archivePath: string;
   readonly archiveSha256: string;
   readonly archiveBytes: number;
-}): ConformanceDiffReport {
+}
+
+export function buildConformanceDiffReport(input: ConformanceDiffInput): ConformanceDiffReport {
+  return compareConformance(input).report;
+}
+
+/** 落盘保留 v1 格式。运行时复用同一份明细和实测洞口，保留对象比较的计量信息。 */
+export function compareConformance(input: ConformanceDiffInput): { report: ConformanceDiffReport; diff: DiffReport } {
   const projection = projectExpectedObjects(input.spec);
   const graph = input.graph ?? extractAsBuiltObjects(input.grid, input.registry);
   const objectDiff = diffObjects(projection.objects, graph, { compareOpenings: false });
@@ -451,7 +449,7 @@ export function buildConformanceDiffReport(input: {
       `${String(extraOpeningItems.length)} high-confidence actual opening(s) have no matching BuildSpec opening; reported as soft extra`,
     );
   }
-  return {
+  const report: ConformanceDiffReport = {
     schemaVersion: 1,
     tool: 'conformance-diff',
     spec: {
@@ -481,6 +479,7 @@ export function buildConformanceDiffReport(input: {
     items,
     notes,
   };
+  return { report, diff: { ...objectDiff, items, summary, notes } };
 }
 
 function takeValue(argv: readonly string[], index: number, option: string): string {

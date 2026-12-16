@@ -1,0 +1,6 @@
+{
+  "lanternSupport": true,
+  "extent": { "minY": 12, "maxY": 100, "maxX": 88, "maxZ": 88 },
+  "maxBlocks": 50000,
+  "potSupport": true
+}

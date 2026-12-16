@@ -36,6 +36,25 @@ describe('args：bwrap 与 node 参数生成', () => {
     assert.equal(args[tmpfs - 3], '--size');
   });
 
+  test('解压到 /tmp 的项目在私有临时盘建立后单独只读挂载', () => {
+    const repoRoot = '/tmp/pg-release/puzzle-garden';
+    const blockStatesPath = `${repoRoot}/assets/mc-1.20.1/block-states.json`;
+    const args = bwrapArgs({ ...layout, repoRoot, blockStatesPath });
+    const mount = args.indexOf('/tmp');
+    assert.ok(mount > 0);
+    assert.equal(args.lastIndexOf('/tmp'), mount);
+    for (const path of [
+      `${repoRoot}/packages`,
+      `${repoRoot}/node_modules`,
+      `${repoRoot}/package.json`,
+      blockStatesPath,
+    ]) {
+      const index = args.indexOf(path);
+      assert.ok(index > mount);
+      assert.deepEqual(args.slice(index - 1, index + 2), ['--ro-bind', path, path]);
+    }
+  });
+
   test('F1：node 参数在冻结前 --require child-preload', () => {
     const args = nodeArgs(layout, limits, layout.childPath);
     const index = args.indexOf('--require');

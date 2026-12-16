@@ -105,6 +105,84 @@ test('单房间生成四面外墙，洞口挂到完整墙段', () => {
   assert.deepEqual(result.openings[0]?.bounds, { min: [4, 1, 7], max: [6, 3, 8] });
 });
 
+test('意图的主入口在展开后仍是入口侧首个非窗洞口，不能误用副门宽度', () => {
+  const base = DesignIntent.parse(minimalIntent());
+  const entrance = base.openings[0]!;
+  const intent = DesignIntent.parse({
+    ...base,
+    openings: [
+      { ...entrance, id: 'win', side: 'north', kind: 'window', role: 'interior' },
+      { ...entrance, id: 'secondary', kind: 'door', role: 'service', width: 1, offset: 1 },
+      { ...entrance, kind: 'opening' },
+    ],
+  });
+  const { levels, rooms } = parts(intent);
+  const { openings } = buildEnvelope(intent, levels, rooms, undefined, () => undefined);
+  assert.deepEqual(
+    openings.map((item) => item.id),
+    ['win', 'door', 'secondary'],
+  );
+  assert.deepEqual(openings[1]?.bounds, { min: [4, 1, 7], max: [6, 3, 8] });
+  const invalid = DesignIntent.parse({ ...base, openings: [{ ...entrance, kind: 'window' }] });
+  assert.throws(() => buildEnvelope(invalid, levels, rooms, undefined, () => undefined), /窗不能作为入口/);
+});
+
+test('窗与入口重叠时只使用墙身空隙，缩窄和移位都不能占用转角', () => {
+  const base = DesignIntent.parse(minimalIntent());
+  const door = base.openings[0]!;
+  for (const thickness of [1, 2]) {
+    for (const width of [1, 2]) {
+      const window = { ...door, id: 'win', kind: 'window', role: 'interior', width, sill: 1, height: 1 };
+      const intent = DesignIntent.parse({
+        ...base,
+        envelope: { ...base.envelope, wallDefaults: { exteriorThickness: thickness, interiorThickness: 1 } },
+        openings: [door, window],
+      });
+      const { levels, rooms } = parts(intent);
+      const warnings: string[] = [];
+      const result = buildEnvelope(intent, levels, rooms, undefined, (code) => warnings.push(code));
+      const win = result.openings.find((opening) => opening.id === 'win');
+      if (thickness === 1) {
+        assert.deepEqual(win?.bounds, { min: [3, 2, 7], max: [4, 3, 8] });
+        assert.ok(warnings.includes(width === 1 ? 'opening-relocated' : 'opening-shrunk'));
+      } else {
+        assert.equal(win, undefined);
+        assert.ok(warnings.includes('opening-dropped'));
+      }
+      assert.equal(result.openings[0]?.id, 'door');
+    }
+  }
+});
+
+test('独占一面的外窗优先保留朝向，墙身完全放不下才换面', () => {
+  const base = DesignIntent.parse(minimalIntent());
+  const door = base.openings[0]!;
+  const window = { ...door, id: 'view', side: 'north', kind: 'window', role: 'interior', width: 5, sill: 1, height: 1 };
+  for (const length of [6, 2]) {
+    const room = { ...base.program.rooms[0]!, rect: { x: [2, 2 + length], z: [2, 11] } };
+    const intent = DesignIntent.parse({
+      ...base,
+      program: { ...base.program, rooms: [room] },
+      openings: [{ ...door, side: 'west' }, window],
+      site: { ...base.site, entrance: { ...base.site.entrance, side: 'west' } },
+    });
+    const { levels, rooms } = parts(intent);
+    const warnings: string[] = [];
+    const result = buildEnvelope(intent, levels, rooms, undefined, (code) => warnings.push(code));
+    const view = result.openings.find((opening) => opening.id === 'view');
+    assert.ok(view);
+    if (length === 6) {
+      assert.equal(view.side, 'north');
+      assert.deepEqual(view.bounds, { min: [3, 2, 2], max: [7, 3, 3] });
+      assert.ok(warnings.includes('opening-shrunk'));
+    } else {
+      assert.equal(view.side, 'east');
+      assert.equal(view.bounds.max[2] - view.bounds.min[2], 5);
+      assert.ok(warnings.includes('opening-relocated-short-wall'));
+    }
+  }
+});
+
 test('2 格短墙上的 entrance 迁移到长墙并记录 warning', () => {
   const base = minimalIntent();
   const program = base['program'] as { rooms: Record<string, unknown>[] };

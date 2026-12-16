@@ -73,6 +73,8 @@ export interface RunOptions {
   readonly consoleBytes?: number;
   readonly stderrBytes?: number;
   readonly cgroupMemoryMax?: number;
+  /** 外部取消（墙钟/调用方）：触发时击毙子进程组并以 AbortError 拒绝。缺省保持旧行为。 */
+  readonly signal?: AbortSignal;
 }
 
 interface ResolvedOptions {
@@ -84,6 +86,7 @@ interface ResolvedOptions {
   readonly consoleBytes: number;
   readonly stderrBytes: number;
   readonly cgroupMemoryMax: number | undefined;
+  readonly signal: AbortSignal | undefined;
 }
 
 /**
@@ -145,7 +148,7 @@ export interface ChildProcessLike {
 export type SpawnFn = (
   command: string,
   args: readonly string[],
-  options: { readonly cwd: string; readonly stdio: 'pipe' },
+  options: { readonly cwd: string; readonly stdio: 'pipe'; readonly detached?: boolean },
 ) => ChildProcessLike;
 
 export interface RunnerDeps {
@@ -221,7 +224,53 @@ function resolveOptions(options: RunOptions): ResolvedOptions {
     consoleBytes: options.consoleBytes ?? DEFAULTS.consoleBytes,
     stderrBytes: options.stderrBytes ?? DEFAULTS.stderrBytes,
     cgroupMemoryMax: options.cgroupMemoryMax,
+    signal: options.signal,
   };
+}
+
+function abortError(message = '沙箱执行已中止'): Error {
+  const error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+}
+
+function signalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(abortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(abortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
 }
 
 interface ExecuteResult {
@@ -230,6 +279,7 @@ interface ExecuteResult {
   readonly stdout: Uint8Array;
   readonly timedOut: boolean;
   readonly overLimit: boolean;
+  readonly aborted: boolean;
   readonly error: Error | undefined;
 }
 
@@ -286,7 +336,20 @@ export function checkAssets(
   return null;
 }
 
-/** 启动一次子进程、写入 stdin 并读流；超时用 SIGKILL，输出超过安全阀也 kill（§5.5）。 */
+/** 先杀直接子进程（兼容观测/兜底），再击毙 detached 启动的整个进程组，避免 bwrap 内后代残留。 */
+function killChild(child: ChildProcessLike): void {
+  child.kill('SIGKILL');
+  const pid = child.pid;
+  if (typeof pid === 'number' && pid > 1) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      // 进程组不存在 / 没权限：直接子进程已杀，忽略。
+    }
+  }
+}
+
+/** 启动一次子进程、写入 stdin 并读流；超时/取消用进程组 SIGKILL，输出超过安全阀也 kill（§5.5）。 */
 function execute(
   deps: RunnerDeps,
   launch: Launch,
@@ -294,9 +357,22 @@ function execute(
   stdin: Uint8Array,
 ): Promise<ExecuteResult> {
   return new Promise<ExecuteResult>((resolve) => {
+    const signal = options.signal;
+    if (signal?.aborted === true) {
+      resolve({
+        exitCode: null,
+        stderrHead: '',
+        stdout: new Uint8Array(0),
+        timedOut: false,
+        overLimit: false,
+        aborted: true,
+        error: undefined,
+      });
+      return;
+    }
     let child: ChildProcessLike;
     try {
-      child = deps.spawn(launch.command, launch.args, { cwd: deps.paths.repoRoot, stdio: 'pipe' });
+      child = deps.spawn(launch.command, launch.args, { cwd: deps.paths.repoRoot, stdio: 'pipe', detached: true });
     } catch (error) {
       resolve({
         exitCode: null,
@@ -304,6 +380,7 @@ function execute(
         stdout: new Uint8Array(0),
         timedOut: false,
         overLimit: false,
+        aborted: false,
         error: error instanceof Error ? error : new Error(String(error)),
       });
       return;
@@ -318,18 +395,44 @@ function execute(
     let stderrHead = '';
     let timedOut = false;
     let overLimit = false;
+    let aborted = false;
     let settled = false;
+    // 超时/取消都可能重复触发 kill；保证清理只做一次，但 kill 幂等。
+    const failWithKill = (why: 'timeout' | 'abort'): void => {
+      if (why === 'timeout') timedOut = true;
+      else aborted = true;
+      killChild(child);
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      failWithKill('abort');
+    };
+    if (signal !== undefined) {
+      if (signalAborted(signal)) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
     // 安全阀：帧 = 头 + 报告 + 存档；报告与存档各自还有更精确的上限判断。
     const cap = options.archiveBytes + options.reportBytes + 4096;
     const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
+      failWithKill('timeout');
     }, options.wallMs);
     child.once('error', (error: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolve({ exitCode: null, stderrHead, stdout: Buffer.concat(chunks), timedOut, overLimit, error });
+      cleanup();
+      resolve({
+        exitCode: null,
+        stderrHead,
+        stdout: Buffer.concat(chunks),
+        timedOut,
+        overLimit,
+        aborted,
+        error,
+      });
     });
     child.stdout?.on('data', (chunk: Buffer) => {
       if (overLimit) return;
@@ -337,7 +440,7 @@ function execute(
       size += chunk.length;
       if (size > cap) {
         overLimit = true;
-        child.kill('SIGKILL');
+        killChild(child);
       }
     });
     child.stderr?.on('data', (chunk: Buffer) => {
@@ -347,8 +450,16 @@ function execute(
     child.once('close', (code: number | null) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolve({ exitCode: code, stderrHead, stdout: Buffer.concat(chunks), timedOut, overLimit, error: undefined });
+      cleanup();
+      resolve({
+        exitCode: code,
+        stderrHead,
+        stdout: Buffer.concat(chunks),
+        timedOut,
+        overLimit,
+        aborted,
+        error: undefined,
+      });
     });
   });
 }
@@ -372,9 +483,10 @@ export function createRunner(deps: RunnerDeps): Runner {
   };
 
   async function executeRun(input: RunInput, options: RunOptions): Promise<RunResult> {
+    const resolved = resolveOptions(options);
+    if (resolved.signal?.aborted === true) throw abortError();
     support ??= deps.detect();
     if (!support.ok) return { kind: 'unsupported', reason: support.reason };
-    const resolved = resolveOptions(options);
     const started = performance.now();
     const launch = sandboxLaunch(deps.paths, resolved, undefined, [], resolved.cgroupMemoryMax);
     const childInput: ChildInput = {
@@ -387,6 +499,7 @@ export function createRunner(deps: RunnerDeps): Runner {
     };
     const result = await execute(deps, launch, resolved, Buffer.from(JSON.stringify(childInput), 'utf8'));
     const wallMs = performance.now() - started;
+    if (result.aborted) throw abortError();
     if (result.error !== undefined) {
       throw new SandboxError('spawn-failed', `无法启动沙箱进程：${result.error.message}`);
     }
@@ -475,6 +588,8 @@ export function createRunner(deps: RunnerDeps): Runner {
       );
     }
     // 串行队列：同一 runner 同时只跑一个子进程（§5.5、§6）。
+    const signal = options.signal;
+    if (signal?.aborted === true) return Promise.reject(abortError());
     const task = queue.then(
       () => executeRun(parsed.data, options),
       () => executeRun(parsed.data, options),
@@ -483,7 +598,8 @@ export function createRunner(deps: RunnerDeps): Runner {
       () => undefined,
       () => undefined,
     );
-    return task;
+    // 排队期间取消要立刻返回，且到点时 executeRun 会再次检查 signal、不启动子进程。
+    return raceWithAbort(task, signal);
   }
 
   return { runCode };
@@ -501,7 +617,12 @@ function loadDefaultTable(): BlockTable {
   return createBlockTable(data);
 }
 
-const realSpawn: SpawnFn = (command, args, options) => spawn(command, args, { cwd: options.cwd, stdio: options.stdio });
+const realSpawn: SpawnFn = (command, args, options) =>
+  spawn(command, args, {
+    cwd: options.cwd,
+    stdio: options.stdio,
+    ...(options.detached === undefined ? {} : { detached: options.detached }),
+  });
 
 const defaultRunner = createRunner({
   spawn: realSpawn,

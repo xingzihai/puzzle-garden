@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 
 import { z } from 'zod';
 
-import { ChatRequest, Message, Usage, serializeRequest } from './schema.ts';
+import { ChatRequest, ChatResponseSchema, Message, Usage, serializeRequest } from './schema.ts';
 import type { ChatRequest as ChatRequestType } from './schema.ts';
 
 const VALID = {
@@ -235,5 +235,78 @@ describe('Usage 与官方非流式样例', () => {
     assert.equal(Usage.safeParse(base).success, true);
     assert.equal(Usage.safeParse({ ...base, prompt_tokens: -1 }).success, false);
     assert.equal(Usage.safeParse({ ...base, completion_tokens: 1.5 }).success, false);
+  });
+});
+
+describe('ChatResponseSchema 最终响应校验', () => {
+  const call = {
+    id: 'call_1',
+    type: 'function',
+    function: { name: 'read_code', arguments: '{}' },
+  };
+  const valid = {
+    id: 'r1',
+    model: 'deepseek-flash',
+    systemFingerprint: null,
+    message: {
+      role: 'assistant',
+      content: null,
+      tool_calls: [call, { ...call, id: 'call_2', function: { name: 'check_code', arguments: '{}' } }],
+    },
+    rawArguments: [{ index: 1, text: '{' }],
+    finishReason: 'tool_calls',
+    usage: {
+      prompt_tokens: 2,
+      completion_tokens: 3,
+      total_tokens: 5,
+      prompt_cache_hit_tokens: 1,
+      prompt_cache_miss_tokens: 1,
+    },
+    usageMismatch: false,
+    timing: { firstByteMs: 0, firstTokenMs: 0, totalMs: 0 },
+  };
+
+  it('合法完整响应通过', () => {
+    assert.equal(ChatResponseSchema.safeParse(valid).success, true);
+  });
+
+  it('拒绝重复 tool_call id、空 id、非法 name 与非字符串 arguments', () => {
+    const badCalls: readonly unknown[] = [
+      { ...call, id: '' },
+      { ...call, id: '   ' },
+      { ...call, function: { ...call.function, name: '' } },
+      { ...call, function: { ...call.function, name: 'ReadCode' } },
+      { ...call, function: { ...call.function, name: 'write-code' } },
+      { ...call, function: { ...call.function, arguments: {} } },
+    ];
+    for (const bad of badCalls) {
+      const parsed = ChatResponseSchema.safeParse({
+        ...valid,
+        message: { role: 'assistant', content: null, tool_calls: [bad] },
+        rawArguments: [],
+      });
+      assert.equal(parsed.success, false);
+    }
+    const duplicate = ChatResponseSchema.safeParse({
+      ...valid,
+      message: { role: 'assistant', content: null, tool_calls: [call, call] },
+      rawArguments: [],
+    });
+    assert.equal(duplicate.success, false);
+  });
+
+  it('拒绝 rawArguments 下标越界或重复', () => {
+    assert.equal(ChatResponseSchema.safeParse({ ...valid, rawArguments: [{ index: 2, text: '{' }] }).success, false);
+    assert.equal(
+      ChatResponseSchema.safeParse({
+        ...valid,
+        rawArguments: [
+          { index: 0, text: '{' },
+          { index: 0, text: '{' },
+        ],
+      }).success,
+      false,
+    );
+    assert.equal(ChatResponseSchema.safeParse({ ...valid, rawArguments: [{ index: 0, text: '{' }] }).success, true);
   });
 });

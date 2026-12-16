@@ -12,6 +12,7 @@ import { MODEL_DECLARATION } from '@pg/modeling/declaration';
 import { MODEL_VERSION } from '@pg/modeling/schema';
 import type { RunLimits } from '@pg/store/events';
 
+import { abortError } from './abort.ts';
 import { DEGENERATE_NOTICE, NO_TOOL_NOTICE, FACTS_MAX_CHARS } from './facts.ts';
 import type { FactsInput } from './facts.ts';
 import { deliverModel } from './modeling-tools/deliver.ts';
@@ -57,6 +58,10 @@ function checkText(c: NonNullable<FactsInput['lastCheck']>): string {
       return '执行出错';
     case 'not-finished':
       return '执行未完成';
+    case 'measurement-error':
+      return '执行成功但测量不可用';
+    case 'gates-error':
+      return '执行成功但门槛不可用';
   }
 }
 
@@ -93,8 +98,11 @@ export function formatModelFacts(f: FactsInput): string {
       ? `[第 ${String(f.nextTurn)} 轮｜`
       : `[第 ${String(f.nextTurn)} 轮 / 共 ${String(f.maxTurns)} 轮｜`;
   lines.push(
-    `${turnHead}已花 ${yuan(f.spentCny)} / 上限 ${yuan(f.maxCostCny)}｜` +
-      `墙钟 ${minutes(f.elapsedMs)} 分 / ${minutes(f.wallMs)} 分]`,
+    `${turnHead}${
+      f.accounting === 'unmetered'
+        ? '特许测试：未计费，无金额限制'
+        : `已花 ${yuan(f.spentCny)} / 上限 ${yuan(f.maxCostCny)}`
+    }｜墙钟 ${minutes(f.elapsedMs)} 分 / ${minutes(f.wallMs)} 分]`,
   );
   const draft = f.draftVersion === null ? '当前稿：还没有代码' : `当前稿第 v${String(f.draftVersion)} 版`;
   const check =
@@ -228,10 +236,12 @@ export function createModelingTarget(deps: ModelingTargetDeps): RunnerTarget {
         cache,
         ...(deps.render === undefined ? {} : { render: deps.render }),
         ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+        ...(ctx.onToolBeforeCall === undefined ? {} : { onToolBeforeCall: ctx.onToolBeforeCall }),
+        ...(ctx.onToolBeforeExecute === undefined ? {} : { onToolBeforeExecute: ctx.onToolBeforeExecute }),
       });
       return {
-        runTools: (calls, invalid, ctx): Promise<ModelTurn> =>
-          runModelToolCalls(calls, invalid, state, toolContext(ctx)),
+        runTools: (calls, invalid, ctx, callErrors): Promise<ModelTurn> =>
+          runModelToolCalls(calls, invalid, state, toolContext(ctx), callErrors),
         formatFacts: (facts) =>
           formatModelFacts({
             ...facts,
@@ -240,7 +250,12 @@ export function createModelingTarget(deps: ModelingTargetDeps): RunnerTarget {
             lastCheck: state.lastCheck,
             lastViewVersion: state.lastViewVersion,
           }),
-        deliver: (ctx) => deliverModel(state, { store: ctx.store, turn: ctx.turn, seed: ctx.seed, versions }),
+        deliver: (ctx) => {
+          if (ctx.signal?.aborted === true) return Promise.reject(abortError('交付已取消'));
+          if (ctx.remainingWallMs !== undefined && ctx.remainingWallMs() <= 0)
+            return Promise.reject(abortError('交付已超过墙钟上限'));
+          return deliverModel(state, { store: ctx.store, turn: ctx.turn, seed: ctx.seed, versions });
+        },
         finish: () => (state.lastOk === null ? {} : { lastModel: state.lastOk.ref }),
       };
     },

@@ -24,6 +24,31 @@ test('材质带按相对高度分段，重叠或越界带拒绝', () => {
     assert.equal(h.compose().grid.calls().length, 1);
   }
 });
+test('墙厚超过占地一半时给出可行动报错；外部 footprint 反向坐标归一化后可正常建墙', () => {
+  const h = createWorld(table);
+  const w = h.world;
+  assert.throws(
+    () => w.walls({ footprint: rect(-26, -18, -24, 18), y: 3, height: 42, thickness: 2, material: 'stone' }),
+    (error: unknown) =>
+      error instanceof Error &&
+      /walls\.thickness=2 过大.*宽 3.*thickness 最大为 1/.test(error.message) &&
+      !/参数顺序|最小坐标/.test(error.message),
+  );
+  assert.equal(h.compose().grid.calls().length, 0);
+  assert.equal(h.compose().grid.size, 0);
+  const reversed = w.walls({
+    footprint: { minX: 4, minZ: 4, maxX: 2, maxZ: 2 },
+    y: 1,
+    height: 4,
+    thickness: 1,
+    material: 'stone',
+  });
+  assert.deepEqual(reversed.bounds, { min: [2, 1, 2], max: [4, 4, 4] });
+  assert.equal(w.get(2, 1, 2), 'stone');
+  assert.equal(w.get(3, 2, 3), 'air');
+  assert.throws(() => rect(4, 4, 2, 2), /rect 参数顺序颠倒/);
+});
+
 test('后殿曲边围合而非实心，直边可开连接门', () => {
   const h = createWorld(table);
   const w = h.world;

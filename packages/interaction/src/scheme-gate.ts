@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 每类 must 一个独立确定性检查，拆文件会增加纯函数注册与测试配对成本。 */
+/* 每类 must 一个独立确定性检查，拆文件会增加纯函数注册与测试配对成本。 */
 /**
  * 语义方案门：把 MustLedger 中可机械核对的 must 与 DesignScheme 对照。
  *
@@ -15,9 +15,10 @@ import { z } from 'zod';
 
 import { buildMustLedger } from './must-ledger.ts';
 import type { MustLedger, MustLedgerEntry } from './must-ledger.ts';
-import { Identifier, Label, Text } from './primitives.ts';
+import { boundsOverlap, Identifier, Label, Text } from './primitives.ts';
 import type { Bounds } from './primitives.ts';
 import type { RequirementGraph } from './requirements.ts';
+import { openingWidth } from './scheme.ts';
 import type { DesignScheme, RoofForm, SchemeElement, SchemeFurniture, SchemeOpening, Side } from './scheme.ts';
 
 export const SchemeGateOption = z
@@ -92,11 +93,11 @@ function dimensionPair(text: string, secondUnit: '宽' | '深'): { length: numbe
   return { length, width };
 }
 
-function firstMeter(text: string, fallback = 1): number {
-  const match = /(\d+(?:\.\d+)?)\s*m/u.exec(text);
-  if (match === null) return fallback;
-  const value = Number(match[1]);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
+function doorClearanceDepth(text: string): number {
+  // 同条要求中可能先给了桌长、门宽等尺寸，只取“门内”所在短句的进深。
+  const match = /门内[^，,。；;\d]*(\d+(?:\.\d+)?)\s*(?:m|米)/u.exec(text);
+  const value = Number(match?.[1]);
+  return Number.isFinite(value) && value > 0 ? value : 1;
 }
 
 function overlap1(a0: number, a1: number, b0: number, b1: number): number {
@@ -296,52 +297,30 @@ function chairIssue(chairs: readonly SchemeFurniture[], must: MustLedgerEntry): 
   });
 }
 
-function clearanceBand(
-  opening: SchemeOpening,
-  clear: number,
-): { readonly axis: 'x' | 'z'; readonly from: number; readonly to: number } {
-  if (opening.side === 'north') return { axis: 'z', from: opening.bounds.max[2], to: opening.bounds.max[2] + clear };
-  if (opening.side === 'south') return { axis: 'z', from: opening.bounds.min[2] - clear, to: opening.bounds.min[2] };
-  if (opening.side === 'east') return { axis: 'x', from: opening.bounds.min[0] - clear, to: opening.bounds.min[0] };
-  return { axis: 'x', from: opening.bounds.max[0], to: opening.bounds.max[0] + clear };
-}
-
-function blocker(
-  furniture: SchemeFurniture,
-  entrance: SchemeOpening,
-  band: { readonly axis: 'x' | 'z'; readonly from: number; readonly to: number },
-): boolean {
-  if (furniture.kind === 'light' || furniture.kind === 'rug') return false;
-  const xOverlap = overlap1(
-    furniture.bounds.min[0],
-    furniture.bounds.max[0],
-    entrance.bounds.min[0],
-    entrance.bounds.max[0],
-  );
-  const zOverlap = overlap1(
-    furniture.bounds.min[2],
-    furniture.bounds.max[2],
-    entrance.bounds.min[2],
-    entrance.bounds.max[2],
-  );
-  const bandOverlap =
-    band.axis === 'z'
-      ? overlap1(furniture.bounds.min[2], furniture.bounds.max[2], band.from, band.to)
-      : overlap1(furniture.bounds.min[0], furniture.bounds.max[0], band.from, band.to);
-  return (band.axis === 'z' ? xOverlap : zOverlap) > 0 && bandOverlap > 0;
+function clearanceBand(opening: SchemeOpening, clear: number): Bounds {
+  const { min, max } = opening.bounds;
+  if (opening.side === 'north') {
+    return { min: [min[0], min[1], max[2]], max: [max[0], max[1], max[2] + clear] };
+  }
+  if (opening.side === 'south') {
+    return { min: [min[0], min[1], min[2] - clear], max: [max[0], max[1], min[2]] };
+  }
+  if (opening.side === 'east') {
+    return { min: [min[0] - clear, min[1], min[2]], max: [min[0], max[1], max[2]] };
+  }
+  return { min: [max[0], min[1], min[2]], max: [max[0] + clear, max[1], max[2]] };
 }
 
 function doorClearanceIssue(
-  scheme: DesignScheme,
+  entrance: SchemeOpening,
+  clear: number,
   musts: readonly MustLedgerEntry[],
   furniture: readonly SchemeFurniture[],
 ): SchemeGateIssue | null {
-  const must = musts[0];
-  const entrance = entranceOpening(scheme);
-  if (must === undefined || entrance === undefined) return null;
-  const clear = firstMeter(must.text, 1);
   const band = clearanceBand(entrance, clear);
-  const blockers = furniture.filter((item) => blocker(item, entrance, band));
+  const blockers = furniture.filter(
+    (item) => item.kind !== 'light' && item.kind !== 'rug' && boundsOverlap(item.bounds, band),
+  );
   if (blockers.length === 0) return null;
   return issue({
     code: `door-clearance-${String(clear)}m`,
@@ -386,6 +365,7 @@ function counterTableIssue(
   counter: SchemeFurniture,
   musts: readonly MustLedgerEntry[],
 ): SchemeGateIssue | null {
+  if (counter.bounds.min[1] >= table.bounds.max[1] || counter.bounds.max[1] <= table.bounds.min[1]) return null;
   const xGap = gap1(counter.bounds.min[0], counter.bounds.max[0], table.bounds.min[0], table.bounds.max[0]);
   const zGap = gap1(counter.bounds.min[2], counter.bounds.max[2], table.bounds.min[2], table.bounds.max[2]);
   const xOverlap = overlap1(counter.bounds.min[0], counter.bounds.max[0], table.bounds.min[0], table.bounds.max[0]);
@@ -553,12 +533,6 @@ function interiorClear(scheme: DesignScheme): Span | null {
 
 function levelElevation(scheme: DesignScheme, levelId: string): number {
   return scheme.levels.find((level) => level.id === levelId)?.elevation ?? 0;
-}
-
-function openingWidth(opening: SchemeOpening): number {
-  return opening.side === 'north' || opening.side === 'south'
-    ? opening.bounds.max[0] - opening.bounds.min[0]
-    : opening.bounds.max[2] - opening.bounds.min[2];
 }
 
 function sameRectangle(actual: Span, expected: { readonly x: number; readonly z: number }): boolean {
@@ -1147,9 +1121,14 @@ export function verifySchemeAgainstRequirements(
     }
   }
 
-  const doorMismatch = doorClearanceIssue(scheme, doorEntries, furniture);
-  if (doorMismatch !== null) issues.push(doorMismatch);
-  checkedEntries.push(...doorEntries);
+  const entrance = entranceOpening(scheme);
+  if (entrance !== undefined) {
+    for (const [clear, group] of Map.groupBy(doorEntries, (entry) => doorClearanceDepth(entry.text))) {
+      const mismatch = doorClearanceIssue(entrance, clear, group, furniture);
+      if (mismatch !== null) issues.push(mismatch);
+      checkedEntries.push(...group);
+    }
+  }
 
   const counter = counters[0];
   if (counterEntry !== undefined) {

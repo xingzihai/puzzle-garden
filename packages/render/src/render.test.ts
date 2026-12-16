@@ -55,7 +55,7 @@ test('RenderRequest 不合法抛 RenderError；views 重复 / 尺寸越界', () 
   assert.deepEqual(DEFAULT_REQUESTS.deliver.views, ['iso-se', 'south', 'east', 'north', 'west', 'top']);
 });
 
-test('9 个视角名都通过请求校验（达到启动 Chrome 的路径），旧 7 视角默认不变', async () => {
+test('11 个视角名都通过请求校验（达到启动 Chrome 的路径），默认迭代与交付视角不变', async () => {
   const renderer = createRenderer(registry, { chromePath: '/nonexistent/chrome' });
   try {
     const result = await renderer.render(archive([[0, 5, 0, 'stone']]), {
@@ -65,7 +65,7 @@ test('9 个视角名都通过请求校验（达到启动 Chrome 的路径），�
     });
     // 校验通过后才会走到浏览器启动；找不到 Chrome 是 unsupported，不是 RenderError。
     assert.equal(result.kind, 'unsupported');
-    assert.equal(VIEW_NAMES.length, 9);
+    assert.equal(VIEW_NAMES.length, 11);
   } finally {
     await renderer.close();
   }
@@ -84,6 +84,30 @@ test('empty 存档返回 empty；只有 y ≤ 0 时 belowGround 正确', async (
   );
   assert.deepEqual(below, { kind: 'empty', belowGround: 2 });
   await renderer.close();
+});
+
+test('focus 拒绝歧义取景、非法坐标和诊断相机，空盒内没有方块时不回退全景', async () => {
+  const renderer = createRenderer(registry);
+  const focus = { min: [-2, 20, 5], max: [3, 23, 7] } as const;
+  const data = archive([[3, 20, 5, 'stone']]);
+  try {
+    for (const override of [
+      { focus, framingBounds: focus },
+      { focus, views: ['iso-se', 'cutaway'] },
+      { focus, views: ['interior'] },
+      { focus: { min: [-2, -2049, 5], max: [3, 23, 7] } },
+      { focus: { min: [-2, 20, 5], max: [3, 20, 7] } },
+      { focus: { min: [-2, 20, 5], max: [3, 23, 65541] } },
+    ] as const) {
+      assert.throws(
+        () => renderer.render(data, { ...REQUEST, ...override }),
+        (e: unknown) => e instanceof RenderError && e.message.includes('focus'),
+      );
+    }
+    assert.deepEqual(await renderer.render(data, { ...REQUEST, focus }), { kind: 'empty', belowGround: 0 });
+  } finally {
+    await renderer.close();
+  }
 });
 
 test('framingBounds 拒绝非安全整数、倒序、越界与过大跨度，不启动 Chrome', async () => {
@@ -182,4 +206,37 @@ test('close 幂等；close 后 render 返回 closed、version 拒绝', async () 
     () => renderer.version(),
     (e: unknown) => e instanceof RenderError,
   );
+});
+
+test('路线机位必须用原稿相邻两步，不接受跳段、仅外景或没有支承的站位', async () => {
+  const renderer = createRenderer(registry);
+  const bytes = archive([[0, 1, 0, 'stone']]);
+  try {
+    const walk = { at: [0, 2, 0], next: [1, 2, 0] } as const;
+    assert.throws(() => renderer.render(bytes, { ...REQUEST, walk }), RenderError);
+    assert.throws(
+      () => renderer.render(bytes, { ...REQUEST, views: ['interior'], walk: { ...walk, next: [2, 2, 0] } }),
+      RenderError,
+    );
+    await assert.rejects(renderer.render(bytes, { ...REQUEST, views: ['interior'], walk }), /缺少实际支承/u);
+  } finally {
+    await renderer.close();
+  }
+});
+
+test('批量曝光按镜头和时段唯一配对，错行、冲突或过大请求在启动前拒绝', async () => {
+  const renderer = createRenderer(registry);
+  const a = archive([]);
+  const pair = { ...REQUEST, views: ['south', 'south'] } as const;
+  assert.throws(() => renderer.render(a, { ...REQUEST, suppressEmission: true }), RenderError);
+  for (const conditions of [['day'], ['day', 'day']] as const) {
+    assert.throws(() => renderer.render(a, { ...pair, conditions }), RenderError);
+  }
+  assert.throws(() => renderer.render(a, { ...pair, lighting: 'dusk', conditions: ['night', 'day'] }), RenderError);
+  const large = { width: 4096, height: 4096, views: ['south', 'west', 'east', 'north', 'top'] } as const;
+  assert.throws(() => renderer.render(a, { ...large, conditions: ['day', 'day', 'day', 'day', 'day'] }), RenderError);
+  assert.throws(() => renderer.render(a, { ...large, lighting: 'day' }), RenderError);
+  assert.equal((await renderer.render(a, large)).kind, 'empty');
+  assert.equal((await renderer.render(a, { ...pair, conditions: ['night', 'blackout'] })).kind, 'empty');
+  await renderer.close();
 });

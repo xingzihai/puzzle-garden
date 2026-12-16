@@ -1,25 +1,46 @@
 /**
  * 浏览器端：`/api/model` 响应窄化与函数草模的 three 几何纯函数（MODELING-SPEC §4）。
  *
- * 负责：把 ModelDocument 的未知 JSON 收窄成查看器读取的字段；按部件的平坦顶点 / 索引建
+ * 负责：把 ModelDocument 的未知 JSON 收窄成渲染页读取的字段；按部件的平坦顶点 / 索引建
  * `BufferGeometry`（自行 `computeVertexNormals`）、整体包围盒、尺寸与 source 详情文案、
- * 剖切面应用与资源释放。
- * 不负责：DOM 与渲染循环（page/mesh-viewer.ts）、相机（page/controls.ts）、页面外壳（shell.ts）。
+ * 剖切轴 / 剖切面与资源释放。
+ * 不负责：DOM 与渲染循环（page/mesh-viewer.ts）、相机（page/controls.ts）、页面外壳（model-render-shell.ts）。
  *
  * 数据边界：服务端已用 `@pg/modeling` 的 zod schema 校验并只把数据（无函数）发给浏览器；
- * 这里只做查看器用得到的结构窄化，不重复完整 schema，也不接收任何可执行内容。
- * 变换已在建模输出时应用到世界坐标，查看器不再做局部变换。
+ * 这里只做渲染页用得到的结构窄化，不重复完整 schema，也不接收任何可执行内容。
+ * 变换已在建模输出时应用到世界坐标，渲染页不再做局部变换。
  */
 import * as THREE from 'three';
 
 import type { Bounds, Vec3 } from '@pg/modeling/schema';
 
-import { oneOf, requireArray, requireRecord, requireString } from './report-parser.ts';
-import { clipPlaneFor, clipValueRange } from './scene.ts';
-import type { ClipAxis } from './scene.ts';
+import { oneOf, requireArray, requireRecord, requireString } from './json-narrow.ts';
 
-export { clipPlaneFor, clipValueRange };
-export type { ClipAxis };
+/** 剖切轴：none 表示不剖切。 */
+export type ClipAxis = 'none' | 'x' | 'y' | 'z';
+
+/** 剖切轴对应的取值区间，用于滑杆 min/max；none 返回占位 [0, 1] 并由调用方禁用。 */
+export function clipValueRange(bounds: Bounds, axis: ClipAxis): readonly [number, number] {
+  if (axis === 'none') return [0, 1];
+  if (axis === 'x') return [bounds.min[0], bounds.max[0]];
+  if (axis === 'y') return [bounds.min[1], bounds.max[1]];
+  return [bounds.min[2], bounds.max[2]];
+}
+
+/**
+ * 构造 three 剖切面：保留坐标 ≤ value 的一侧（丢弃另一侧）。
+ * 平面方程为 normal·p + constant = 0，法线取负轴方向，constant = value。
+ */
+export function clipPlaneFor(axis: ClipAxis, value: number): THREE.Plane | null {
+  if (axis === 'none') return null;
+  const normal =
+    axis === 'x'
+      ? new THREE.Vector3(-1, 0, 0)
+      : axis === 'y'
+        ? new THREE.Vector3(0, -1, 0)
+        : new THREE.Vector3(0, 0, -1);
+  return new THREE.Plane(normal, value);
+}
 
 /** 部件角色；与 `@pg/modeling/schema` 的 Role 同口径。 */
 export type ModelRole = 'volume' | 'roof' | 'floor' | 'connection';
@@ -43,7 +64,7 @@ export interface ViewerSource {
   readonly parameters: Readonly<Record<string, unknown>>;
 }
 
-/** 查看器读取的部件字段：是 Modeling Part 的显式子集，positions / indices 仍是平坦数组。 */
+/** 渲染页读取的部件字段：是 Modeling Part 的显式子集，positions / indices 仍是平坦数组。 */
 export interface ViewerPart {
   readonly id: string;
   readonly name: string;
@@ -56,7 +77,7 @@ export interface ViewerPart {
   readonly source: ViewerSource;
 }
 
-/** 查看器读取的模型文档：version 1 或 2（v2 起部件可带 material），parts 顺序即建模记录顺序。 */
+/** 渲染页读取的模型文档：version 1 或 2（v2 起部件可带 material），parts 顺序即建模记录顺序。 */
 export interface ViewerModel {
   readonly version: 1 | 2;
   readonly parts: readonly ViewerPart[];
@@ -86,7 +107,7 @@ function requireColor(value: unknown, path: string): string {
   return color;
 }
 
-/** 可选材质：非空字符串、长度 ≤ MATERIAL_MAX；只做查看器窄化，不查方块注册表。 */
+/** 可选材质：非空字符串、长度 ≤ MATERIAL_MAX；只做渲染页窄化，不查方块注册表。 */
 function requireMaterial(value: unknown, path: string): string {
   const material = requireString(value, path);
   if (material.length === 0) throw new Error(`${path} 不能为空串`);
@@ -142,7 +163,7 @@ function requireTransformDocument(value: unknown, path: string): void {
 
 /**
  * surface 参数严格校验：uSegments / vSegments 为 4..128 整数、closedU 为 boolean、transform 三分量齐全。
- * 其它操作的 parameters 仍只要求是对象（服务端 schema 已校验，这里只做查看器展示窄化）。
+ * 其它操作的 parameters 仍只要求是对象（服务端 schema 已校验，这里只做渲染页展示窄化）。
  */
 function parseSurfaceParameters(parameters: Readonly<Record<string, unknown>>, path: string): void {
   requireSegmentCount(parameters['uSegments'], `${path}.uSegments`);

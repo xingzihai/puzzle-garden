@@ -1,4 +1,3 @@
-/* eslint-disable max-lines */
 /** Draft → 严格 DesignIntent 的宿主归一化；别名、默认值与警告都在这里。 */
 import type { z } from 'zod';
 

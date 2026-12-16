@@ -358,22 +358,70 @@ export function commonFootprint(from: Surface, to: Surface): FitRect {
 }
 
 const FACINGS: readonly Side[] = ['east', 'south', 'west', 'north'];
-/** 楼梯放不下：给出所需尺寸、越界段、共同占地、该朝向合法 at 范围与可行朝向（R11）。 */
+function rectText(rect: FitRect): string {
+  return `x∈[${String(rect.minX)}, ${String(rect.maxX)}]、z∈[${String(rect.minZ)}, ${String(rect.maxZ)}]`;
+}
+
+/** 仅用于诊断矩形占地。螺旋楼梯随 at 切换环内、环外入口，两种入口都要检查。 */
+function fittingRange(p: z.output<typeof stairSchema>, rect: FitRect, facing: Side): AtRange | undefined {
+  const fitAt = (at: readonly [number, number]): AtRange | undefined => {
+    const range = legalAt(rect, offsetBounds(stairRoute(p, at, facing), at));
+    return rangeEmpty(range) ? undefined : range;
+  };
+  if (p.kind !== 'spiral') return fitAt(p.at);
+  // 让环外入口依次位于共同占地的角上和紧邻角的外侧，分别取两种路线偏移。
+  const [dx, dz] = rotate(-p.radius - 1, -p.radius, facing);
+  const x = rect.minX - dx;
+  const z = rect.minZ - dz;
+  return fitAt([x, z]) ?? fitAt([x - 1, z]);
+}
+
+/** 把共同占地为空、容纳不下整段楼梯与 at 选错分开报告，绝不输出倒置区间。 */
 function stairFitError(p: z.output<typeof stairSchema>, at: readonly [number, number], bad: RoutedTread): Error {
   const rect = commonFootprint(p.from, p.to);
   const o = offsetBounds(stairRoute(p, at, p.facing), at);
-  const fit = legalAt(rect, o);
   const width = p.kind === 'spiral' ? 1 : p.width;
-  const feasible = FACINGS.filter(
-    (facing) => !rangeEmpty(legalAt(rect, offsetBounds(stairRoute(p, [0, 0], facing), [0, 0]))),
-  );
-  const hint = rangeEmpty(fit) || feasible.length === 0 ? '请减小高度差或改用 spiral。' : '';
+  const needX = o.dx1 - o.dx0 + 1,
+    needZ = o.dz1 - o.dz0 + 1;
+  const spanX = rect.maxX - rect.minX + 1,
+    spanZ = rect.maxZ - rect.minZ + 1;
+  const intro =
+    `stair 放不下：${p.kind}/${p.facing}/宽${String(width)} 需要 ${String(needX)}×${String(needZ)} 格（含平台）。` +
+    `越界的是${bad.label} (${String(bad.tread.x)}, ${String(bad.tread.z)})。`;
+  const target = rectText({ minX: at[0] + o.dx0, maxX: at[0] + o.dx1, minZ: at[1] + o.dz0, maxZ: at[1] + o.dz1 });
+  const adjust = `请移动或扩展 from/to 的 footprint，让两层都覆盖整段楼梯。保留当前 at 和 facing 时，路线范围为 ${target}。`;
+  if (spanX <= 0 || spanZ <= 0) {
+    const axes = spanX > 0 ? 'z' : spanZ > 0 ? 'x' : 'x、z';
+    return new Error(
+      intro +
+        `from ${rectText(p.from.footprint)}，to ${rectText(p.to.footprint)}。` +
+        `${axes} 轴无重叠，共同占地为空，单改 at 或 facing 无法连接。${adjust}`,
+    );
+  }
+  const size = `${String(spanX)}×${String(spanZ)} 格`;
+  const shortage = [
+    needX > spanX ? `x 还缺 ${String(needX - spanX)} 格` : '',
+    needZ > spanZ ? `z 还缺 ${String(needZ - spanZ)} 格` : '',
+  ]
+    .filter(Boolean)
+    .join('、');
+  const gap = shortage ? `当前路线${shortage}。` : '';
+  if ([p.from, p.to].some((s) => s.footprint.polygon !== undefined || s.footprint.apse)) {
+    return new Error(intro + `两层外包矩形重叠 ${size}，异形占地需逐格核对实际轮廓。${gap}${adjust}`);
+  }
+  const context = intro + `共同占地为 ${rectText(rect)}（${size}）。${gap}`;
+  const choices = new Map<Side, AtRange>();
+  for (const facing of FACINGS) {
+    const range = fittingRange(p, rect, facing);
+    if (range) choices.set(facing, range);
+  }
+  const facing = choices.has(p.facing) ? p.facing : choices.keys().next().value;
+  const fit = facing && choices.get(facing);
+  if (!fit) return new Error(context + `所有朝向都放不下，移动 at 无效。${adjust}`);
+  const direction = facing === p.facing ? '这个朝向下' : `可改为 facing=${facing}，`;
   return new Error(
-    `stair 放不下：${p.kind}/${p.facing}/宽${String(width)} 需要 ${String(o.dx1 - o.dx0 + 1)}×${String(o.dz1 - o.dz0 + 1)} 格（含平台）。` +
-      `越界的是${bad.label} (${String(bad.tread.x)}, ${String(bad.tread.z)})；` +
-      `共同占地为 x∈[${String(rect.minX)}, ${String(rect.maxX)}]、z∈[${String(rect.minZ)}, ${String(rect.maxZ)}]。` +
-      `这个朝向下 at 可取 x∈[${String(fit.x[0])}, ${String(fit.x[1])}]、z∈[${String(fit.z[0])}, ${String(fit.z[1])}]；` +
-      `可行朝向：${feasible.length === 0 ? '无' : feasible.join('、')}。${hint}`,
+    context +
+      `${direction} at 可取 x∈[${fit.x.join(', ')}]、z∈[${fit.z.join(', ')}]。可行朝向：${[...choices.keys()].join('、')}。`,
   );
 }
 

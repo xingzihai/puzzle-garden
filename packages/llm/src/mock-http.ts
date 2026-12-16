@@ -32,7 +32,14 @@ export class ReplayDiverged extends Error {
 
 export interface VirtualTime {
   readonly clock: () => number;
+  /** 主动计时器：登记后会在事件循环空闲时推进虚拟时钟（退避、超时等）。 */
   readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+  /**
+   * 被动计时器：登记但不主动推进虚拟时钟；只有当其它主动计时器驱动虚拟时钟、且时钟到达时才会唤醒。
+   * 用于 runner 的墙钟：真实工具（预检 / 沙箱 / 渲染）执行期间不能因事件循环空闲而把墙钟拨到上限，
+   * 但在 mock 请求挂起时仍能与客户端的超时 / 退避计时器一起按最早到期触发。
+   */
+  readonly passiveSleep: (ms: number, signal: AbortSignal) => Promise<void>;
   /** 已登记、尚未到期的计时器数。 */
   pending(): number;
 }
@@ -44,47 +51,61 @@ export interface VirtualTime {
 export function createVirtualTime(start = 0): VirtualTime {
   let now = start;
   let nextId = 0;
-  const timers = new Map<number, { at: number; id: number; fire: () => void }>();
+  const timers = new Map<number, { at: number; id: number; active: boolean; fire: () => void }>();
   let driving = false;
 
+  const hasActive = (): boolean => {
+    for (const timer of timers.values()) {
+      if (timer.active) return true;
+    }
+    return false;
+  };
+
   const drive = (): void => {
-    if (driving) return;
+    if (driving || !hasActive()) return;
     driving = true;
     setImmediate(() => {
       driving = false;
+      // 只有仍有主动计时器请求推进时才唤醒最早计时器；这样工具阶段的被动墙钟不会因为事件循环
+      // 在真实 I/O 前空闲而被提前触发。
+      if (!hasActive()) return;
       const earliest = [...timers.values()].sort((a, b) => a.at - b.at || a.id - b.id)[0];
       if (earliest === undefined) return;
       timers.delete(earliest.id);
       now = Math.max(now, earliest.at);
       earliest.fire();
-      if (timers.size > 0) drive();
+      if (hasActive()) drive();
     });
   };
 
+  const schedule = (ms: number, signal: AbortSignal, active: boolean): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(abortError());
+        return;
+      }
+      const id = nextId++;
+      const onAbort = (): void => {
+        timers.delete(id);
+        reject(abortError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      timers.set(id, {
+        at: now + Math.max(0, ms),
+        id,
+        active,
+        fire: () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+      });
+      if (active) drive();
+    });
+
   return {
     clock: () => now,
-    sleep: (ms, signal) =>
-      new Promise<void>((resolve, reject) => {
-        if (signal.aborted) {
-          reject(abortError());
-          return;
-        }
-        const id = nextId++;
-        const onAbort = (): void => {
-          timers.delete(id);
-          reject(abortError());
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        timers.set(id, {
-          at: now + Math.max(0, ms),
-          id,
-          fire: () => {
-            signal.removeEventListener('abort', onAbort);
-            resolve();
-          },
-        });
-        drive();
-      }),
+    sleep: (ms, signal) => schedule(ms, signal, true),
+    passiveSleep: (ms, signal) => schedule(ms, signal, false),
     pending: () => timers.size,
   };
 }

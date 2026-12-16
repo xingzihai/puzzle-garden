@@ -224,6 +224,33 @@ describe('protocol', () => {
     assert.equal(childReportSchema.safeParse({ ...base, extra: 1 }).success, false);
   });
 
+  test('开洞遮挡设施报告可选，只收有来源的无状态 ID 样例，每类一项且至多八项', () => {
+    const summary = { sameLayer: 0, crossLayer: 1, lostDecor: 0, groups: [], groupsOmitted: 0 };
+    const sample = { block: 'spruce_door', point: [2, 4, -3], line: 0, carveLine: 5 };
+    const valid = { ...summary, maskedFixtures: { cells: 2, samples: [sample] } };
+    assert.deepEqual(overlapSummarySchema.parse(valid), valid);
+    const both = { ...valid, sameLayer: 1, clearedFixtures: { cells: 1, samples: [sample] } };
+    assert.deepEqual(overlapSummarySchema.parse(both), both);
+    for (const invalid of [
+      { cells: 0, samples: [sample] },
+      { cells: 1, samples: [] },
+      { cells: 1, samples: [{ ...sample, block: 'spruce_door[facing=east]' }] },
+      { cells: 1, samples: [{ ...sample, point: [0, 1] }] },
+      { cells: 1, samples: [{ ...sample, line: -1 }] },
+      { cells: 1, samples: [{ ...sample, carveLine: undefined }] },
+      { cells: 1, samples: [{ ...sample, extra: 'unknown' }] },
+      { cells: 2, samples: [sample, sample] },
+      { cells: 1, samples: [sample, { ...sample, block: 'bell', point: [7, 8, 9] }] },
+      {
+        cells: 9,
+        samples: Array.from({ length: 9 }, (_, i) => ({ ...sample, block: 'b' + String(i), point: [i, 0, 0] })),
+      },
+    ]) {
+      assert.equal(overlapSummarySchema.safeParse({ ...summary, maskedFixtures: invalid }).success, false);
+      assert.equal(overlapSummarySchema.safeParse({ ...summary, clearedFixtures: invalid }).success, false);
+    }
+  });
+
   test('资产 schema（MASSING-CONVERSION-SPEC §5.2）：协议版本 2、id 规则、family / rgb 与严格字段', () => {
     assert.equal(CHILD_PROTOCOL_VERSION, 2);
     const candidate = { id: 'stone_bricks', rgb: 0x7a7a7a, family: 'stone' };

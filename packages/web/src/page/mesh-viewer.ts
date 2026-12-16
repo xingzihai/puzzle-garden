@@ -2,7 +2,7 @@
  * 浏览器端入口（函数草模）：取 `/api/model`、建场景、绑定视角 / 剖切 / 拾取（MODELING-SPEC §4）。
  *
  * 负责：DOM 绑定、渲染循环、整体 / 俯视 / 侧视取景、剖切轴与位置、点击部件显示详情（含 source JSON 文本）。
- * 不负责：模型 JSON 窄化与几何（page/mesh-scene.ts）、相机位姿（page/controls.ts）、页面外壳（shell.ts）。
+ * 不负责：模型 JSON 窄化与几何（page/mesh-scene.ts）、相机位姿（page/controls.ts）、页面外壳（model-render-shell.ts）。
  *
  * 本文件离不开画布与 WebGL，由 `model-viewer.integration.test.ts` 覆盖，
  * 无同名单元测试（STANDARDS §8 例外，登记在 tools/check-tests.ts）。

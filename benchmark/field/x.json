@@ -1,0 +1,6 @@
+{
+  "extent": { "maxX": 78, "maxZ": 64, "maxHeight": 70 },
+  "maxBlocks": 53000,
+  "lanternSupport": true,
+  "potSupport": true
+}

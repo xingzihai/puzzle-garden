@@ -37,4 +37,11 @@ test('护栏顺序与窗口子集固定，metric 支持各护栏与未预留值'
   assert.deepEqual(guardMetric('cost', { ...s, plannedMaxTokens: 100 }, []), [100, 2000]);
   assert.deepEqual(guardMetric('turns', { ...s, maxTurns: 8 }, []), [2, 8]);
   assert.equal(guardMetric('context', { ...s, lastPromptTokens: 30 }, [])[0], 30);
+  const errorCall = {
+    name: 'edit_code',
+    arguments: '{}',
+    status: 'edit-not-found',
+    result: '编辑未生效（第 1 条）：find 在第 v1 版中出现 0 次。',
+  };
+  assert.deepEqual(guardMetric('stuck', s, [errorCall, errorCall]), [2, 6]);
 });

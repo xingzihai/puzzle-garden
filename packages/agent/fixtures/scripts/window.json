@@ -124,7 +124,7 @@
     },
     {
       "expect": {
-        "toolIncludes": ["提交窗口内不可用", "已改为第 v5 版"],
+        "toolIncludes": ["已改为第 v5 版", "已渲染第 v5 版"],
         "lastUserIncludes": ["提交窗口：剩余 1 轮。"]
       },
       "reply": {

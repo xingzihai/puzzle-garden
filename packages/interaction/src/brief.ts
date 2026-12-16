@@ -12,17 +12,18 @@ import { gatesSchema } from '@pg/agent/gates';
 import type { GateConfig } from '@pg/agent/gates';
 
 import { BuildBrief, BuildSpec } from './build.ts';
-import type { BuildGates, BuildMust, BuildMustSource, PromptMeta } from './build.ts';
+import type { BuildForbiddenRule, BuildGates, BuildMust, BuildMustSource, PromptMeta } from './build.ts';
 import { CAPABILITY_CARD_VERSION } from './capability.ts';
-import { buildRequirementMustEntries } from './must-ledger.ts';
+import { buildDetailMustId, buildMustIdForConstraint, buildRequirementMustEntries } from './must-ledger.ts';
 import { areaOfBounds, boundsSize, ID_MAX } from './primitives.ts';
 import type { Bounds, Vec3 } from './primitives.ts';
 import { compileDesignReport } from './report.ts';
 import type { RequirementGraph } from './requirements.ts';
+import { openingWidth } from './scheme.ts';
 import type { DesignScheme, SchemeElementKind, SchemeScope } from './scheme.ts';
 
 /** 编译器版本；改变题面结构 / 规则时递增。 */
-export const BRIEF_COMPILER_VERSION = '0.1.0';
+export const BRIEF_COMPILER_VERSION = '0.1.2';
 
 /** 所有方案都适用的构建边界；与用户禁项一起写进 spec 与第二节。 */
 const BASE_FORBIDDEN: readonly string[] = [
@@ -64,11 +65,6 @@ function unique(values: readonly string[]): string[] {
   return out;
 }
 
-function prefixedId(prefix: 'detail' | 'constraint', id: string): string {
-  const head = `${prefix}-`;
-  return `${head}${id.slice(0, ID_MAX - head.length)}`;
-}
-
 function requirementMusts(scheme: DesignScheme, requirements: RequirementGraph | undefined): BuildMust[] {
   const out: BuildMust[] = [];
   const seen = new Set<string>();
@@ -84,17 +80,44 @@ function requirementMusts(scheme: DesignScheme, requirements: RequirementGraph |
   }
   for (const detail of scheme.details) {
     if (detail.priority !== 'must') continue;
-    push(prefixedId('detail', detail.id), detail.description, 'detail');
+    push(buildDetailMustId(detail.id), detail.description, 'detail');
   }
   return out;
 }
 
-function forbiddenItems(scheme: DesignScheme, requirements: RequirementGraph | undefined): string[] {
-  const fromRequirements =
-    requirements?.constraints
-      .filter((constraint) => constraint.kind === 'forbidden' && (constraint.hard || constraint.source === 'user'))
-      .map((constraint) => constraint.text) ?? [];
-  return unique([...BASE_FORBIDDEN, ...scheme.forbidden, ...fromRequirements]);
+function forbiddenRules(scheme: DesignScheme, requirements: RequirementGraph | undefined): BuildForbiddenRule[] {
+  const constraints =
+    requirements?.constraints.filter(
+      (constraint) => constraint.kind === 'forbidden' && (constraint.hard || constraint.source === 'user'),
+    ) ?? [];
+  const constraintIdByText = new Map<string, string>();
+  for (const constraint of constraints) {
+    if (!constraintIdByText.has(constraint.text)) {
+      constraintIdByText.set(constraint.text, buildMustIdForConstraint(constraint.id));
+    }
+  }
+  const baseOrdinal = new Map(BASE_FORBIDDEN.map((text, index) => [text, index + 1] as const));
+  const schemeOrdinal = new Map<string, number>();
+  for (const [index, text] of scheme.forbidden.entries()) {
+    if (!schemeOrdinal.has(text)) schemeOrdinal.set(text, index + 1);
+  }
+  const texts = unique([...BASE_FORBIDDEN, ...scheme.forbidden, ...constraints.map((constraint) => constraint.text)]);
+  return texts.map((text, index) => {
+    const fromConstraint = constraintIdByText.get(text);
+    if (baseOrdinal.has(text)) {
+      const id = fromConstraint ?? `forbidden-base-${String(baseOrdinal.get(text) ?? index + 1)}`;
+      return { id: id.slice(0, ID_MAX), text, source: 'base' as const };
+    }
+    if (schemeOrdinal.has(text)) {
+      const id = fromConstraint ?? `forbidden-scheme-${String(schemeOrdinal.get(text) ?? index + 1)}`;
+      return { id: id.slice(0, ID_MAX), text, source: 'scheme' as const };
+    }
+    return {
+      id: (fromConstraint ?? `forbidden-constraint-${String(index + 1)}`).slice(0, ID_MAX),
+      text,
+      source: 'constraint' as const,
+    };
+  });
 }
 
 function elevationOf(scheme: DesignScheme, levelId: string): number {
@@ -110,7 +133,8 @@ function elevationOf(scheme: DesignScheme, levelId: string): number {
 export function compileBuildSpec(scheme: DesignScheme, requirements?: RequirementGraph): BuildSpec {
   const [footprintX, , footprintZ] = boundsSize(scheme.site.buildingBounds);
   const musts = requirementMusts(scheme, requirements);
-  const forbidden = forbiddenItems(scheme, requirements);
+  const rules = forbiddenRules(scheme, requirements);
+  const forbidden = rules.map((rule) => rule.text);
 
   return BuildSpec.parse({
     schemeId: scheme.meta.id,
@@ -146,7 +170,7 @@ export function compileBuildSpec(scheme: DesignScheme, requirements?: Requiremen
     })),
     openings: scheme.openings.map((opening) => {
       const elevation = elevationOf(scheme, opening.level);
-      const width = opening.bounds.max[0] - opening.bounds.min[0];
+      const width = openingWidth(opening);
       const height = opening.bounds.max[1] - opening.bounds.min[1];
       return {
         id: opening.id,
@@ -194,6 +218,7 @@ export function compileBuildSpec(scheme: DesignScheme, requirements?: Requiremen
     },
     budget: scheme.budget,
     forbidden,
+    forbiddenRules: rules,
     musts,
   });
 }
@@ -207,6 +232,11 @@ export function compileGates(scheme: DesignScheme): BuildGates {
   const config: GateConfig = {
     ...(wantsReach ? { reachAll: true } : {}),
     structureSpans: { x: [1, spanX], z: [1, spanZ] },
+    siteXZ: {
+      x: [scheme.site.bounds.min[0], scheme.site.bounds.max[0]],
+      z: [scheme.site.bounds.min[2], scheme.site.bounds.max[2]],
+    },
+    maxBlocks: scheme.budget.maxBlocks,
     floatingAllowApis: apis,
   };
   return gatesSchema.parse(config);
@@ -381,7 +411,7 @@ export function compileTaskMarkdown(spec: BuildSpec): string {
   }
   lines.push('', '### 自动门槛', '');
   lines.push(
-    '- 构建前按 gates.json 检查现有门槛能表达的部分：可达、结构跨度、悬空来源；不能表达的约束继续以 build-spec.json 为准。',
+    '- 每次检查按 gates.json 核对可达、结构跨度、悬空来源与方块预算。全部实体（含挑檐和铺装）须在场地 x、z 半开区间内。其余约束以 build-spec.json 为准。',
   );
   lines.push('- 构建前 lint 已检查：必须项覆盖、题面数字与 spec 一致、空间 / 洞口 / 路线引用、预算、禁项与任务长度。');
   lines.push('', '### 自由发挥', '');

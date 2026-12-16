@@ -185,6 +185,16 @@ it('formatFacts 报轮次 / 版本 / 窗口与提醒', () => {
   assert.match(emptyV1, /当前还没有代码，先 write_code 建立初稿/);
   const noTool = formatModelFacts({ ...base, event: 'no-tool', window: null });
   assert.match(noTool, /本轮没有调用工具/);
+
+  const unmetered = formatModelFacts({
+    ...base,
+    accounting: 'unmetered',
+    spentCny: 0,
+    maxCostCny: 0,
+    window: null,
+  });
+  assert.match(unmetered, /特许测试：未计费，无金额限制/);
+  assert.doesNotMatch(unmetered, /已花 ¥0\.00|上限 ¥0\.00/);
 });
 
 it('createModelingTarget 形状：kind / factsFormat / 6 个工具 / finish 只给 lastModel', () => {
@@ -308,6 +318,59 @@ it('view_model 的图在轮末进入请求，run.end 累计图片', async () => 
     assert.equal(trace.totals.images, 1);
     assert.ok(trace.totals.imageBytes > 0);
     assert.equal(events.filter((e) => e.type === 'render.result').length, 0, '草模不复用体素 render.result');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('view_model 多轮图片按草模视角名（overall/top/side）淘汰，图片预算不无限累计', async () => {
+  const png = Uint8Array.from([1, 2, 3]);
+  const b64Len = Buffer.from(png).toString('base64').length;
+  const viewStep = {
+    reply: { kind: 'message' as const, content: null, toolCalls: [{ name: 'view_model', arguments: {} }] },
+  };
+  const { root, outcome, events, trace, requests } = await runScript(
+    'view-retention',
+    {
+      execute: (code) => Promise.resolve(okExecution(code)),
+      render: () =>
+        Promise.resolve([
+          { name: 'overall', png },
+          { name: 'top', png },
+          { name: 'side', png },
+        ]),
+    },
+    [
+      {
+        reply: {
+          kind: 'message',
+          content: null,
+          toolCalls: [
+            { name: 'write_code', arguments: { code: 'const x = 1;' } },
+            { name: 'run_model', arguments: {} },
+          ],
+        },
+      },
+      viewStep,
+      viewStep,
+      viewStep,
+      {
+        reply: { kind: 'message', content: null, toolCalls: [{ name: 'submit_model', arguments: { note: '' } }] },
+      },
+    ],
+  );
+  try {
+    assert.equal(outcome.delivery?.codeVersion, 1);
+    const imageCounts = requests.map((req) =>
+      req.messages.reduce((sum, message) => {
+        if (message.role !== 'user' || typeof message.content === 'string') return sum;
+        return sum + message.content.filter((part) => part.type === 'image_url').length;
+      }, 0),
+    );
+    assert.deepEqual(imageCounts, [0, 0, 3, 6, 6]);
+    assert.equal(trace.totals.images, 6, '每个视角只保留最近 2 张，共 3 个视角 × 2');
+    assert.equal(trace.totals.imageBytes, 6 * b64Len);
+    assert.equal(events.filter((e) => e.type === 'render.result').length, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -57,6 +57,8 @@
     ],
     "notes": [
       "客观测量只对比 BuildSpec 与运行事实；musts 逐条引用 conformance-evidence.json。",
+      "禁项追踪：BuildSpec 含 8 条禁项（spec.forbiddenRules 与 MustLedger.forbidden 同源）；未发现对应检查 hard fail 时保持 unverified，不写成 satisfied。",
+      "禁项违反证据：forbidden-legacy-5: 禁止任何隔间、隔墙、门厅、走廊、操作间、设备间与厨房。（对应检查未通过：check:absence:partition）、forbidden-legacy-6: 禁止檐下平台、露台、台阶、坡道及任何室外分区；屋面只做出檐。（对应检查未通过：check:absence:base-platform）；接受被阻断。",
       "部分测量为 not-checked（缺少事实或需人工对照）；不能据此判定通过。",
       "运行包围盒大于方案建筑范围，可能包含屋面挑檐 / 场地构件；需结合渲染图或实测确认，不能只凭该差异判定方案错误。",
       "未接入看图评审：visual=not-reviewed 仅作建议，不阻断接受；没有必须项明确要求视觉证据。",
@@ -70,9 +72,338 @@
     "verdict": "not-reviewed",
     "strengths": [],
     "weaknesses": [],
-    "notes": ["未接入看图评审"]
+    "notes": [
+      "未接入看图评审"
+    ]
   },
-  "defects": [],
+  "defects": [
+    {
+      "id": "def-forbidden-c187988c",
+      "category": "design",
+      "severity": "blocker",
+      "description": "禁项 forbidden-legacy-5 被违反：禁止任何隔间、隔墙、门厅、走廊、操作间、设备间与厨房。。",
+      "evidence": "forbidden=forbidden-legacy-5；对应检查未通过：check:absence:partition；位置：空间 sp-main-hall",
+      "requirementIds": [],
+      "suggestedAction": "按禁项 forbidden-legacy-5 定位空间 sp-main-hall并移除 / 修正违反禁项的构件后重新构建；不能接受当前结果。"
+    },
+    {
+      "id": "def-forbidden-c4879d45",
+      "category": "design",
+      "severity": "blocker",
+      "description": "禁项 forbidden-legacy-6 被违反：禁止檐下平台、露台、台阶、坡道及任何室外分区；屋面只做出檐。。",
+      "evidence": "forbidden=forbidden-legacy-6；对应检查未通过：check:absence:base-platform；位置：空间 sp-main-hall；构件 slab-f1-sp-main-hall",
+      "requirementIds": [],
+      "suggestedAction": "按禁项 forbidden-legacy-6 定位空间 sp-main-hall；构件 slab-f1-sp-main-hall并移除 / 修正违反禁项的构件后重新构建；不能接受当前结果。"
+    },
+    {
+      "id": "def-clause-a3081761",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-single-storey / clause req-single-storey#absence-stairs-basement 未满足：期望 count = 0 count，实测 {\"basement\":false,\"stairBlocks\":[\"oak_stairs\"],\"stairs\":[]}；原文：整栋为单层，无楼层、无楼梯、无地下空间。。",
+      "evidence": "clause=req-single-storey#absence-stairs-basement；reason=report-hard-fail: stair or basement level exists；evidence=check:check:absence:stairs-basement（stair or basement level exists）；位置：未关联具体空间 / 构件",
+      "requirementIds": [
+        "req-single-storey"
+      ],
+      "suggestedAction": "按 req-single-storey#absence-stairs-basement 定位相关对象，把 count 从 {\"basement\":false,\"stairBlocks\":[\"oak_stairs\"],\"stairs\":[]} 调整到 count = 0 count 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-fbdce1b7",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-no-partitions / clause req-no-partitions#absence-partition 未满足：期望 count = 0 count，实测 {\"partitions\":[{\"blocks\":[\"chain\",\"lantern\",\"light_gray_carpet\",\"oak_fence\",\"oak_slab\",\"oak_stairs\",\"smooth_stone_slab\",\"white_carpet\"],\"cells\":42,\"maxX\":10,\"maxY\":3,\"maxZ\":8,\"minX\":5,\"minY\":1,\"minZ\":3},{\"blocks\":[\"smooth_stone_slab\"],\"cell…；原文：不设玄关、门厅、走廊、卫生间、储藏间、操作间、设备间、厨房或任何隔间，室内不出现任何分隔墙。。",
+      "evidence": "clause=req-no-partitions#absence-partition；reason=report-hard-fail: undesigned interior partition / knee wall / glass / fence / chest barrier exists；evidence=check:check:absence:partition（undesigned interior partition / knee wall / glass / fence / chest barrier exists）；位置：空间 sp-main-hall",
+      "requirementIds": [
+        "req-no-partitions"
+      ],
+      "suggestedAction": "按 req-no-partitions#absence-partition 定位空间 sp-main-hall，把 count 从 {\"partitions\":[{\"blocks\":[\"chain\",\"lantern\",\"light_gray_carpet\",\"oak_fence\",\"oak_slab\",\"oak_stairs\",\"smooth_stone_slab\",… 调整到 count = 0 count 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-191a0048",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-no-glass-door / clause req-no-glass-door#absence-glass-door 未满足：期望 count = 0 count，实测 {\"ids\":[\"opening@5,1,9\"]}；原文：南墙不做落地门或落地窗，室内外进出仅通过北门。。",
+      "evidence": "clause=req-no-glass-door#absence-glass-door；reason=report-hard-fail: a non-north door or floor-level glazing exists；evidence=check:check:absence:glass-door（a non-north door or floor-level glazing exists）；位置：空间 sp-main-hall；构件 wall-f1-x-p000002-p000002-p000012、op-entry-north",
+      "requirementIds": [
+        "req-no-glass-door"
+      ],
+      "suggestedAction": "按 req-no-glass-door#absence-glass-door 定位空间 sp-main-hall；构件 wall-f1-x-p000002-p000002-p000012、op-entry-north，把 count 从 {\"ids\":[\"opening@5,1,9\"]} 调整到 count = 0 count 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-1e8f4ae2",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-no-outdoor-zone / clause req-no-outdoor-zone#absence-base-platform 未满足：期望 count = 0 count，实测 {\"pads\":[\"site@0,0,0\",\"site@12,0,0\",\"site@0,0,11\",\"site@12,0,11\"],\"slabs\":[]}；原文：不做檐下平台、露台、台阶或任何室外分区，场地不新设可停留的室外地面（无铺装平台、无檐廊、无庭院、无入口铺装带）。。",
+      "evidence": "clause=req-no-outdoor-zone#absence-base-platform；reason=report-hard-fail: base extends outside the building as a platform；evidence=check:check:absence:base-platform（base extends outside the building as a platform）；位置：空间 sp-main-hall；构件 slab-f1-sp-main-hall",
+      "requirementIds": [
+        "req-no-outdoor-zone"
+      ],
+      "suggestedAction": "按 req-no-outdoor-zone#absence-base-platform 定位空间 sp-main-hall；构件 slab-f1-sp-main-hall，把 count 从 {\"pads\":[\"site@0,0,0\",\"site@12,0,0\",\"site@0,0,11\",\"site@12,0,11\"],\"slabs\":[]} 调整到 count = 0 count 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-e62c6054",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-long-table / clause req-long-table#table-length 未满足：期望 length = 4 m，实测 未记录实测（见证据摘要）；原文：主厅东侧靠东墙设一张 4m 长、2m 宽的长桌（长边沿东西向）。。",
+      "evidence": "clause=req-long-table#table-length；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-long-table（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-long-table",
+      "requirementIds": [
+        "req-long-table"
+      ],
+      "suggestedAction": "按 req-long-table#table-length 定位空间 sp-main-hall；构件 f-long-table，按 req-long-table#table-length 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-a95e3eed",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-long-table / clause req-long-table#table-depth 未满足：期望 depth = 2 m，实测 未记录实测（见证据摘要）；原文：主厅东侧靠东墙设一张 4m 长、2m 宽的长桌（长边沿东西向）。。",
+      "evidence": "clause=req-long-table#table-depth；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-long-table（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-long-table",
+      "requirementIds": [
+        "req-long-table"
+      ],
+      "suggestedAction": "按 req-long-table#table-depth 定位空间 sp-main-hall；构件 f-long-table，按 req-long-table#table-depth 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-84cad9ba",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-long-table / clause req-long-table#table-kind 未满足：期望 kind = \"table\"，实测 未记录实测（见证据摘要）；原文：主厅东侧靠东墙设一张 4m 长、2m 宽的长桌（长边沿东西向）。。",
+      "evidence": "clause=req-long-table#table-kind；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-long-table（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-long-table",
+      "requirementIds": [
+        "req-long-table"
+      ],
+      "suggestedAction": "按 req-long-table#table-kind 定位空间 sp-main-hall；构件 f-long-table，按 req-long-table#table-kind 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-4947c13c",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-long-table / clause req-long-table#table-east-wall 未满足：期望 relation east-wall \"east-wall\"，实测 未记录实测（见证据摘要）；原文：主厅东侧靠东墙设一张 4m 长、2m 宽的长桌（长边沿东西向）。。",
+      "evidence": "clause=req-long-table#table-east-wall；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-long-table（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 wall-f1-z-p000012-p000002-p000010、f-long-table",
+      "requirementIds": [
+        "req-long-table"
+      ],
+      "suggestedAction": "按 req-long-table#table-east-wall 定位空间 sp-main-hall；构件 wall-f1-z-p000012-p000002-p000010、f-long-table，按 req-long-table#table-east-wall 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-bf633200",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-long-table / clause req-long-table#table-long-axis 未满足：期望 axis = \"x\"，实测 未记录实测（见证据摘要）；原文：主厅东侧靠东墙设一张 4m 长、2m 宽的长桌（长边沿东西向）。。",
+      "evidence": "clause=req-long-table#table-long-axis；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-long-table（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-long-table",
+      "requirementIds": [
+        "req-long-table"
+      ],
+      "suggestedAction": "按 req-long-table#table-long-axis 定位空间 sp-main-hall；构件 f-long-table，按 req-long-table#table-long-axis 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-a3406932",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-long-table / clause req-long-table#report-furniture 未满足：期望 hardFail = false，实测 {\"hardFail\":true,\"items\":[{\"expectedId\":\"furniture:f-long-table\",\"id\":\"expected:furniture:f-long-table\",\"severity\":\"hard\",\"status\":\"missing\"}]}；原文：主厅东侧靠东墙设一张 4m 长、2m 宽的长桌（长边沿东西向）。。",
+      "evidence": "clause=req-long-table#report-furniture；reason=report-hard-fail: no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-long-table（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-long-table",
+      "requirementIds": [
+        "req-long-table"
+      ],
+      "suggestedAction": "按 req-long-table#report-furniture 定位空间 sp-main-hall；构件 f-long-table，把 hardFail 从 {\"hardFail\":true,\"items\":[{\"expectedId\":\"furniture:f-long-table\",\"id\":\"expected:furniture:f-long-table\",\"severity\":\"hard… 调整到 hardFail = false 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-9f1c97f2",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-north / clause req-bench-north#north-bench-length 未满足：期望 length = 4 m，实测 未记录实测（见证据摘要）；原文：长桌北侧设一条 4m 长、1m 宽的长凳，其西端从门洞东侧开始，不侵占门内 1m 净空。。",
+      "evidence": "clause=req-bench-north#north-bench-length；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-north（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-bench-north",
+      "requirementIds": [
+        "req-bench-north"
+      ],
+      "suggestedAction": "按 req-bench-north#north-bench-length 定位空间 sp-main-hall；构件 f-bench-north，按 req-bench-north#north-bench-length 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-69ab76ff",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-north / clause req-bench-north#north-bench-depth 未满足：期望 depth = 1 m，实测 未记录实测（见证据摘要）；原文：长桌北侧设一条 4m 长、1m 宽的长凳，其西端从门洞东侧开始，不侵占门内 1m 净空。。",
+      "evidence": "clause=req-bench-north#north-bench-depth；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-north（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-bench-north",
+      "requirementIds": [
+        "req-bench-north"
+      ],
+      "suggestedAction": "按 req-bench-north#north-bench-depth 定位空间 sp-main-hall；构件 f-bench-north，按 req-bench-north#north-bench-depth 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-adb6b008",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-north / clause req-bench-north#north-bench-kind 未满足：期望 kind = \"bench\"，实测 未记录实测（见证据摘要）；原文：长桌北侧设一条 4m 长、1m 宽的长凳，其西端从门洞东侧开始，不侵占门内 1m 净空。。",
+      "evidence": "clause=req-bench-north#north-bench-kind；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-north（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-bench-north",
+      "requirementIds": [
+        "req-bench-north"
+      ],
+      "suggestedAction": "按 req-bench-north#north-bench-kind 定位空间 sp-main-hall；构件 f-bench-north，按 req-bench-north#north-bench-kind 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-11cc6b5e",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-north / clause req-bench-north#north-bench-relation 未满足：期望 relation north-of \"north-of\"，实测 未记录实测（见证据摘要）；原文：长桌北侧设一条 4m 长、1m 宽的长凳，其西端从门洞东侧开始，不侵占门内 1m 净空。。",
+      "evidence": "clause=req-bench-north#north-bench-relation；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-north（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-long-table、f-bench-north",
+      "requirementIds": [
+        "req-bench-north"
+      ],
+      "suggestedAction": "按 req-bench-north#north-bench-relation 定位空间 sp-main-hall；构件 f-long-table、f-bench-north，按 req-bench-north#north-bench-relation 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-bdd91224",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-north / clause req-bench-north#north-bench-west-of-door-clear 未满足：期望 west-of-door-clear = true，实测 未记录实测（见证据摘要）；原文：长桌北侧设一条 4m 长、1m 宽的长凳，其西端从门洞东侧开始，不侵占门内 1m 净空。。",
+      "evidence": "clause=req-bench-north#north-bench-west-of-door-clear；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-north（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 wall-f1-x-p000002-p000002-p000012、op-entry-north、f-bench-north",
+      "requirementIds": [
+        "req-bench-north"
+      ],
+      "suggestedAction": "按 req-bench-north#north-bench-west-of-door-clear 定位空间 sp-main-hall；构件 wall-f1-x-p000002-p000002-p000012、op-entry-north、f-bench-north，按 req-bench-north#north-bench-west-of-door-clear 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-be8ec2f0",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-north / clause req-bench-north#report-furniture 未满足：期望 hardFail = false，实测 {\"hardFail\":true,\"items\":[{\"expectedId\":\"furniture:f-bench-north\",\"id\":\"expected:furniture:f-bench-north\",\"severity\":\"hard\",\"status\":\"missing\"}]}；原文：长桌北侧设一条 4m 长、1m 宽的长凳，其西端从门洞东侧开始，不侵占门内 1m 净空。。",
+      "evidence": "clause=req-bench-north#report-furniture；reason=report-hard-fail: no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-north（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-bench-north",
+      "requirementIds": [
+        "req-bench-north"
+      ],
+      "suggestedAction": "按 req-bench-north#report-furniture 定位空间 sp-main-hall；构件 f-bench-north，把 hardFail 从 {\"hardFail\":true,\"items\":[{\"expectedId\":\"furniture:f-bench-north\",\"id\":\"expected:furniture:f-bench-north\",\"severity\":\"ha… 调整到 hardFail = false 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-3bc189ec",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-south / clause req-bench-south#south-bench-length 未满足：期望 length = 4 m，实测 未记录实测（见证据摘要）；原文：长桌南侧设一条 4m 长、1m 宽的长凳，与北凳相对布置。。",
+      "evidence": "clause=req-bench-south#south-bench-length；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-south（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-bench-south",
+      "requirementIds": [
+        "req-bench-south"
+      ],
+      "suggestedAction": "按 req-bench-south#south-bench-length 定位空间 sp-main-hall；构件 f-bench-south，按 req-bench-south#south-bench-length 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-05a77f55",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-south / clause req-bench-south#south-bench-depth 未满足：期望 depth = 1 m，实测 未记录实测（见证据摘要）；原文：长桌南侧设一条 4m 长、1m 宽的长凳，与北凳相对布置。。",
+      "evidence": "clause=req-bench-south#south-bench-depth；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-south（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-bench-south",
+      "requirementIds": [
+        "req-bench-south"
+      ],
+      "suggestedAction": "按 req-bench-south#south-bench-depth 定位空间 sp-main-hall；构件 f-bench-south，按 req-bench-south#south-bench-depth 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-13087a72",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-south / clause req-bench-south#south-bench-kind 未满足：期望 kind = \"bench\"，实测 未记录实测（见证据摘要）；原文：长桌南侧设一条 4m 长、1m 宽的长凳，与北凳相对布置。。",
+      "evidence": "clause=req-bench-south#south-bench-kind；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-south（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-bench-south",
+      "requirementIds": [
+        "req-bench-south"
+      ],
+      "suggestedAction": "按 req-bench-south#south-bench-kind 定位空间 sp-main-hall；构件 f-bench-south，按 req-bench-south#south-bench-kind 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-2fd95214",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-south / clause req-bench-south#south-bench-relation 未满足：期望 relation south-of \"south-of\"，实测 未记录实测（见证据摘要）；原文：长桌南侧设一条 4m 长、1m 宽的长凳，与北凳相对布置。。",
+      "evidence": "clause=req-bench-south#south-bench-relation；reason=no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-south（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-long-table、f-bench-south",
+      "requirementIds": [
+        "req-bench-south"
+      ],
+      "suggestedAction": "按 req-bench-south#south-bench-relation 定位空间 sp-main-hall；构件 f-long-table、f-bench-south，按 req-bench-south#south-bench-relation 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-4c84d00c",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-bench-south / clause req-bench-south#report-furniture 未满足：期望 hardFail = false，实测 {\"hardFail\":true,\"items\":[{\"expectedId\":\"furniture:f-bench-south\",\"id\":\"expected:furniture:f-bench-south\",\"severity\":\"hard\",\"status\":\"missing\"}]}；原文：长桌南侧设一条 4m 长、1m 宽的长凳，与北凳相对布置。。",
+      "evidence": "clause=req-bench-south#report-furniture；reason=report-hard-fail: no actual furniture object matched the expected envelope；evidence=diff:coverage-evidence#expected:furniture:f-bench-south（no actual furniture object matched the expected envelope）；位置：空间 sp-main-hall；构件 f-bench-south",
+      "requirementIds": [
+        "req-bench-south"
+      ],
+      "suggestedAction": "按 req-bench-south#report-furniture 定位空间 sp-main-hall；构件 f-bench-south，把 hardFail 从 {\"hardFail\":true,\"items\":[{\"expectedId\":\"furniture:f-bench-south\",\"id\":\"expected:furniture:f-bench-south\",\"severity\":\"ha… 调整到 hardFail = false 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-b048afea",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-seats-10 / clause req-seats-10#seat-count 未满足：期望 count = 10 seat，实测 {\"missing\":[\"f-bench-north\",\"f-bench-south\"],\"perBench\":{},\"seats\":0}；原文：就座共 10 座，南北两条长凳各 5 座（5+5）。。",
+      "evidence": "clause=req-seats-10#seat-count；reason=report-hard-fail: bench furniture is missing；evidence=check:check:seats:10（bench furniture is missing）；位置：空间 sp-main-hall；构件 f-bench-north、f-bench-south",
+      "requirementIds": [
+        "req-seats-10"
+      ],
+      "suggestedAction": "按 req-seats-10#seat-count 定位空间 sp-main-hall；构件 f-bench-north、f-bench-south，把 count 从 {\"missing\":[\"f-bench-north\",\"f-bench-south\"],\"perBench\":{},\"seats\":0} 调整到 count = 10 seat 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-98902919",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-seats-10 / clause req-seats-10#seat-per-bench 未满足：期望 seatsPerBench = [5,5] seat，实测 {\"missing\":[\"f-bench-north\",\"f-bench-south\"],\"perBench\":{},\"seats\":0}；原文：就座共 10 座，南北两条长凳各 5 座（5+5）。。",
+      "evidence": "clause=req-seats-10#seat-per-bench；reason=report-hard-fail: bench furniture is missing；evidence=check:check:seats:10（bench furniture is missing）；位置：空间 sp-main-hall；构件 f-bench-north、f-bench-south",
+      "requirementIds": [
+        "req-seats-10"
+      ],
+      "suggestedAction": "按 req-seats-10#seat-per-bench 定位空间 sp-main-hall；构件 f-bench-north、f-bench-south，把 seatsPerBench 从 {\"missing\":[\"f-bench-north\",\"f-bench-south\"],\"perBench\":{},\"seats\":0} 调整到 seatsPerBench = [5,5] seat 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-0cf39780",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-stone-base / clause req-stone-base#report-slab 未满足：期望 hardFail = false，实测 {\"hardFail\":true,\"items\":[{\"expectedId\":\"slab:f1\",\"id\":\"expected:slab:f1\",\"severity\":\"hard\",\"status\":\"fail\"}]}；原文：建筑坐于石基座上；石基座仅作墙下垫层与防潮层，不外挑成平台、不抬升室内地坪到需要踏步的高度。。",
+      "evidence": "clause=req-stone-base#report-slab；reason=report-hard-fail: slab mismatch: bounds；evidence=diff:conformance-diff.json#expected:slab:f1（slab mismatch: bounds）；位置：空间 sp-main-hall；构件 slab-f1-sp-main-hall",
+      "requirementIds": [
+        "req-stone-base"
+      ],
+      "suggestedAction": "按 req-stone-base#report-slab 定位空间 sp-main-hall；构件 slab-f1-sp-main-hall，把 hardFail 从 {\"hardFail\":true,\"items\":[{\"expectedId\":\"slab:f1\",\"id\":\"expected:slab:f1\",\"severity\":\"hard\",\"status\":\"fail\"}]} 调整到 hardFail = false 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-7566fc30",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-stone-base / clause req-stone-base#absence-base-platform 未满足：期望 count = 0 count，实测 {\"pads\":[\"site@0,0,0\",\"site@12,0,0\",\"site@0,0,11\",\"site@12,0,11\"],\"slabs\":[]}；原文：建筑坐于石基座上；石基座仅作墙下垫层与防潮层，不外挑成平台、不抬升室内地坪到需要踏步的高度。。",
+      "evidence": "clause=req-stone-base#absence-base-platform；reason=report-hard-fail: base extends outside the building as a platform；evidence=check:check:absence:base-platform（base extends outside the building as a platform）；位置：空间 sp-main-hall；构件 slab-f1-sp-main-hall",
+      "requirementIds": [
+        "req-stone-base"
+      ],
+      "suggestedAction": "按 req-stone-base#absence-base-platform 定位空间 sp-main-hall；构件 slab-f1-sp-main-hall，把 count 从 {\"pads\":[\"site@0,0,0\",\"site@12,0,0\",\"site@0,0,11\",\"site@12,0,11\"],\"slabs\":[]} 调整到 count = 0 count 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-c1de34d4",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 req-wood-wall-column / clause req-wood-wall-column#wood-material 未满足：期望 满足必须项原文（无显式数值目标），实测 未记录实测（见证据摘要）；原文：外墙与柱为木材（木墙木柱）。。",
+      "evidence": "clause=req-wood-wall-column#wood-material；reason=木墙 / 木柱材料不在 allowlist; attributed-hard-fail: structural material does not match the design; attributed-hard-fail: exterior wall material does not match the design；evidence=check:check:material:wall（exterior wall material does not match the design） | check:check:material:structure（structural material does not match the design）；位置：空间 sp-main-hall；构件 wall-f1-x-p000002-p000002-p000012、wall-f1-x-p000010-p000002-p000012、wall-f1-z-p000002-p000002-p000010、wall-f1-z-p000012-p000002-p000010",
+      "requirementIds": [
+        "req-wood-wall-column"
+      ],
+      "suggestedAction": "按 req-wood-wall-column#wood-material 定位空间 sp-main-hall；构件 wall-f1-x-p000002-p000002-p000012、wall-f1-x-p000010-p000002-p000012、wall-f1-z-p000002-p000002-p000010、wall-f1-z-p000012-p000002-p000010，按 req-wood-wall-column#wood-material 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-7f59f63b",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 constraint-con-single-storey / clause constraint-con-single-storey#absence-stairs-basement 未满足：期望 count = 0 count，实测 {\"basement\":false,\"stairBlocks\":[\"oak_stairs\"],\"stairs\":[]}；原文：单层建筑，无二层、无夹层、无楼梯、无地下层。。",
+      "evidence": "clause=constraint-con-single-storey#absence-stairs-basement；reason=report-hard-fail: stair or basement level exists；evidence=check:check:absence:stairs-basement（stair or basement level exists）；位置：未关联具体空间 / 构件",
+      "requirementIds": [
+        "constraint-con-single-storey"
+      ],
+      "suggestedAction": "按 constraint-con-single-storey#absence-stairs-basement 定位相关对象，把 count 从 {\"basement\":false,\"stairBlocks\":[\"oak_stairs\"],\"stairs\":[]} 调整到 count = 0 count 后重新构建；不要接受当前结果。"
+    },
+    {
+      "id": "def-clause-c97e4ce7",
+      "category": "design",
+      "severity": "major",
+      "description": "必须项 constraint-con-material-selection / clause constraint-con-material-selection#material-selection 未满足：期望 满足必须项原文（无显式数值目标），实测 未记录实测（见证据摘要）；原文：材料限定为石基座、木墙木柱、双坡深瓦。。",
+      "evidence": "clause=constraint-con-material-selection#material-selection；reason=材料限定不在 allowlist；需要材料 / 渲染证据; attributed-hard-fail: structural material does not match the design; attributed-hard-fail: exterior wall material does not match the design；evidence=check:check:material:wall（exterior wall material does not match the design） | check:check:material:structure（structural material does not match the design）；位置：空间 sp-main-hall；构件 wall-f1-x-p000002-p000002-p000012、wall-f1-x-p000010-p000002-p000012、wall-f1-z-p000002-p000002-p000010、wall-f1-z-p000012-p000002-p000010",
+      "requirementIds": [
+        "constraint-con-material-selection"
+      ],
+      "suggestedAction": "按 constraint-con-material-selection#material-selection 定位空间 sp-main-hall；构件 wall-f1-x-p000002-p000002-p000012、wall-f1-x-p000010-p000002-p000012、wall-f1-z-p000002-p000002-p000010、wall-f1-z-p000012-p000002-p000010，按 constraint-con-material-selection#material-selection 的 reason 与证据摘要定位并修正 后重新构建；不要接受当前结果。"
+    }
+  ],
   "verdict": {
     "status": "not-satisfied",
     "musts": [
@@ -157,7 +488,9 @@
             "check": {
               "kind": "envelope",
               "id": "check:envelope:f1",
-              "objectRefs": ["wall:f1"],
+              "objectRefs": [
+                "wall:f1"
+              ],
               "params": {
                 "checkId": "check:envelope:f1",
                 "field": "width",
@@ -168,8 +501,16 @@
             "actual": {
               "actual": 10,
               "bounds": {
-                "max": [12, 5, 10],
-                "min": [2, 1, 2]
+                "max": [
+                  12,
+                  5,
+                  10
+                ],
+                "min": [
+                  2,
+                  1,
+                  2
+                ]
               },
               "field": "width",
               "target": 10
@@ -197,7 +538,9 @@
             "check": {
               "kind": "envelope",
               "id": "check:envelope:f1",
-              "objectRefs": ["wall:f1"],
+              "objectRefs": [
+                "wall:f1"
+              ],
               "params": {
                 "checkId": "check:envelope:f1",
                 "field": "depth",
@@ -208,8 +551,16 @@
             "actual": {
               "actual": 8,
               "bounds": {
-                "max": [12, 5, 10],
-                "min": [2, 1, 2]
+                "max": [
+                  12,
+                  5,
+                  10
+                ],
+                "min": [
+                  2,
+                  1,
+                  2
+                ]
               },
               "field": "depth",
               "target": 8
@@ -237,7 +588,9 @@
             "check": {
               "kind": "report",
               "id": "report:wall:f1",
-              "objectRefs": ["wall:f1"],
+              "objectRefs": [
+                "wall:f1"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "wall:f1"
@@ -310,7 +663,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:storey:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "checkId": "check:storey:f1",
                 "field": "levels",
@@ -356,7 +711,9 @@
             "status": "not-met",
             "actual": {
               "basement": false,
-              "stairBlocks": ["oak_stairs"],
+              "stairBlocks": [
+                "oak_stairs"
+              ],
               "stairs": []
             },
             "evidence": [
@@ -498,7 +855,9 @@
                   "minZ": 3
                 },
                 {
-                  "blocks": ["smooth_stone_slab"],
+                  "blocks": [
+                    "smooth_stone_slab"
+                  ],
                   "cells": 2,
                   "maxX": 3,
                   "maxY": 2,
@@ -569,7 +928,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:clear:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "checkId": "check:clear:f1",
                 "field": "width",
@@ -605,7 +966,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:clear:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "checkId": "check:clear:f1",
                 "field": "depth",
@@ -641,7 +1004,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:clear:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "checkId": "check:clear:f1",
                 "field": "area",
@@ -704,7 +1069,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:thickness:f1",
-              "objectRefs": ["wall:f1"],
+              "objectRefs": [
+                "wall:f1"
+              ],
               "params": {
                 "checkId": "check:thickness:f1",
                 "field": "thickness",
@@ -713,7 +1080,12 @@
             },
             "status": "met",
             "actual": {
-              "actual": [1, 1, 1, 1],
+              "actual": [
+                1,
+                1,
+                1,
+                1
+              ],
               "field": "thickness",
               "target": 1
             },
@@ -807,7 +1179,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "expectedId": "op-entry-north",
                 "metric": "width"
@@ -843,7 +1217,9 @@
             "check": {
               "kind": "opening",
               "id": "check:door-position:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "expectedId": "op-entry-north",
                 "metric": "side",
@@ -880,7 +1256,9 @@
             "check": {
               "kind": "opening",
               "id": "check:door-position:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "expectedId": "op-entry-north",
                 "metric": "centerX",
@@ -920,7 +1298,9 @@
             "check": {
               "kind": "report",
               "id": "report:opening:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "opening:op-entry-north"
@@ -1007,7 +1387,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:door-clear:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "checkId": "check:door-clear:op-entry-north",
                 "field": "width",
@@ -1091,7 +1473,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "width"
@@ -1127,7 +1511,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "side",
@@ -1164,7 +1550,9 @@
             "check": {
               "kind": "opening",
               "id": "check:schedule:south",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "checkId": "check:schedule:south",
                 "expectedId": "op-south-window",
@@ -1207,7 +1595,9 @@
             "check": {
               "kind": "report",
               "id": "report:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "opening:op-south-window"
@@ -1314,7 +1704,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "side",
@@ -1351,7 +1743,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "sill"
@@ -1387,7 +1781,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "height"
@@ -1423,7 +1819,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "head"
@@ -1459,7 +1857,9 @@
             "check": {
               "kind": "report",
               "id": "report:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "opening:op-south-window"
@@ -1541,7 +1941,9 @@
             },
             "status": "not-met",
             "actual": {
-              "ids": ["opening@5,1,9"]
+              "ids": [
+                "opening@5,1,9"
+              ]
             },
             "evidence": [
               {
@@ -1566,7 +1968,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:schedule:north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "checkId": "check:schedule:north",
                 "field": "doorCount",
@@ -1673,7 +2077,12 @@
             },
             "status": "not-met",
             "actual": {
-              "pads": ["site@0,0,0", "site@12,0,0", "site@0,0,11", "site@12,0,11"],
+              "pads": [
+                "site@0,0,0",
+                "site@12,0,0",
+                "site@0,0,11",
+                "site@12,0,11"
+              ],
               "slabs": []
             },
             "evidence": [
@@ -1745,7 +2154,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:flush:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "checkId": "check:flush:op-entry-north",
                 "field": "flush",
@@ -1848,7 +2259,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-long-table",
-              "objectRefs": ["furniture:f-long-table"],
+              "objectRefs": [
+                "furniture:f-long-table"
+              ],
               "params": {
                 "expectedId": "f-long-table",
                 "metric": "length"
@@ -1879,7 +2292,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-long-table",
-              "objectRefs": ["furniture:f-long-table"],
+              "objectRefs": [
+                "furniture:f-long-table"
+              ],
               "params": {
                 "expectedId": "f-long-table",
                 "metric": "depth"
@@ -1910,7 +2325,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-long-table",
-              "objectRefs": ["furniture:f-long-table"],
+              "objectRefs": [
+                "furniture:f-long-table"
+              ],
               "params": {
                 "expectedId": "f-long-table",
                 "metric": "kind"
@@ -1941,7 +2358,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-long-table",
-              "objectRefs": ["furniture:f-long-table"],
+              "objectRefs": [
+                "furniture:f-long-table"
+              ],
               "params": {
                 "expectedId": "f-long-table",
                 "metric": "relation",
@@ -1975,7 +2394,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-long-table",
-              "objectRefs": ["furniture:f-long-table"],
+              "objectRefs": [
+                "furniture:f-long-table"
+              ],
               "params": {
                 "expectedId": "f-long-table",
                 "metric": "axis"
@@ -2006,7 +2427,9 @@
             "check": {
               "kind": "report",
               "id": "report:furniture:f-long-table",
-              "objectRefs": ["furniture:f-long-table"],
+              "objectRefs": [
+                "furniture:f-long-table"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "furniture:f-long-table"
@@ -2099,7 +2522,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-north",
-              "objectRefs": ["furniture:f-bench-north"],
+              "objectRefs": [
+                "furniture:f-bench-north"
+              ],
               "params": {
                 "expectedId": "f-bench-north",
                 "metric": "length"
@@ -2130,7 +2555,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-north",
-              "objectRefs": ["furniture:f-bench-north"],
+              "objectRefs": [
+                "furniture:f-bench-north"
+              ],
               "params": {
                 "expectedId": "f-bench-north",
                 "metric": "depth"
@@ -2161,7 +2588,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-north",
-              "objectRefs": ["furniture:f-bench-north"],
+              "objectRefs": [
+                "furniture:f-bench-north"
+              ],
               "params": {
                 "expectedId": "f-bench-north",
                 "metric": "kind"
@@ -2192,7 +2621,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-north",
-              "objectRefs": ["furniture:f-bench-north"],
+              "objectRefs": [
+                "furniture:f-bench-north"
+              ],
               "params": {
                 "expectedId": "f-bench-north",
                 "metric": "relation",
@@ -2226,7 +2657,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-north",
-              "objectRefs": ["furniture:f-bench-north"],
+              "objectRefs": [
+                "furniture:f-bench-north"
+              ],
               "params": {
                 "expectedId": "f-bench-north",
                 "metric": "relation",
@@ -2261,7 +2694,9 @@
             "check": {
               "kind": "report",
               "id": "report:furniture:f-bench-north",
-              "objectRefs": ["furniture:f-bench-north"],
+              "objectRefs": [
+                "furniture:f-bench-north"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "furniture:f-bench-north"
@@ -2349,7 +2784,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-south",
-              "objectRefs": ["furniture:f-bench-south"],
+              "objectRefs": [
+                "furniture:f-bench-south"
+              ],
               "params": {
                 "expectedId": "f-bench-south",
                 "metric": "length"
@@ -2380,7 +2817,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-south",
-              "objectRefs": ["furniture:f-bench-south"],
+              "objectRefs": [
+                "furniture:f-bench-south"
+              ],
               "params": {
                 "expectedId": "f-bench-south",
                 "metric": "depth"
@@ -2411,7 +2850,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-south",
-              "objectRefs": ["furniture:f-bench-south"],
+              "objectRefs": [
+                "furniture:f-bench-south"
+              ],
               "params": {
                 "expectedId": "f-bench-south",
                 "metric": "kind"
@@ -2442,7 +2883,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-bench-south",
-              "objectRefs": ["furniture:f-bench-south"],
+              "objectRefs": [
+                "furniture:f-bench-south"
+              ],
               "params": {
                 "expectedId": "f-bench-south",
                 "metric": "relation",
@@ -2476,7 +2919,9 @@
             "check": {
               "kind": "report",
               "id": "report:furniture:f-bench-south",
-              "objectRefs": ["furniture:f-bench-south"],
+              "objectRefs": [
+                "furniture:f-bench-south"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "furniture:f-bench-south"
@@ -2555,7 +3000,10 @@
             "check": {
               "kind": "coverage",
               "id": "check:seats:10",
-              "objectRefs": ["furniture:f-bench-north", "furniture:f-bench-south"],
+              "objectRefs": [
+                "furniture:f-bench-north",
+                "furniture:f-bench-south"
+              ],
               "params": {
                 "checkId": "check:seats:10",
                 "field": "count",
@@ -2564,7 +3012,10 @@
             },
             "status": "not-met",
             "actual": {
-              "missing": ["f-bench-north", "f-bench-south"],
+              "missing": [
+                "f-bench-north",
+                "f-bench-south"
+              ],
               "perBench": {},
               "seats": 0
             },
@@ -2584,14 +3035,20 @@
             "kind": "count",
             "target": {
               "metric": "seatsPerBench",
-              "value": [5, 5],
+              "value": [
+                5,
+                5
+              ],
               "unit": "seat",
               "relation": null
             },
             "check": {
               "kind": "coverage",
               "id": "check:seats:10",
-              "objectRefs": ["furniture:f-bench-north", "furniture:f-bench-south"],
+              "objectRefs": [
+                "furniture:f-bench-north",
+                "furniture:f-bench-south"
+              ],
               "params": {
                 "checkId": "check:seats:10",
                 "field": "perBench",
@@ -2600,7 +3057,10 @@
             },
             "status": "not-met",
             "actual": {
-              "missing": ["f-bench-north", "f-bench-south"],
+              "missing": [
+                "f-bench-north",
+                "f-bench-south"
+              ],
               "perBench": {},
               "seats": 0
             },
@@ -2674,7 +3134,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-counter",
-              "objectRefs": ["furniture:f-counter"],
+              "objectRefs": [
+                "furniture:f-counter"
+              ],
               "params": {
                 "expectedId": "f-counter",
                 "metric": "length"
@@ -2709,7 +3171,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-counter",
-              "objectRefs": ["furniture:f-counter"],
+              "objectRefs": [
+                "furniture:f-counter"
+              ],
               "params": {
                 "expectedId": "f-counter",
                 "metric": "depth"
@@ -2744,7 +3208,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-counter",
-              "objectRefs": ["furniture:f-counter"],
+              "objectRefs": [
+                "furniture:f-counter"
+              ],
               "params": {
                 "expectedId": "f-counter",
                 "metric": "kind"
@@ -2779,7 +3245,9 @@
             "check": {
               "kind": "furniture",
               "id": "check:furniture:f-counter",
-              "objectRefs": ["furniture:f-counter"],
+              "objectRefs": [
+                "furniture:f-counter"
+              ],
               "params": {
                 "expectedId": "f-counter",
                 "metric": "relation",
@@ -2817,7 +3285,9 @@
             "check": {
               "kind": "report",
               "id": "report:furniture:f-counter",
-              "objectRefs": ["furniture:f-counter"],
+              "objectRefs": [
+                "furniture:f-counter"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "furniture:f-counter"
@@ -2995,7 +3465,9 @@
             "check": {
               "kind": "report",
               "id": "report:slab:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "slab:f1"
@@ -3045,7 +3517,12 @@
             },
             "status": "not-met",
             "actual": {
-              "pads": ["site@0,0,0", "site@12,0,0", "site@0,0,11", "site@12,0,11"],
+              "pads": [
+                "site@0,0,0",
+                "site@12,0,0",
+                "site@0,0,11",
+                "site@12,0,11"
+              ],
               "slabs": []
             },
             "evidence": [
@@ -3071,7 +3548,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:flush:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "checkId": "check:flush:op-entry-north",
                 "field": "flush",
@@ -3220,7 +3699,9 @@
             "check": {
               "kind": "roof",
               "id": "check:roof:form",
-              "objectRefs": ["roof"],
+              "objectRefs": [
+                "roof"
+              ],
               "params": {
                 "metric": "form"
               }
@@ -3261,7 +3742,9 @@
             "check": {
               "kind": "report",
               "id": "report:roof",
-              "objectRefs": ["roof"],
+              "objectRefs": [
+                "roof"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "roof"
@@ -3589,7 +4072,9 @@
             "check": {
               "kind": "opening",
               "id": "check:door-position:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "expectedId": "op-entry-north",
                 "metric": "side",
@@ -3626,7 +4111,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:flush:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "checkId": "check:flush:op-entry-north",
                 "field": "flush",
@@ -3704,7 +4191,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "width"
@@ -3815,7 +4304,9 @@
             "check": {
               "kind": "envelope",
               "id": "check:envelope:f1",
-              "objectRefs": ["wall:f1"],
+              "objectRefs": [
+                "wall:f1"
+              ],
               "params": {
                 "checkId": "check:envelope:f1",
                 "field": "width",
@@ -3826,8 +4317,16 @@
             "actual": {
               "actual": 10,
               "bounds": {
-                "max": [12, 5, 10],
-                "min": [2, 1, 2]
+                "max": [
+                  12,
+                  5,
+                  10
+                ],
+                "min": [
+                  2,
+                  1,
+                  2
+                ]
               },
               "field": "width",
               "target": 10
@@ -3855,7 +4354,9 @@
             "check": {
               "kind": "envelope",
               "id": "check:envelope:f1",
-              "objectRefs": ["wall:f1"],
+              "objectRefs": [
+                "wall:f1"
+              ],
               "params": {
                 "checkId": "check:envelope:f1",
                 "field": "depth",
@@ -3866,8 +4367,16 @@
             "actual": {
               "actual": 8,
               "bounds": {
-                "max": [12, 5, 10],
-                "min": [2, 1, 2]
+                "max": [
+                  12,
+                  5,
+                  10
+                ],
+                "min": [
+                  2,
+                  1,
+                  2
+                ]
               },
               "field": "depth",
               "target": 8
@@ -3895,7 +4404,9 @@
             "check": {
               "kind": "report",
               "id": "report:wall:f1",
-              "objectRefs": ["wall:f1"],
+              "objectRefs": [
+                "wall:f1"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "wall:f1"
@@ -3968,7 +4479,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:storey:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "checkId": "check:storey:f1",
                 "field": "levels",
@@ -4014,7 +4527,9 @@
             "status": "not-met",
             "actual": {
               "basement": false,
-              "stairBlocks": ["oak_stairs"],
+              "stairBlocks": [
+                "oak_stairs"
+              ],
               "stairs": []
             },
             "evidence": [
@@ -4077,7 +4592,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:clear:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "checkId": "check:clear:f1",
                 "field": "width",
@@ -4113,7 +4630,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:clear:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "checkId": "check:clear:f1",
                 "field": "depth",
@@ -4149,7 +4668,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:clear:f1",
-              "objectRefs": ["slab:f1"],
+              "objectRefs": [
+                "slab:f1"
+              ],
               "params": {
                 "checkId": "check:clear:f1",
                 "field": "area",
@@ -4212,7 +4733,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:thickness:f1",
-              "objectRefs": ["wall:f1"],
+              "objectRefs": [
+                "wall:f1"
+              ],
               "params": {
                 "checkId": "check:thickness:f1",
                 "field": "thickness",
@@ -4221,7 +4744,12 @@
             },
             "status": "met",
             "actual": {
-              "actual": [1, 1, 1, 1],
+              "actual": [
+                1,
+                1,
+                1,
+                1
+              ],
               "field": "thickness",
               "target": 1
             },
@@ -4296,7 +4824,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "expectedId": "op-entry-north",
                 "metric": "width"
@@ -4332,7 +4862,9 @@
             "check": {
               "kind": "opening",
               "id": "check:door-position:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "expectedId": "op-entry-north",
                 "metric": "side",
@@ -4369,7 +4901,9 @@
             "check": {
               "kind": "opening",
               "id": "check:door-position:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "expectedId": "op-entry-north",
                 "metric": "centerX",
@@ -4409,7 +4943,9 @@
             "check": {
               "kind": "report",
               "id": "report:opening:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "opening:op-entry-north"
@@ -4477,7 +5013,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:door-clear:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "checkId": "check:door-clear:op-entry-north",
                 "field": "width",
@@ -4576,7 +5114,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "side",
@@ -4613,7 +5153,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "width"
@@ -4649,7 +5191,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "sill"
@@ -4685,7 +5229,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "height"
@@ -4721,7 +5267,9 @@
             "check": {
               "kind": "opening",
               "id": "check:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "expectedId": "op-south-window",
                 "metric": "head"
@@ -4757,7 +5305,9 @@
             "check": {
               "kind": "opening",
               "id": "check:schedule:south",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "checkId": "check:schedule:south",
                 "expectedId": "op-south-window",
@@ -4800,7 +5350,9 @@
             "check": {
               "kind": "report",
               "id": "report:opening:op-south-window",
-              "objectRefs": ["opening:op-south-window"],
+              "objectRefs": [
+                "opening:op-south-window"
+              ],
               "params": {
                 "metric": "hardFail",
                 "expectedId": "opening:op-south-window"
@@ -4979,7 +5531,9 @@
             "check": {
               "kind": "coverage",
               "id": "check:flush:op-entry-north",
-              "objectRefs": ["opening:op-entry-north"],
+              "objectRefs": [
+                "opening:op-entry-north"
+              ],
               "params": {
                 "checkId": "check:flush:op-entry-north",
                 "field": "flush",
@@ -5024,9 +5578,22 @@
   },
   "nextAction": {
     "kind": "targeted-revision",
-    "instructions": "以下必须项有 conformance 硬失败证据：req-single-storey、req-no-partitions、req-no-glass-door、req-no-outdoor-zone、req-long-table、req-bench-north、req-bench-south、req-seats-10、req-stone-base、req-wood-wall-column、constraint-con-single-storey、constraint-con-material-selection。请只针对这些必须项做定向修改并重新构建；不要接受当前结果。另有无必须项覆盖的全局阻断：furniture:f-light-ridge-e: no must covers this expected furniture; build it exactly or waive it in design、furniture:f-light-ridge-w: no must covers this expected furniture; build it exactly or waive it in design；请按 BuildSheet 补齐或在方案中明确豁免。",
-    "affectedSpaceIds": [],
-    "affectedElementIds": []
+    "instructions": "以下必须项有 conformance 硬失败证据：req-single-storey、req-no-partitions、req-no-glass-door、req-no-outdoor-zone、req-long-table、req-bench-north、req-bench-south、req-seats-10、req-stone-base、req-wood-wall-column、constraint-con-single-storey、constraint-con-material-selection。请只针对这些必须项做定向修改并重新构建；不要接受当前结果。另有无必须项覆盖的全局阻断：furniture:f-light-ridge-e: no must covers this expected furniture; build it exactly or waive it in design、furniture:f-light-ridge-w: no must covers this expected furniture; build it exactly or waive it in design；请按 BuildSheet 补齐或在方案中明确豁免。另有禁项违反证据：forbidden-legacy-5: 禁止任何隔间、隔墙、门厅、走廊、操作间、设备间与厨房。（对应检查未通过：check:absence:partition）、forbidden-legacy-6: 禁止檐下平台、露台、台阶、坡道及任何室外分区；屋面只做出檐。（对应检查未通过：check:absence:base-platform）；请一并按 BuildSheet 禁止项表移除违反项。",
+    "affectedSpaceIds": [
+      "sp-main-hall"
+    ],
+    "affectedElementIds": [
+      "wall-f1-x-p000002-p000002-p000012",
+      "wall-f1-x-p000010-p000002-p000012",
+      "wall-f1-z-p000002-p000002-p000010",
+      "wall-f1-z-p000012-p000002-p000010",
+      "roof-f1",
+      "slab-f1-sp-main-hall",
+      "op-entry-north",
+      "f-long-table",
+      "f-bench-north",
+      "f-bench-south"
+    ]
   },
   "provenance": {
     "version": 1,
@@ -5058,6 +5625,20 @@
     "globalBlockers": [
       "furniture:f-light-ridge-e: no must covers this expected furniture; build it exactly or waive it in design",
       "furniture:f-light-ridge-w: no must covers this expected furniture; build it exactly or waive it in design"
+    ],
+    "forbiddenRuleIds": [
+      "forbidden-legacy-1",
+      "forbidden-legacy-2",
+      "forbidden-legacy-3",
+      "forbidden-legacy-4",
+      "forbidden-legacy-5",
+      "forbidden-legacy-6",
+      "forbidden-legacy-7",
+      "forbidden-legacy-8"
+    ],
+    "forbiddenViolations": [
+      "forbidden-legacy-5: 禁止任何隔间、隔墙、门厅、走廊、操作间、设备间与厨房。（对应检查未通过：check:absence:partition）",
+      "forbidden-legacy-6: 禁止檐下平台、露台、台阶、坡道及任何室外分区；屋面只做出檐。（对应检查未通过：check:absence:base-platform）"
     ]
   }
 }

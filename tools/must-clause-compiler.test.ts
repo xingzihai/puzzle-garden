@@ -4,6 +4,7 @@ import { test } from 'node:test';
 
 import { compileBuildBrief } from '@pg/interaction/brief';
 import { expandDesignIntent } from '@pg/interaction/design-expand';
+import { exampleRequirements, exampleScheme } from '@pg/interaction/example';
 import { createIntentHost } from '@pg/interaction/generate-intent';
 import { BuildSpec, RequirementGraph } from '@pg/interaction/schema';
 
@@ -124,6 +125,25 @@ function withNorthBenchSouthOfTable(spec: BuildSpec): BuildSpec {
     })),
   });
 }
+
+test('detail-* must：编译为带关联对象引用与 linkScope 的 qualitative clause，不伪装 met', () => {
+  const exampleSpec = BuildSpec.parse(compileBuildBrief(exampleScheme(), exampleRequirements()).spec);
+  const plan = compileMustClauses(exampleSpec);
+  const eaves = groupOf(plan, 'detail-d-eave');
+  assert.equal(eaves.leaves.length, 1);
+  const eavesLeaf = eaves.leaves[0];
+  assert.ok(eavesLeaf);
+  assert.equal(eavesLeaf.kind, 'qualitative');
+  assert.deepEqual(eavesLeaf.check.objectRefs, ['roof']);
+  assert.equal(eavesLeaf.check.params['detailId'], 'd-eave');
+  assert.equal(eavesLeaf.check.params['linkScope'], 'verified');
+  assert.match(eavesLeaf.reason ?? '', /detail d-eave/);
+
+  const threshold = groupOf(plan, 'detail-d-threshold').leaves[0];
+  assert.ok(threshold);
+  assert.deepEqual(threshold.check.objectRefs, ['slab:lv-ground']);
+  assert.equal(threshold.check.params['detailId'], 'd-threshold');
+});
 
 test('run-7：41 groups，41 个 must id 全覆盖，compilerVersion 稳定', () => {
   assert.equal(MUST_CLAUSE_COMPILER_VERSION, 'must-clause-v1');

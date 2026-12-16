@@ -1,7 +1,14 @@
 Puzzle Garden (拼图花园)
 Copyright 2026 xingzihai
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+This preview changes the Studio loop, optics, verification tools and
+documentation relative to the public 0.4.0-alpha.2 preview (51cb5bc).
+New original material first offered under the Puzzle Garden Personal Use
+License 1.0 is governed by LICENSE. Commercial use of that material
+requires a separate paid license. See COMMERCIAL.md.
+
+Earlier Apache-2.0 grants are unchanged. See LICENSES/Apache-2.0.txt
+and LICENSES/NOTICE-alpha.2.txt for the historical text and notices.
 
 This product includes software and data developed by third parties.
 See THIRD_PARTY_NOTICES.md for the full list and required notices.

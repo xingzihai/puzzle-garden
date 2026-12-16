@@ -167,3 +167,14 @@ describe('tightenLimits', () => {
     assert.equal(tightenLimits(limits, 10), limits);
   });
 });
+
+it('studio 接受可选步行动线检查，基础模式不默认开启', () => {
+  const studio = parseCliArgs([TASK, '--prompt-variant', 'studio', '--require-route', '--live']);
+  assert.equal(studio.promptVariant, 'studio');
+  assert.equal(studio.requireRoute, true);
+  assert.equal(parseCliArgs([TASK, '--live']).requireRoute, undefined);
+});
+
+it('只允许实体支承时，追加普通路线开关不会放宽检查', () => {
+  assert.equal(parseCliArgs([TASK, '--live', '--require-built-route', '--require-route']).requireRoute, 'built');
+});

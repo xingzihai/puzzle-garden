@@ -10,24 +10,29 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { cpus } from 'node:os';
 
+import { buildLightField } from '@pg/blocks/optics';
 import type { BlockRegistry } from '@pg/blocks/registry';
 import { readArchive } from '@pg/core/archive';
 import { CoreError, XZ_MIN, XZ_MAX, Y_MIN, Y_MAX } from '@pg/core/coord';
+import type { Grid } from '@pg/core/grid';
 import { z } from 'zod';
 
 import { BrowserFailure, BrowserHost, FLAGS } from './browser.ts';
 import type { InitInfo } from './browser.ts';
 import { assetStatus, loadMcAssetPack } from './asset-pack.ts';
 import type { AssetLoad, AssetStatus, McAssetPack } from './asset-pack.ts';
-import { VIEW_NAMES, viewFrame } from './camera.ts';
-import type { BBox, CameraSpec, ViewName, ViewFrame } from './camera.ts';
+import { VIEW_NAMES, ViewFocusSchema, supportsFocus, viewFrame } from './camera.ts';
+import type { BBox, CameraSpec, ViewFocus, ViewName, ViewFrame, InteriorPose } from './camera.ts';
 import { RenderError } from './errors.ts';
+import { inferInterior } from './interior.ts';
 import { countFaces, PROTOCOL_VERSION } from './mesh.ts';
 import type { RenderModelPack } from './model-pack.ts';
 import { decodeModelPack } from './model-pack.ts';
-import { buildScene } from './scene-buffer.ts';
+import { buildScene, packSceneLights } from './scene-buffer.ts';
+import { LIGHTING_MODES, type LightingMode } from './exposure.ts';
+export { lightExposure, type LightingMode } from './exposure.ts';
 
-export type { ViewName } from './camera.ts';
+export type { ViewFocus, ViewName } from './camera.ts';
 
 export interface RendererOptions {
   readonly chromePath?: string;
@@ -42,23 +47,38 @@ export interface RendererOptions {
 }
 
 export interface RenderRequest {
+  /** 有光场的统一曝光。省略本项和 conditions 时保留原有画面。 */
+  readonly lighting?: LightingMode;
+  /** 按 views 的先后顺序逐帧指定，同一机位可在不同时段复用。与 lighting 互斥。 */
+  readonly conditions?: readonly LightingMode[];
+  /** 同时段关灯对照。只切换自发光及传播项，night 关灯与 blackout 完全等效。 */
+  readonly suppressEmission?: true;
   readonly views: readonly ViewName[];
   readonly width: number;
   readonly height: number;
   /** 闭区间整数格窗口；必须包含全部可画格。缺省按当前建筑自动取景。 */
   readonly framingBounds?: BBox;
+  /** 只画半开盒 [min,max) 内的方块，按该盒取景。与 framingBounds 互斥。 */
+  readonly focus?: ViewFocus;
+  /** 按已核实路线的相邻两步设置 interior 机位。位置为整数脚部坐标，非游戏截屏。 */
+  readonly walk?: { readonly at: readonly [number, number, number]; readonly next: readonly [number, number, number] };
 }
 
 export interface RenderedView {
+  readonly lighting?: LightingMode;
+  readonly suppressEmission?: true;
   readonly view: ViewName;
+  /** 仅 interior 提供。geometry 是推测的围合空间，unavailable 只提供正交参考。 */
+  readonly interiorSource?: 'walls' | 'geometry' | 'unavailable' | 'route';
   readonly png: Uint8Array;
   readonly sha256: string;
   readonly camera: CameraSpec;
   readonly pixelsPerCell: number;
-  /** 有 framingBounds 时是该窗口的投影框/面积比，不是实际实体外框。 */
+  /** 指定 framingBounds 或 focus 时为该窗口的投影框/面积比。 */
   readonly bbox: readonly [number, number, number, number];
   readonly frameFill: number;
   readonly framingBounds?: BBox;
+  readonly focus?: ViewFocus;
 }
 
 export interface SceneStats {
@@ -150,16 +170,60 @@ const framingBoundsSchema = z.object({ min: pointSchema, max: pointSchema }).sup
   }
 });
 
-const requestSchema = z.object({
-  views: z
-    .array(viewNameSchema)
-    .min(1)
-    .max(VIEW_NAMES.length)
-    .refine((views) => new Set(views).size === views.length, { message: 'views 不能重复' }),
-  width: z.number().int().min(256).max(4096),
-  height: z.number().int().min(256).max(4096),
-  framingBounds: framingBoundsSchema.optional(),
-});
+const lightingSchema = z.enum(LIGHTING_MODES);
+const requestSchema = z
+  .object({
+    views: z
+      .array(viewNameSchema)
+      .min(1)
+      .max(VIEW_NAMES.length * LIGHTING_MODES.length),
+    lighting: lightingSchema.optional(),
+    suppressEmission: z.literal(true).optional(),
+    conditions: z
+      .array(lightingSchema)
+      .min(1)
+      .max(VIEW_NAMES.length * LIGHTING_MODES.length)
+      .optional(),
+    width: z.number().int().min(256).max(4096),
+    height: z.number().int().min(256).max(4096),
+    framingBounds: framingBoundsSchema.optional(),
+    focus: ViewFocusSchema.optional(),
+    walk: z.strictObject({ at: pointSchema, next: pointSchema }).optional(),
+  })
+  .superRefine((request, ctx) => {
+    const hasLighting = request.conditions !== undefined || request.lighting !== undefined;
+    if (request.suppressEmission && !hasLighting)
+      ctx.addIssue({ code: 'custom', path: ['suppressEmission'], message: '关灯对照必须指定 lighting 或 conditions' });
+    if (
+      request.conditions !== undefined &&
+      (request.lighting !== undefined || request.conditions.length !== request.views.length)
+    )
+      ctx.addIssue({ code: 'custom', path: ['conditions'], message: '逐帧光照必须与视角一一对应且与 lighting 互斥' });
+    if (hasLighting && request.width * request.height * request.views.length > 64 * 1024 * 1024)
+      ctx.addIssue({ code: 'custom', path: ['views'], message: '单批光照预览最多输出 64 Mi 像素' });
+    const pairs = request.views.map((view, i) => view + '/' + (request.conditions?.[i] ?? request.lighting ?? ''));
+    if (new Set(pairs).size !== pairs.length)
+      ctx.addIssue({ code: 'custom', path: ['views'], message: 'views 不能重复相同机位与光照的组合' });
+    if (request.walk) {
+      const { at, next } = request.walk;
+      if (
+        !request.views.includes('interior') ||
+        request.focus ||
+        request.framingBounds ||
+        Math.abs(at[0] - next[0]) + Math.abs(at[2] - next[2]) !== 1 ||
+        at[1] < 1 ||
+        next[1] < 1 ||
+        next[1] - at[1] > 1 ||
+        at[1] - next[1] > 3
+      )
+        ctx.addIssue({ code: 'custom', path: ['walk'], message: '路线机位需要相邻两步和不裁剪的 interior 视角' });
+    }
+    if (request.focus === undefined) return;
+    if (request.framingBounds !== undefined)
+      ctx.addIssue({ code: 'custom', path: ['focus'], message: 'focus 与 framingBounds 不能同时使用' });
+    if (!supportsFocus(request.views))
+      ctx.addIssue({ code: 'custom', path: ['focus'], message: 'focus 不支持 interior 或 cutaway' });
+  });
 
 function zodMessage(issues: readonly { path: PropertyKey[]; message: string }[]): string {
   return issues.map((i) => `${i.path.join('.') || '(根)'}：${i.message}`).join('；');
@@ -262,7 +326,7 @@ export function createRenderer(registry: BlockRegistry, options: RendererOptions
     const started = Date.now();
     const deadline = started + renderTimeoutMs;
 
-    let grid;
+    let grid: Grid;
     try {
       grid = readArchive(registry.table, archive).grid;
     } catch (error) {
@@ -274,15 +338,45 @@ export function createRenderer(registry: BlockRegistry, options: RendererOptions
 
     const assets = ensureAssets();
     const pack = packOf(assets);
-    const built = buildScene(grid, registry, maxCells, pack?.catalog);
+    const { focus } = request;
+    const built = buildScene(grid, registry, maxCells, pack?.catalog, (request.framingBounds?.min[1] ?? 0) <= 0, focus);
     if (built.kind === 'empty') return { kind: 'empty', belowGround: built.belowGround };
     if (built.kind === 'too-large')
       return { kind: 'too-large', what: built.what, value: built.value, limit: built.limit };
 
-    const faces = countFaces(built.buffer, pack === undefined ? undefined : decodedPack);
+    const autoInterior =
+      !request.walk &&
+      request.views.includes('interior') &&
+      built.room === undefined &&
+      request.framingBounds === undefined;
+    let pose: InteriorPose | undefined;
+    if (request.walk) {
+      const {
+        at: [x, y, z],
+        next,
+      } = request.walk;
+      const floor = grid.get(x, y - 1, z)?.state;
+      if (!floor || !grid.get(next[0], next[1] - 1, next[2]))
+        throw new RenderError('invalid-request', '路线机位缺少实际支承，请先复测动线');
+      const lower = floor.name.endsWith('_slab') && (floor.props['type'] ?? 'bottom') === 'bottom';
+      pose = { floor: [x, y - 1 - (lower ? 0.5 : 0), z], facing: [next[0] - x, next[2] - z] };
+    }
+    const faces = countFaces(
+      built.buffer,
+      pack === undefined ? undefined : decodedPack,
+      autoInterior
+        ? (scene, at) => {
+            pose = inferInterior(scene, at);
+          }
+        : undefined,
+    );
     if (faces > maxFaces) return { kind: 'too-large', what: 'faces', value: faces, limit: maxFaces };
 
-    const bounds = request.framingBounds ?? built.bbox;
+    // viewFrame 使用闭区间。固定裁剪盒的尺度，连续两版可直接对照，即使边缘格被删除。
+    const bounds: BBox =
+      focus === undefined
+        ? (request.framingBounds ?? built.bbox)
+        : { min: focus.min, max: [focus.max[0] - 1, focus.max[1] - 1, focus.max[2] - 1] };
     for (const axis of [0, 1, 2] as const) {
       if (built.bbox.min[axis] < bounds.min[axis] || built.bbox.max[axis] > bounds.max[axis])
         throw new RenderError(
@@ -290,16 +384,49 @@ export function createRenderer(registry: BlockRegistry, options: RendererOptions
           `framingBounds ${JSON.stringify(bounds)} 未包含全部可画格的包围盒 ${JSON.stringify(built.bbox)}（轴 ${String(axis)}），拒绝裁剪`,
         );
     }
-    const frames: ViewFrame[] = request.views.map((view) => viewFrame(view, bounds, request.width, request.height));
+    const interiorSource = request.walk ? 'route' : built.room ? 'walls' : pose ? 'geometry' : 'unavailable';
+    const frames: ViewFrame[] = request.views.map((view) => {
+      // 未定位时保留显式固定机位。自动取景改给全景，避免把船底、地基的空镜当成室内。
+      if (view === 'interior' && autoInterior && !pose)
+        return viewFrame('iso-se', bounds, request.width, request.height);
+      return viewFrame(
+        view,
+        bounds,
+        request.width,
+        request.height,
+        request.walk && view === 'interior' ? undefined : built.room,
+        (x, y, z) => grid.get(x, y, z) !== undefined,
+        pose,
+      );
+    });
+    let lights: Uint8Array | undefined;
+    if (request.conditions !== undefined || request.lighting !== undefined) {
+      // 裁剪只改变可见物。关灯对照和近景仍从未裁剪的同一原稿取光。
+      const field = buildLightField(grid, registry);
+      if (field.status !== 'ok') return { kind: 'unsupported', reason: '无法建立光场，' + field.status };
+      lights = packSceneLights(built.buffer, field);
+      if (!lights) return { kind: 'unsupported', reason: '地面光照纹理超出上限' };
+    }
+    const conditions = request.views.map((_, index) => {
+      const lighting = request.conditions?.[index] ?? request.lighting;
+      return lighting === undefined
+        ? {}
+        : { lighting, ...(request.suppressEmission ? { suppressEmission: true as const } : {}) };
+    });
     host.setModelPack(pack?.bytes);
     let views: Awaited<ReturnType<BrowserHost['renderViews']>>;
     try {
       views = await host.renderViews(
         built.buffer,
-        frames.map((frame, index) => ({ view: request.views[index] ?? 'south', camera: frame.camera })),
+        frames.map((frame, index) => ({
+          view: request.views[index] ?? 'south',
+          camera: frame.camera,
+          ...conditions[index],
+        })),
         request.width,
         request.height,
         deadline,
+        lights,
       );
     } catch (error) {
       return failureResult(
@@ -321,7 +448,9 @@ export function createRenderer(registry: BlockRegistry, options: RendererOptions
       images = frames.map((frame, index) => {
         const png = decodePng(views.dataUrls[index] ?? '');
         return {
+          ...conditions[index],
           view: request.views[index] ?? 'south',
+          ...(request.views[index] === 'interior' ? { interiorSource } : {}),
           png,
           sha256: createHash('sha256').update(Buffer.from(png)).digest('hex'),
           camera: frame.camera,
@@ -329,6 +458,7 @@ export function createRenderer(registry: BlockRegistry, options: RendererOptions
           bbox: frame.bbox,
           frameFill: frame.frameFill,
           ...(request.framingBounds === undefined ? {} : { framingBounds: request.framingBounds }),
+          ...(focus === undefined ? {} : { focus }),
         };
       });
     } catch (error) {

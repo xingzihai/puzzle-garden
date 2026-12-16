@@ -68,6 +68,11 @@ export function bwrapArgs(layout: SandboxLayout): string[] {
     '--ro-bind',
     layout.nodePath,
     '/opt/pg/node',
+    // CI 和临时解压目录可能位于 /tmp 下。先建立私有临时盘，防止遮住后续的只读项目挂载。
+    '--size',
+    String(TMPFS_BYTES),
+    '--tmpfs',
+    '/tmp',
     '--ro-bind',
     join(layout.repoRoot, 'packages'),
     join(layout.repoRoot, 'packages'),
@@ -84,10 +89,6 @@ export function bwrapArgs(layout: SandboxLayout): string[] {
     '/proc',
     '--dev',
     '/dev',
-    '--size',
-    String(TMPFS_BYTES),
-    '--tmpfs',
-    '/tmp',
     '--chdir',
     '/',
   ];

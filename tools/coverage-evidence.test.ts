@@ -162,6 +162,171 @@ function partitionStatus(grid: ReturnType<typeof buildRun7PerfectGrid>, spec = S
   return status;
 }
 
+test('门外齐平仅由真实门槛全宽与室内外相邻地坪证明，远处同高铺地不能替代', () => {
+  const id = 'check:flush:op-entry-north';
+  const grid = buildRun7PerfectGrid(SPEC_FROM_INTENT);
+  const check = () =>
+    coverageById(
+      evaluateCoverage(SPEC_FROM_INTENT, extractAsBuiltObjects(grid, RUN7_REGISTRY), grid, RUN7_REGISTRY),
+    ).get(id);
+  addCells(grid, [
+    [3, 0, 1, 'air'],
+    [4, 0, 1, 'air'],
+    [9, 0, 1, 'grass_block'],
+    [10, 0, 1, 'grass_block'],
+  ]);
+  assert.equal(check()?.status, 'unverified');
+  const graph = extractAsBuiltObjects(grid, RUN7_REGISTRY);
+  assert.equal(coverageById(evaluateCoverage(SPEC_FROM_INTENT, graph)).get(id)?.status, 'unverified');
+  addCells(grid, [[3, 0, 1, 'grass_block']]);
+  assert.notEqual(check()?.status, 'pass');
+  addCells(grid, [[4, 0, 1, 'oak_slab']]);
+  assert.equal(check()?.status, 'fail');
+  addCells(grid, [
+    [4, 0, 1, 'grass_block'],
+    [3, 0, 0, 'grass_block'],
+    [2, 0, 1, 'grass_block'],
+  ]);
+  assert.equal(check()?.status, 'pass');
+  addCells(grid, [[4, 0, 3, 'air']]);
+  assert.notEqual(check()?.status, 'pass');
+});
+
+test('玻璃封门、偏移门洞和门内栅栏均不能证明入口位置与净空', () => {
+  const grid = buildRun7PerfectGrid(SPEC_FROM_INTENT);
+  const check = (kind: string) =>
+    coverageById(
+      evaluateCoverage(SPEC_FROM_INTENT, extractAsBuiltObjects(grid, RUN7_REGISTRY), grid, RUN7_REGISTRY),
+    ).get(`check:${kind}:op-entry-north`);
+  addCells(grid, [
+    [3, 1, 3, 'oak_fence'],
+    [4, 1, 3, 'oak_fence'],
+  ]);
+  assert.equal(check('door-clear')?.status, 'fail');
+  addCells(grid, [
+    [3, 1, 3, 'air'],
+    [4, 1, 3, 'air'],
+    [3, 2, 3, 'glass'],
+  ]);
+  assert.equal(check('door-clear')?.status, 'fail');
+  addCells(grid, [
+    [3, 2, 3, 'air'],
+    [3, 3, 3, 'stone_bricks'],
+  ]);
+  assert.equal(check('door-clear')?.status, 'pass');
+  for (const y of [1, 2])
+    addCells(grid, [
+      [3, y, 2, 'glass'],
+      [4, y, 2, 'glass'],
+    ]);
+  assert.equal(check('door-position')?.status, 'fail');
+  assert.notEqual(check('flush')?.status, 'pass');
+  assert.notEqual(check('door-clear')?.status, 'pass');
+  for (const y of [1, 2])
+    addCells(grid, [
+      [3, y, 2, 'dark_oak_planks'],
+      [4, y, 2, 'air'],
+      [5, y, 2, 'air'],
+    ]);
+  assert.equal(check('door-position')?.status, 'fail');
+});
+
+test('整面错材只报告四处真实写入，不更改原始结论，不为无存档的图猜测坐标', () => {
+  const grid = buildRun7PerfectGrid(SPEC_FROM_INTENT);
+  const stone = parseState(RUN7_REGISTRY.table, 'stone_bricks');
+  for (let x = 5; x <= 10; x += 1) {
+    const id = grid.defineCall('box', 100 + x, {});
+    for (let y = 1; y <= 4; y += 1) grid.set(x, y, 2, stone, 0, id);
+  }
+  const graph = extractAsBuiltObjects(grid, RUN7_REGISTRY);
+  const result = evaluateCoverage(SPEC_FROM_INTENT, graph, grid, RUN7_REGISTRY);
+  const without = evaluateCoverage(SPEC_FROM_INTENT, graph);
+  const check = coverageById(result).get('check:material:wall');
+  assert.equal(check?.status, 'fail');
+  assert.deepEqual(check, coverageById(without).get('check:material:wall'));
+  assert.equal(without.materialWarnings, undefined);
+  assert.equal(result.materialWarnings?.length, 4);
+  for (const line of result.materialWarnings) {
+    assert.match(line, /北墙 .*\[[5-9], 1, 2\] 期望 dark_oak_planks，实测 stone_bricks（调用 #\d+ 第 10[5-9] 行）/u);
+  }
+});
+
+test('外凸装饰与墙端相连时，整墙错材定位来自实测墙体样本，循环写入同一行只报一次', () => {
+  const grid = buildRun7PerfectGrid(SPEC_FROM_INTENT);
+  const log = parseState(RUN7_REGISTRY.table, 'dark_oak_log');
+  for (const x of [1, 12]) {
+    for (const z of [2, 9]) {
+      const call = grid.defineCall('box', 145, {});
+      for (let y = 1; y <= 4; y += 1) grid.set(x, y, z, log, 0, call);
+    }
+  }
+  const graph = extractAsBuiltObjects(grid, RUN7_REGISTRY);
+  const result = evaluateCoverage(SPEC_FROM_INTENT, graph, grid, RUN7_REGISTRY);
+  assert.equal(coverageById(result).get('check:material:wall')?.status, 'fail');
+  assert.equal(result.materialWarnings?.length, 1);
+  assert.match(
+    result.materialWarnings[0] ?? '',
+    /外墙统计包含 \[1, 1, 2\]，期望 dark_oak_planks，实测 dark_oak_log.*第 145 行/u,
+  );
+});
+
+test('多材质外墙按设计墙段核对，不能用其余三侧的正确木板掩盖北侧石砖错配', () => {
+  const spec = BuildSpec.parse({
+    ...SPEC_FROM_INTENT,
+    elements: SPEC_FROM_INTENT.elements.map((element) =>
+      element.kind === 'wall' && element.bounds.max[2] === 3 ? { ...element, material: 'm-stone' } : element,
+    ),
+  });
+  const grid = buildRun7PerfectGrid(SPEC_FROM_INTENT);
+  const checks = () =>
+    coverageById(evaluateCoverage(spec, extractAsBuiltObjects(grid, RUN7_REGISTRY), grid, RUN7_REGISTRY));
+  for (const kind of ['wall', 'structure']) assert.equal(checks().get('check:material:' + kind)?.status, 'fail');
+  const first = evaluateCoverage(spec, extractAsBuiltObjects(grid, RUN7_REGISTRY), grid, RUN7_REGISTRY);
+  assert.match(first.materialWarnings?.[0] ?? '', /北墙 .*期望 stone_bricks，实测 dark_oak_planks/u);
+  for (let y = 1; y <= 4; y += 1) {
+    for (let x = 2; x <= 11; x += 1) {
+      if (grid.get(x, y, 2) !== undefined) addCells(grid, [[x, y, 2, 'stone_bricks']]);
+    }
+  }
+  for (const kind of ['wall', 'structure']) assert.equal(checks().get('check:material:' + kind)?.status, 'pass');
+  const framed = BuildSpec.parse({
+    ...spec,
+    openings: spec.openings.map((opening) =>
+      opening.id === 'op-entry-north' ? { ...opening, frameMaterial: 'm-dark-wood' } : opening,
+    ),
+  });
+  const frameStatus = () =>
+    coverageById(evaluateCoverage(framed, extractAsBuiltObjects(grid, RUN7_REGISTRY), grid, RUN7_REGISTRY)).get(
+      'check:material:wall',
+    )?.status;
+  addCells(grid, [
+    [3, 3, 2, 'dark_oak_planks'],
+    [4, 3, 2, 'dark_oak_planks'],
+    [5, 3, 2, 'dark_oak_planks'],
+  ]);
+  assert.equal(checks().get('check:material:wall')?.status, 'fail');
+  assert.equal(frameStatus(), 'pass');
+  const measured = evaluateCoverage(framed, extractAsBuiltObjects(grid, RUN7_REGISTRY), grid, RUN7_REGISTRY);
+  assert.equal(measured.materialWarnings, undefined);
+  addCells(grid, [
+    [6, 3, 2, 'dark_oak_planks'],
+    [7, 3, 2, 'dark_oak_planks'],
+    [8, 3, 2, 'dark_oak_planks'],
+  ]);
+  assert.equal(frameStatus(), 'fail');
+});
+
+test('单排顶梁保留待核实证据，梁下再加屏障仍然失败', () => {
+  const grid = buildRun7PerfectGrid(SPEC_FROM_INTENT);
+  for (let x = 3; x <= 10; x += 1) addCells(grid, [[x, 4, 4, 'dark_oak_log[axis=x]']]);
+  assert.equal(partitionStatus(grid), 'unverified');
+  addCells(grid, [
+    [4, 1, 4, 'glass'],
+    [4, 2, 4, 'glass'],
+  ]);
+  assert.equal(partitionStatus(grid), 'fail');
+});
+
 test('P0：2-cell 膝墙、分体 / 对角玻璃、chest / fence、桌上玻璃都不得 pass', () => {
   assert.notEqual(
     partitionStatus(

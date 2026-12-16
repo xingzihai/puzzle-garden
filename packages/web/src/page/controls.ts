@@ -2,13 +2,13 @@
  * 浏览器端：相机视角与尺寸适配（MASSING-SPEC §3）。
  *
  * 负责：整体 / 俯视 / 侧视三个预设位姿、把位姿应用到透视相机与 orbit 控制器、随容器尺寸更新相机与渲染器。
- * 不负责：OrbitControls 的创建与事件（page/main.ts）、几何与可见性（page/scene.ts）、DOM。
+ * 不负责：OrbitControls 的创建与事件（page/mesh-viewer.ts）、模型几何（page/mesh-scene.ts）、DOM。
  *
  * 本模块不碰 DOM，也不依赖 WebGL，因此在 Node 里可对纯函数与相机状态做单元测试。
  */
 import * as THREE from 'three';
 
-import type { Bounds } from '@pg/design/schema';
+import type { Bounds } from '@pg/modeling/schema';
 
 /** 相机位姿：位置、注视点与 up 向量。 */
 export interface ViewPose {
@@ -28,7 +28,7 @@ export interface ResizableRenderer {
   setSize(width: number, height: number): void;
 }
 
-/** 查看器统一使用的垂直视场角（度）。主入口建相机与取景都用它，避免两处口径不一致。 */
+/** 渲染页统一使用的垂直视场角（度）。主入口建相机与取景都用它，避免两处口径不一致。 */
 export const VIEW_FOV_DEG = 50;
 /** 取景留白系数：在“刚好装下”的距离上再退一点，避免边缘紧贴画布。 */
 const FRAMING_MARGIN = 1.06;

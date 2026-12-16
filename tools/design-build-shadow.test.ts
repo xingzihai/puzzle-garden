@@ -168,7 +168,7 @@ describe('构建循环影子接线：H1–H4 good run', () => {
 });
 
 describe('构建循环影子接线：run-9 v2', () => {
-  it('blocking=true、4 个 hard fail、北门单一 evaluateOpenings item、0/21/20', () => {
+  it('blocking=true、4 个 hard fail、北门单一 evaluateOpenings item，离地窗洞不算入口', () => {
     withTempDir((root) => {
       const { runDir, specPath } = seedRun9Run(root);
       const result = computeShadowForRun({ specPath, runDir });
@@ -191,10 +191,10 @@ describe('构建循环影子接线：run-9 v2', () => {
       assert.equal(door.actualId, 'evaluateOpenings:op-entry-north');
       assert.equal(door.status, 'fail');
 
-      // 父 must 状态现在来自 clause group 聚合；run-9 的覆盖 / 家具缺失也计入 not-met。
+      assert.equal(evidence.musts.find((must) => must.mustId === 'req-entrance-from-north')?.status, 'not-met');
       assert.equal(evidence.summary.met, 7);
-      assert.equal(evidence.summary.notMet, 21);
-      assert.equal(evidence.summary.unverified, 13);
+      assert.equal(evidence.summary.notMet, 22);
+      assert.equal(evidence.summary.unverified, 12);
       assert.equal(evidence.summary.acceptEligible, false);
 
       const diffPath = result.diffPath;

@@ -135,7 +135,8 @@ export interface SiteObject extends AsBuiltObjectBase {
   };
 }
 
-export type FurnitureSubtype = 'bed' | 'storage' | 'shelf' | 'table' | 'bench' | 'counter' | 'seat' | 'light' | 'other';
+export type FurnitureSubtype =
+  'bed' | 'storage' | 'shelf' | 'table' | 'bench' | 'counter' | 'seat' | 'light' | 'rug' | 'other';
 
 export interface FurnitureObject extends AsBuiltObjectBase {
   readonly kind: 'furniture';
@@ -155,6 +156,8 @@ export interface UnknownObject extends AsBuiltObjectBase {
   readonly kind: 'unknown';
   readonly unknown: {
     readonly reason: 'no-rule-match' | 'ambiguous-geometry' | 'isolated-fill';
+    /** 确认两端接墙且下方净空的单排高位实物，仍不据此断言结构用途。 */
+    readonly overheadSpan?: true;
   };
 }
 

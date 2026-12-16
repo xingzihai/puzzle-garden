@@ -38,7 +38,7 @@ describe('fnv1a', () => {
 });
 
 describe('hashGrid', () => {
-  // 金标来源：docs/CORE-SPEC.md §5.3。
+  // 金标来源：docs/GEOMETRY-RENDERING.md §1.2。
   const GOLDEN: readonly (readonly [readonly Put[], string])[] = [
     [[], '92ca2f0ecb72770f0c66c0248c03471f'],
     [[[0, 0, 0, 'stone']], '93a130dc8ef15ae87e873b4ec8fad2f1'],

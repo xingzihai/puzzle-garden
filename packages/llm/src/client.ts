@@ -22,8 +22,8 @@ import { ChatRequest, serializeRequest } from './schema.ts';
 import type { ChatResponse, Delta, LlmFailure, Message, PartialResponse, Usage } from './schema.ts';
 import { createSseAssembler } from './sse.ts';
 
-/** 拼装规则或重试表改动时加 1（MODEL-SPEC §7.5 的 `versions.llmClient`）。 */
-export const LLM_CLIENT_VERSION = 3;
+/** 拼装 / tool_call 校验规则或重试表改动时加 1（MODEL-SPEC §7.5 的 `versions.llmClient`）。 */
+export const LLM_CLIENT_VERSION = 6;
 /** 最多尝试次数（`v02:v0.2beta/agent/llm.ts:194`）。 */
 export const MAX_ATTEMPTS = 4;
 /** 连续这么久没收到任何字节（keep-alive 注释算活动）判连接已死（§5.1）。 */
@@ -45,6 +45,10 @@ export interface RetryInfo {
   readonly attempt: number;
   readonly failure: LlmFailure;
   readonly delayMs: number;
+  /** 本次失败尝试将按哪种方式结算（可选以兼容旧调用方；新 client 总是提供）。 */
+  readonly charge?: Charge;
+  /** charge='usage' 时的实际 usage；旧调用方可能缺省。 */
+  readonly usage?: Usage | null;
 }
 
 export interface CompleteOptions {
@@ -97,7 +101,7 @@ function messageOrderError(message: string): LlmError {
 
 /**
  * §3.1 消息序：带 tool_calls 的 assistant 之后必须紧跟且只跟与各 id 一一对应的 tool 消息。
- * v0.2 同轮 user 插在 tool 结果之间导致 400、伪装成网络故障（`v02:docs/LESSONS.md` §8.2、§8.12）。
+ * v0.2 同轮 user 插在 tool 结果之间导致 400、伪装成网络故障。
  */
 function assertMessageOrder(messages: readonly Message[]): void {
   let pending = new Set<string>();
@@ -358,7 +362,7 @@ export function createClient(deps: ClientDeps): ChatClient {
       }
       const table = failure.code === 'http_429' ? BACKOFF_429_MS : BACKOFF_MS;
       const delayMs = table[attempt - 1] ?? table[2];
-      if (opts.beforeRetry({ attempt: attempt + 1, failure, delayMs }) === 'stop') {
+      if (opts.beforeRetry({ attempt: attempt + 1, failure, delayMs, charge, usage }) === 'stop') {
         record('stopped-by-guard', { failure, charge, usage });
         return { kind: 'failed', failure };
       }

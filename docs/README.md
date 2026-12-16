@@ -1,68 +1,39 @@
-# 文档索引
+# 文档
 
-> 规则：同一事实只保留一个「当前源」；历史文档归档到 `docs/archive/`，不再从当前主线引用。
+本目录收录当前工程和使用文档。
 
-## 先读
+[个人使用与商业授权](../COMMERCIAL.md) · [建筑光环境报告](STUDIO-LIGHT.md) · [Studio 实测与开放条件](STUDIO-BEACON.md)
 
-| 顺序 | 文档                              | 用途                                                        |
-| ---- | --------------------------------- | ----------------------------------------------------------- |
-| 1    | `docs/ARCHITECTURE.md`            | 分层、包职责、关键流程、质量门禁                            |
-| 2    | `docs/INTERACTION-USAGE.md`       | CLI / 网页 / 构建交接怎么用                                 |
-| 3    | `docs/DESIGN-INTENT-SPEC.md`      | 设计数据契约：DesignIntent + 宿主展开                       |
-| 4    | `docs/DESIGN-REPORT-SPEC.md`      | 设计报告规范                                                |
-| 5    | `docs/DESIGN-RULES.md`            | 硬限制与创作自由的边界：只限制安全 / 不可逆 / 技术完整性    |
-| 6    | `docs/BUILD-SELF-VERIFICATION.md` | 构建自证：施工骨架 + 通用对象对比（原型，未接 submit 硬门） |
-| 7    | `docs/OPTIMIZATION-ROADMAP.md`    | 下一阶段路线与阶段验收（提案，未批准实现）                  |
-| 8    | `AGENTS.md`                       | 给 AI 编码代理的项目规则                                    |
+## 建议阅读路径
 
-## 模型能力
+| 你的目标                 | 从这里开始                                                                          |
+| ------------------------ | ----------------------------------------------------------------------------------- |
+| 第一次跑起来             | 根目录 [`README.md`](../README.md) → [`WORKFLOWS.md`](WORKFLOWS.md)                 |
+| 理解系统设计             | [`ARCHITECTURE.md`](ARCHITECTURE.md)                                                |
+| 规划建筑玩家能力与评测   | [`BUILDING-PLATFORM.md`](BUILDING-PLATFORM.md)                                      |
+| 接设计层 / 构建层        | [`DESIGN-PIPELINE.md`](DESIGN-PIPELINE.md) → [`AGENT-RUNTIME.md`](AGENT-RUNTIME.md) |
+| 改几何 / 建模 / 渲染     | [`GEOMETRY-RENDERING.md`](GEOMETRY-RENDERING.md)                                    |
+| 查数据格式               | [`DATA-FORMATS.md`](DATA-FORMATS.md)                                                |
+| 参与开发 / 跑门禁        | [`DEVELOPMENT.md`](DEVELOPMENT.md)                                                  |
+| 查脚本、环境变量、包入口 | [`REFERENCE.md`](REFERENCE.md)                                                      |
 
-| 文档                    | 状态           | 说明                                                                                        |
-| ----------------------- | -------------- | ------------------------------------------------------------------------------------------- |
-| `MODEL-CAPABILITIES.md` | **当前事实源** | `deepseek-flash` 官方能力复核：1M 上下文 / 384K 输出 / thinking / 工具 / 缓存 / 价格 / 限制 |
+## 文档清单
 
-## 交互层
+| 文件                                             | 说明                                                                                                                                   |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md)             | 分层与依赖规则、14 个包的职责、三条主数据流、核心不变量、入口地图。                                                                    |
+| [`BUILDING-PLATFORM.md`](BUILDING-PLATFORM.md)   | 建筑玩家需求、Agent 能力规划、首批对照题和模型原稿核对口径。                                                                           |
+| [`WORKFLOWS.md`](WORKFLOWS.md)                   | 从安装到设计会话、构建、建模、渲染、一致性检查的可执行流程与退出码。                                                                   |
+| [`DATA-FORMATS.md`](DATA-FORMATS.md)             | RequirementGraph、DesignIntent、DesignScheme、BuildSpec / forbiddenRules、会话与内部 WebSummary、PGAR、ModelDocument、run 记录与版本。 |
+| [`DEVELOPMENT.md`](DEVELOPMENT.md)               | Node / bwrap / Chrome 环境，并行质量门禁与缓存，新脚本，测试策略，编码约定，新增包 / 纯文件，Graphify 工作流。                         |
+| [`AGENT-RUNTIME.md`](AGENT-RUNTIME.md)           | 单一 runner 的循环、工具连招与缓存、提示变体、质量事实、护栏与图片预算、LLM / SSE、沙箱、预算与停止原因。                              |
+| [`DESIGN-PIPELINE.md`](DESIGN-PIPELINE.md)       | 交互层状态机、澄清、设计意图、质量卡与自检、方案、报告、预览、BuildBrief / BuildSeed、评审、禁项与证据。                               |
+| [`GEOMETRY-RENDERING.md`](GEOMETRY-RENDERING.md) | 体素核心、World 构件 API、建模与体素化、测量与质量事实、一致性检查、渲染与模型无头渲染。                                               |
+| [`REFERENCE.md`](REFERENCE.md)                   | npm scripts、环境变量、包导出、目录、资产、题库与许可证速查。                                                                          |
 
-| 文档                                  | 状态         | 说明                                              |
-| ------------------------------------- | ------------ | ------------------------------------------------- |
-| `BUILD-SELF-VERIFICATION.md`          | 原型未接硬门 | 矩阵 + 对象图 + 通用 diff；run-9 只是冻结 fixture |
-| `DESIGN-INTENT-SPEC.md`               | 当前设计契约 | 模型只写 intent，宿主展开为 DesignScheme          |
-| `DESIGN-REPORT-SPEC.md`               | 当前规范     | 设计报告章节、深度、验收                          |
-| `INTERACTION-USAGE.md`                | 当前使用说明 | CLI / 网页 / 构建交接命令                         |
-| `INTERACTION-WEB-DEMO-SPEC.md`        | 当前网页规格 | SSE、工作台、构建进度、下载                       |
-| `examples/tea-house-design-report.md` | 示例         | 设计报告目标深度；不是已确认方案                  |
-| `examples/design-agent-mock.json`     | 测试 fixture | 离线 mock 剧本                                    |
+## 写作约定
 
-## Minecraft 官方资源 / 渲染
-
-| 文档                       | 说明                                                                     |
-| -------------------------- | ------------------------------------------------------------------------ |
-| `MC-ASSETS.md`             | 官方资源导入、来源、哈希、本地目录、合规边界                             |
-| `MC-BLOCK-CAPABILITIES.md` | 方块状态、连接 / 支撑 / 用法目录；由 `tools/build-block-catalog.ts` 生成 |
-| `mc-visual/`               | fallback 渲染对照截图（官方纹理渲染图只留本机，不入库）                  |
-
-## 归档（历史，不作为当前事实源）
-
-| 文档                                   | 说明                              |
-| -------------------------------------- | --------------------------------- |
-| `archive/INTERACTION-AGENT-PLAN.md`    | 2026-10-19 交互层方向规划（历史） |
-| `archive/INTERACTION-AGENT-ARCHIVE.md` | 2026-10-19 阶段开发存档（历史）   |
-| `archive/README.md`                    | 归档原因、替代文档与使用说明      |
-
-## 主链路一句话
-
-```text
-用户需求
-  → RequirementGraph
-  → DesignIntent（模型，小契约）
-  → 宿主 normalize / repair / expand
-  → DesignScheme + DesignReport + BuildBrief + SVG preview
-  → 用户确认
-  → 构建（designAuthority=fixed）
-  → 构建自证（12 个离线 conformance case；对象图 + 通用 diff）
-  → ReviewReport（构建后评审）
-  → accept / targeted-revision / redesign
-```
-
-`npm run check` 是离线门禁（格式 / 类型 / ESLint / 依赖 / 资产 / 测试配对 / 单测覆盖率 / 工具测试），
-`npm run check:conformance` 跑 4 类房子 × 3 种样本的 12 个 case。两条都不联网、不调用模型。
+- 正文用中文；代码标识、字段名、命令、路径保持英文原文。
+- “必须 / 不得 / 只能”表示由代码或测试强制的约束，不是建议。
+- 数字与上限以当前代码和 schema 为准；文档与代码冲突时先改代码或补测试，再改文档。
+- 不把生成产物当手写文档：`generated/` 下的文件由脚本生成，修改后会被覆盖。

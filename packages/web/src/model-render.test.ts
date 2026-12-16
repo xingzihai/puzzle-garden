@@ -19,7 +19,7 @@ import {
   renderModelContact,
   renderModelViews,
 } from './model-render.ts';
-import type { RunningServer, StartServerOptions } from './server.ts';
+import type { RunningServer, StartServerOptions } from './model-render-server.ts';
 
 /** 与调用顺序无关；`$` 返回的画布截图按选择器给不同字节，便于断言 two views 不同。 */
 class FakeElement {
@@ -159,7 +159,7 @@ test('renderModelViews 依次截取 overall / top / side，注入模型并关闭
   assert.ok(firstStart !== undefined);
   assert.equal(firstStart.port, 0);
   assert.deepEqual(
-    firstStart.model?.parts.map((part) => part.id),
+    firstStart.model.parts.map((part) => part.id),
     ['part-box'],
   );
   const firstLaunch = state.launched[0];

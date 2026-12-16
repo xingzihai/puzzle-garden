@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import type { ChatClient } from '@pg/llm/client';
-import type { ChatResponse, Usage } from '@pg/llm/schema';
+import type { ChatRequest, ChatResponse, Usage } from '@pg/llm/schema';
 
 import { exampleRequirements } from './example-requirements.ts';
 import { exampleScheme } from './example.ts';
@@ -93,6 +93,22 @@ test('extractWithProgress：start / done，失败时发 error', async () => {
     /offline/,
   );
   assert.ok(failed.some((event) => event.kind === 'stage' && event.status === 'error'));
+});
+
+test('extractWithProgress：需求抽取默认关闭 thinking，显式 options 覆盖仍生效', async () => {
+  const requests: ChatRequest[] = [];
+  const client: ChatClient = {
+    complete(request) {
+      requests.push(request);
+      const name = request.tools[0]?.function.name ?? 'submit_requirements';
+      return Promise.resolve({ kind: 'ok', response: toolResponse(name, exampleRequirements()) });
+    },
+  };
+  await extractWithProgress(client, { userText: '默认关闭思考。' }, undefined);
+  assert.deepEqual(requests[0]?.thinking, { type: 'disabled' });
+
+  await extractWithProgress(client, { userText: '显式开启思考。' }, undefined, { thinking: 'max' });
+  assert.deepEqual(requests[1]?.thinking, { type: 'enabled' });
 });
 
 test('extractWithProgress：宿主归一化 warning 进入 requirements done detail', async () => {

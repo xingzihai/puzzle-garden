@@ -162,6 +162,15 @@ export function thinkingDiagnostic(request: ChatRequest): string {
   return 'thinking:unspecified';
 }
 
+/** 统计模型实际输出的参数长度；被 sse 替换成 `{}` 的截断参数以 rawArguments 原文长度为准。 */
+function argumentCharsOf(response: ChatResponse): number {
+  const rawByIndex = new Map(response.rawArguments.map((item) => [item.index, item.text]));
+  return (response.message.tool_calls ?? []).reduce(
+    (total, call, index) => total + (rawByIndex.get(index) ?? call.function.arguments).length,
+    0,
+  );
+}
+
 /**
  * 失败诊断：保留 finishReason / usage / rawArguments / content / reasoning_content。
  * 只挂在 GenerationError 上，不写入方案或会话 artifacts。
@@ -190,10 +199,7 @@ export function responseDiagnostics(
     usage: response.usage,
     outputMode,
     thinking: thinkingDiagnostic(request),
-    argumentChars: (response.message.tool_calls ?? []).reduce(
-      (total, call) => total + call.function.arguments.length,
-      0,
-    ),
+    argumentChars: argumentCharsOf(response),
     argumentTruncated: response.finishReason === 'length',
     contentChars: content.length,
     contentTruncated: response.finishReason === 'length',
@@ -224,7 +230,7 @@ function requestBase(
       { role: 'system', content: system },
       { role: 'user', content: user },
     ],
-    // interaction 默认开启 provider 当前允许的最高思考档；DeepSeek 只有 enabled/disabled。
+    // 通用请求默认开启 provider 当前允许的最高思考档；需求抽取在 extractRequirements 层默认 disabled。
     thinking: { type: options.thinking === 'disabled' ? 'disabled' : 'enabled' },
     max_tokens: maxTokens,
     stream: true,
@@ -245,11 +251,21 @@ export function requestForContentJson(system: string, user: string, options: Gen
   });
 }
 
+/** finish_reason=length 时补充 reasoning 用量，区分“思考耗尽输出预算”与普通正文过长。 */
+function lengthTruncationDetail(response: ChatResponse): string {
+  const reasoningTokens = response.usage.completion_tokens_details?.reasoning_tokens;
+  if (reasoningTokens === undefined || reasoningTokens <= 0) return '';
+  return `；completion ${String(response.usage.completion_tokens)} tokens 中 reasoning_tokens=${String(reasoningTokens)}，输出预算可能被思考耗尽`;
+}
+
 /** 先按 finish_reason 分类；tool 与 content 两种提交路径共用。 */
 export function assertUsableFinishReason(response: ChatResponse, toolName: string): void {
   switch (response.finishReason) {
     case 'length':
-      throw new GenerationError('truncated', `模型输出被截断（finish_reason=length），不能提交 ${toolName}。`);
+      throw new GenerationError(
+        'truncated',
+        `模型输出被截断（finish_reason=length${lengthTruncationDetail(response)}），不能提交 ${toolName}。`,
+      );
     case 'content_filter':
       throw new GenerationError(
         'model-refusal',

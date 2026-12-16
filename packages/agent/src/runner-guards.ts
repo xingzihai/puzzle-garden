@@ -5,7 +5,15 @@ import { costWindowGuard } from './guards/cost-window.ts';
 import { degenerateGuard } from './guards/degenerate.ts';
 import { imageGuard } from './guards/image.ts';
 import { noToolGuard, NO_TOOL_STOP_AT } from './guards/no-tool.ts';
-import { stuckGuard, stuckStreak, STUCK_STOP_AT } from './guards/stuck.ts';
+import {
+  repeatedErrorStreak,
+  SAME_ERROR_STOP_AT,
+  SAME_ERROR_WARN_AT,
+  stuckGuard,
+  stuckStreak,
+  STUCK_STOP_AT,
+  STUCK_WARN_AT,
+} from './guards/stuck.ts';
 import { turnsGuard } from './guards/turns.ts';
 import type { Guard, GuardState, ToolCallSummary } from './guards/types.ts';
 import { wallGuard } from './guards/wall.ts';
@@ -44,8 +52,16 @@ export function guardMetric(name: string, s: GuardState, calls: readonly ToolCal
       return [s.imageBytes, s.imageBytesHard];
     case 'degenerate':
       return [s.consecutiveAbortedDegenerate + 1, 2];
-    case 'stuck':
-      return [stuckStreak([...s.callsBefore, ...calls]), STUCK_STOP_AT];
+    case 'stuck': {
+      const all = [...s.callsBefore, ...calls];
+      const sameParam = stuckStreak(all);
+      if (sameParam >= STUCK_WARN_AT) return [sameParam, STUCK_STOP_AT];
+      const error = repeatedErrorStreak(all);
+      if (error !== null && error.count >= SAME_ERROR_WARN_AT) {
+        return [error.count, SAME_ERROR_STOP_AT];
+      }
+      return [sameParam, STUCK_STOP_AT];
+    }
     default:
       return [s.consecutiveNoTool + 1, NO_TOOL_STOP_AT];
   }

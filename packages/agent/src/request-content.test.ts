@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 
 import type { Message } from '@pg/llm/schema';
 
-import { initialContextMessage, newContent } from './request-content.ts';
+import { compactStudioHistory, imageStatsOf, initialContextMessage, newContent } from './request-content.ts';
 
 describe('newContent', () => {
   it('文本按 UTF-8 字节、图片按张数计，图片块不重复计文本', () => {
@@ -21,6 +21,27 @@ describe('newContent', () => {
       counted.bytes,
       new TextEncoder().encode(JSON.stringify(messages[0])).length + new TextEncoder().encode('看').length,
     );
+  });
+});
+
+describe('imageStatsOf', () => {
+  it('只统计请求上下文里保留的 user image_url 块，字节按 base64 去前缀', () => {
+    const messages: Message[] = [
+      { role: 'system', content: '系统' },
+      { role: 'user', content: '普通文本' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'iso-se' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+          { type: 'text', text: 'top' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,BBBBCCCC' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'c', content: 'ok' },
+    ];
+    assert.deepEqual(imageStatsOf(messages), { bytes: 12, images: 2 });
+    assert.deepEqual(imageStatsOf([{ role: 'user', content: '无图' }]), { bytes: 0, images: 0 });
   });
 });
 
@@ -135,5 +156,41 @@ describe('initialContextMessage（两层实验第 2 层）', () => {
     assert.match(content, /【已确认施工合同（BuildSheet，机器真相）】\n# BuildSheet/);
     assert.match(content, /【已确认设计说明（散文；与 BuildSheet 冲突时以 BuildSheet 为准）】\n# 设计说明/);
     assert.doesNotMatch(content, /参考材料|参考设计文档|不是当前稿|上一阶段交付/);
+  });
+});
+
+describe('Studio 同次施工记录', () => {
+  const original: Message[] = [
+    { role: 'system', content: '系统' },
+    { role: 'user', content: '原题' },
+    { role: 'assistant', content: '早期工具记录'.repeat(7000) },
+    { role: 'user', content: '旧稿回执' },
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ id: 'a', type: 'function', function: { name: 'check_code', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'a', content: '检查结论' },
+    { role: 'user', content: '本轮进度' },
+  ];
+  it('保留原题、同版原文与最后一组工具往返，旧记录可追查', () => {
+    const next = compactStudioHistory(original, '已检稿', 85000, 3500);
+    assert.ok(next);
+    assert.deepEqual(next.slice(0, 2), original.slice(0, 2));
+    assert.ok(typeof next[2]?.content === 'string');
+    assert.match(next[2].content, /同次运行.*已检稿/su);
+    assert.deepEqual(next.slice(3), original.slice(4));
+    assert.equal(original.length, 7);
+  });
+  it('无完整回合、当前有图或重算整份请求无明显收益时不截断', () => {
+    assert.equal(compactStudioHistory(original.slice(0, 4), '旧稿', 85000, 3500), undefined);
+    assert.equal(compactStudioHistory(original.slice(0, -1), '待检', 85000, 3500), undefined);
+    assert.equal(compactStudioHistory(original, '中'.repeat(26000), 85000, 3500), undefined);
+    assert.equal(compactStudioHistory(original, '稿', 85000, 79000), undefined);
+    const pic: Message = {
+      role: 'user',
+      content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }],
+    };
+    assert.equal(compactStudioHistory([...original, pic], '稿', 85000, 3500), undefined);
   });
 });

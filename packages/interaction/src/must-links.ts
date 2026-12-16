@@ -10,6 +10,7 @@
  * - declared：家具、材料、场地分区、净空 / 齐平 / 室内净尺寸 / 墙厚 / 单层数等未进入对象差分的事项；
  * - none：否定 / 禁止、预算、纯功能 / 空间、只有场地语境而没有实际对象的 must。
  */
+import { buildDetailMustEntries, buildDetailMustId } from './must-ledger.ts';
 import type { MustLedgerEntry } from './must-ledger.ts';
 import { ID_MAX } from './primitives.ts';
 import type {
@@ -386,7 +387,70 @@ function isQualitativeMust(text: string): boolean {
   return LIGHTING_QUALITY.test(text) && !LIGHTING_FIXTURE.test(text);
 }
 
+interface DetailReference {
+  readonly subject: Subject;
+  /** 仅真实存在且进入对象差分的对象给出引用；声明引用 / 无法解析为 null。 */
+  readonly verifiedRef: string | null;
+}
+
+/** detail.elementIds 解析：精确 element / opening id 优先，再看命名空间；未知引用不可 verified。 */
+function resolveDetailReference(index: SchemeIndex, reference: string): DetailReference {
+  const element = index.scheme.elements.find((candidate) => candidate.id === reference);
+  if (element !== undefined) {
+    if (element.kind === 'wall' || element.kind === 'column') return { subject: 'wall', verifiedRef: reference };
+    if (element.kind === 'slab') return { subject: 'slab', verifiedRef: reference };
+    if (element.kind === 'roof') return { subject: 'roof', verifiedRef: reference };
+    if (element.kind === 'furniture') return { subject: 'furniture', verifiedRef: null };
+    if (element.kind === 'landscape') return { subject: 'site', verifiedRef: null };
+    return { subject: 'none', verifiedRef: null };
+  }
+  if (index.openings.some((opening) => opening.id === reference)) {
+    return { subject: 'opening', verifiedRef: reference };
+  }
+  if (reference.startsWith('opening:')) {
+    const target = reference.slice('opening:'.length);
+    const exists = index.openings.some((opening) => opening.id === target);
+    return { subject: 'opening', verifiedRef: exists ? reference : null };
+  }
+  if (reference.startsWith('furniture:')) return { subject: 'furniture', verifiedRef: null };
+  if (reference.startsWith('material:')) return { subject: 'material', verifiedRef: null };
+  if (reference.startsWith('site:')) return { subject: 'site', verifiedRef: null };
+  if (reference === 'roof') {
+    return { subject: 'roof', verifiedRef: index.roofs.length > 0 ? 'roof' : null };
+  }
+  return { subject: 'none', verifiedRef: null };
+}
+
+function detailLink(entry: MustLedgerEntry, index: SchemeIndex): MustObjectLink | null {
+  if (entry.source !== 'detail' && !entry.id.startsWith('detail-')) return null;
+  const detail = index.scheme.details.find((candidate) => buildDetailMustId(candidate.id) === entry.id);
+  if (detail === undefined) return noneLink(entry, 'detail-source-missing');
+  const requested = unique(detail.elementIds);
+  const refs = requested.filter((reference) => reference.length <= ID_MAX);
+  if (refs.length === 0) {
+    return noneLink(entry, requested.length > 0 ? 'object-ref-too-long' : 'detail-has-no-objects');
+  }
+  if (refs.length > 50) return noneLink(entry, 'object-refs-exceed-50');
+  const resolved = refs.map((reference) => resolveDetailReference(index, reference));
+  const subject = resolved.find((item) => item.subject !== 'none')?.subject ?? 'none';
+  // detail.linkScope 只是声明；只有全部引用都解析为真实、可验证对象时才允许 verified。
+  const verified = detail.linkScope === 'verified' && resolved.every((item) => item.verifiedRef !== null);
+  const verificationRefs = verified
+    ? resolved.map((item) => item.verifiedRef).filter((reference): reference is string => reference !== null)
+    : [];
+  return linked(
+    entry,
+    subject,
+    refs,
+    verified ? 'verified' : 'declared',
+    verified ? null : 'detail-declared',
+    verificationRefs,
+  );
+}
+
 function linkEntry(entry: MustLedgerEntry, index: SchemeIndex): MustObjectLink {
+  const detail = detailLink(entry, index);
+  if (detail !== null) return detail;
   const negativeId =
     /(?:^|[-_])no(?:[-_]|$)/i.test(entry.sourceId) ||
     /(?:^|[-_])no(?:[-_]|$)/i.test(entry.id) ||
@@ -417,32 +481,55 @@ export function planVerifiedObjectMap(
   entries: readonly MustLedgerEntry[],
   scheme: DesignScheme,
 ): Readonly<Record<string, readonly string[]>> {
-  const plan = planMustObjectLinks(entries, scheme);
+  const entryIds = new Set(entries.map((entry) => entry.id));
+  const detailEntries = buildDetailMustEntries(scheme).filter((entry) => !entryIds.has(entry.id));
+  const plan = planMustObjectLinks([...entries, ...detailEntries], scheme);
   const elements = new Map(scheme.elements.map((element) => [element.id, element]));
   const openings = new Set(scheme.openings.map((opening) => opening.id));
+  const hasRoofElement = scheme.elements.some((element) => element.kind === 'roof');
+  const furnitureIds = new Set([
+    ...scheme.interiors.flatMap((interior) => interior.furnitureSpecs.map((item) => item.id)),
+    ...scheme.elements.filter((element) => element.kind === 'furniture').map((element) => element.id),
+  ]);
   const out: Record<string, readonly string[]> = {};
   for (const link of plan.coverage.entries) {
     if (link.scope !== 'verified' || link.verifiedRefs.length === 0) continue;
     const objectIds: string[] = [];
     for (const reference of link.verifiedRefs) {
-      // check: / furniture: / opening: 是覆盖证据 id，不是 DesignScheme 实体；原样进入映射。
-      if (
-        reference === 'roof' ||
-        reference.startsWith('check:') ||
-        reference.startsWith('furniture:') ||
-        reference.startsWith('opening:')
-      ) {
+      // 精确 id 优先于命名空间 / 检查前缀；只映射方案里真实存在的对象，未知引用不进入 mapping。
+      const element = elements.get(reference);
+      if (element !== undefined) {
+        if (element.kind === 'wall' || element.kind === 'column') objectIds.push(`wall:${element.level}`);
+        else if (element.kind === 'slab') objectIds.push(`slab:${element.level}`);
+        else if (element.kind === 'roof') objectIds.push('roof');
+        else if (element.kind === 'furniture') objectIds.push(`furniture:${element.id}`);
+        continue;
+      }
+      if (openings.has(reference)) {
+        objectIds.push(`opening:${reference}`);
+        continue;
+      }
+      if (reference === 'roof') {
+        if (hasRoofElement) objectIds.push('roof');
+        continue;
+      }
+      // check: 是覆盖证据 id，不是 DesignScheme 实体；原样进入映射。
+      if (reference.startsWith('check:')) {
         objectIds.push(reference);
         continue;
       }
-      const element = elements.get(reference);
-      if (element !== undefined) {
-        if (element.kind === 'wall') objectIds.push(`wall:${element.level}`);
-        else if (element.kind === 'slab') objectIds.push(`slab:${element.level}`);
-        else if (element.kind === 'roof') objectIds.push('roof');
+      if (reference.startsWith('opening:')) {
+        const openingId = reference.slice('opening:'.length);
+        if (openings.has(openingId)) objectIds.push(reference);
         continue;
       }
-      if (openings.has(reference)) objectIds.push(`opening:${reference}`);
+      if (reference.startsWith('furniture:')) {
+        const furnitureId = reference.slice('furniture:'.length);
+        if (furnitureIds.has(furnitureId)) objectIds.push(reference);
+        continue;
+      }
+      if (reference.startsWith('material:') || reference.startsWith('site:')) continue;
+      if (furnitureIds.has(reference)) objectIds.push(`furniture:${reference}`);
     }
     const uniqueIds = [...new Set(objectIds)];
     if (uniqueIds.length > 0) out[link.mustId] = uniqueIds;
@@ -474,7 +561,8 @@ export function planMustObjectLinks(entries: readonly MustLedgerEntry[], scheme:
   for (const entry of entries) {
     const link = linkEntry(entry, index);
     links.push(link);
-    if (link.scope !== 'none') details.push(detailFor(entry, link));
+    // detail-* must 本身来自已有 scheme.details，不再反向生成重复的链接 detail。
+    if (link.scope !== 'none' && entry.source !== 'detail') details.push(detailFor(entry, link));
   }
   const verifiedCount = links.filter((link) => link.scope === 'verified').length;
   const declaredCount = links.filter((link) => link.scope === 'declared').length;

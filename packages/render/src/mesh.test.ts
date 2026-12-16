@@ -9,7 +9,7 @@ import { loadRegistry } from '@pg/blocks/load';
 import { parseState } from '@pg/core/block-state';
 import { createGrid } from '@pg/core/grid';
 
-import { countFaces, meshScene, parseScene, PAINT } from './mesh.ts';
+import { countFaces, meshScene, parseScene, PAINT, SURFACE } from './mesh.ts';
 import type { MeshResult, PaletteEntry, ParsedScene, SceneCell } from './mesh.ts';
 import { buildScene } from './scene-buffer.ts';
 
@@ -81,6 +81,19 @@ test('mesh.ts 只 import mesh-parts（无 Node / 包依赖），mesh-parts 零 i
 test('单格 cube：y ≥ 2 六面；y = 1 底面因地面剔除为 5 面', () => {
   assert.equal(meshScene(scene([cube(0, 5, 0)])).faces, 6);
   assert.equal(meshScene(scene([cube(0, 1, 0)])).faces, 5);
+});
+
+test('官方模型的正南面沿东向采样，正北面沿西向采样', () => {
+  const s = scene([cube(0, 5, 0)]);
+  const f = { uv: [0, 0, 16, 16], tint: false, rotation: 0 } as const;
+  const mesh = meshScene(
+    { ...s, palette: s.palette.map((entry) => ({ ...entry, model: 1 })) },
+    {
+      atlas: { width: 16, height: 16, rgba: new Uint8Array(16 * 16 * 4) },
+      models: [{ boxes: [{ from: [0, 0, 0], to: [16, 16, 16], faces: [null, null, null, null, f, f] }] }],
+    },
+  );
+  assert.deepEqual(Array.from(mesh.opaque.uvs), [0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0]);
 });
 
 test('两格相邻 10 面；3×3×3 实心悬空 54 面', () => {
@@ -308,6 +321,37 @@ test('植物：两张交叉薄板，不再是小方块', () => {
   assert.equal(hasVertex(plant, [0, 5, 7 / 16, 0, 5 + 12 / 16, 9 / 16]), true);
 });
 
+test('灯笼提环接梁、底座贴地，只有灯芯发光；野花分色且草叶错落', () => {
+  const registry = loadRegistry();
+  function sample(name: string) {
+    const grid = createGrid(registry.table);
+    grid.set(0, 5, 0, parseState(registry.table, name), 0, 0);
+    const built = buildScene(grid, registry, 100);
+    assert.equal(built.kind, 'ok');
+    const mesh = meshScene(parseScene(built.buffer));
+    assert.equal(mesh.faces, countFaces(built.buffer));
+    return mesh;
+  }
+  const hanging = sample('lantern[hanging=true]');
+  assert.deepEqual(extents(hanging), [0.25, 5 + 3 / 16, 0.25, 0.75, 6, 0.75]);
+  assert.deepEqual(extents(sample('lantern')), [0.25, 5, 0.25, 0.75, 5 + 13 / 16, 0.75]);
+  const surfaces = hanging.opaque.uvs.filter((_v, i) => i % 2 === 0);
+  assert.equal(surfaces.filter((s) => s === SURFACE.light).length, 6 * 4);
+  assert.ok(surfaces.includes(SURFACE.plain));
+  const flower = sample('poppy');
+  const { colors } = flower.opaque;
+  assert.ok(colors.some((r, i) => i % 3 === 0 && r > 2 * (colors[i + 1] ?? 0)));
+  assert.ok(colors.some((r, i) => i % 3 === 0 && r < (colors[i + 1] ?? 0)));
+  const heights = sample('grass').opaque.positions.filter((_v, i) => i % 3 === 1);
+  assert.ok(new Set(heights).size >= 4);
+  assert.equal(Math.max(...heights), 5 + 10 / 16);
+  const wheat = sample('wheat[age=7]');
+  assert.deepEqual(extents(wheat), [2 / 16, 5, 2 / 16, 14 / 16, 6, 14 / 16]);
+  assert.equal(extents(sample('wheat[age=0]'))[4], 5 + 2 / 16);
+  assert.deepEqual(extents(sample('potted_allium')), [0.25, 5, 0.25, 0.75, 6, 0.75]);
+  assert.equal(extents(sample('potted_fern'))[4], 5 + 12 / 16);
+});
+
 test('告示牌：站立有立柱和薄板，贴墙只留贴边薄板', () => {
   const standing = meshScene(scene([{ x: 0, y: 5, z: 0, paint: PAINT.sign, params: [0, 0, 0, 0] }]));
   assert.equal(standing.faces, 18);
@@ -400,4 +444,44 @@ test('fast-check：只含 cube、全部 y ≥ 2 的随机格集合，面数 = 6n
       assert.equal(meshScene(scene(specs)).faces, 6 * points.length - 2 * adjacent);
     }),
   );
+});
+
+test('负高剖面只由实物剔面，不把地下空气当成整块基岩', () => {
+  assert.equal(meshScene(scene([cube(0, -5, 0)])).faces, 6);
+  assert.equal(meshScene(scene([cube(0, -1, 0), cube(0, 0, 0)])).faces, 10);
+  assert.equal(meshScene(scene([cube(0, -1, 0), cube(0, 1, 0)])).faces, 12);
+});
+
+test('不同面各取邻格入射光，自发光独立于朝向，光场不改变剔面和原始颜色', () => {
+  const sample = scene([cube(-2, 4, 5)]);
+  const field = new Uint8Array([0x11, 0x23, 0x35, 0x41, 0xc0, 0xa1, 0x07, 15]);
+  const base = meshScene(sample);
+  const lit = meshScene(sample, undefined, field);
+  assert.equal(lit.faces, 6);
+  assert.deepEqual(lit.opaque.colors, base.opaque.colors);
+  assert.deepEqual(lit.opaque.positions, base.opaque.positions);
+  assert.deepEqual(lit.opaque.light?.slice(0, 3), Uint8Array.of(17, 17, 255));
+  assert.deepEqual(lit.opaque.light.slice(12, 15), Uint8Array.of(34, 51, 255));
+  assert.throws(() => meshScene(sample, undefined, field.slice(1)), /面光照数据长度不符/u);
+});
+
+test('共面顶点在同级或相差一级时平滑，明暗突变、零级与隔墙不串光', () => {
+  const sample = scene([cube(-1, 4, 1), cube(0, 4, 1)]);
+  function top(left: number, right: number) {
+    const field = new Uint8Array(16);
+    field[2] = left;
+    field[10] = right;
+    const { opaque } = meshScene(sample, undefined, field);
+    const values = [];
+    for (let i = 0; i < opaque.positions.length; i += 12) {
+      const [x, y] = opaque.positions.slice(i, i + 2);
+      if (y === 5 && (x === -1 || x === 0)) values.push(Array.from(opaque.light?.slice(i, i + 12) ?? []));
+    }
+    return values;
+  }
+  const [a, b] = top(0xbc, 0xcd);
+  assert.equal(a?.[4], Math.round(12.5 * 17));
+  assert.equal(b?.[1], a[4]);
+  assert.equal(top(0x00, 0x01)[0]?.[4], 0);
+  assert.equal(top(0x04, 0x0c)[0]?.[4], 68);
 });

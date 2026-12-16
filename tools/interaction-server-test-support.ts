@@ -20,6 +20,7 @@ import { EVENTS_SCHEMA_VERSION } from '@pg/store/events';
 
 import type { DesignBuildEvent } from './design-build-runner.ts';
 import type {
+  SessionManagerOptions,
   WebBuildState,
   WebBuildStarter,
   WebBuildStarterInput,
@@ -326,6 +327,7 @@ export interface ServerSetup {
   readonly buildMaxCny?: number;
   readonly sessionWriter?: (state: SessionState, options?: SessionStoreOptions) => Promise<string>;
   readonly artifactWriter?: (dir: string, brief: BuildBrief, intent?: DesignIntent) => Promise<ArtifactPaths>;
+  readonly previewWriter?: SessionManagerOptions['previewWriter'];
 }
 
 export async function withServer<T>(
@@ -333,7 +335,7 @@ export async function withServer<T>(
   run: (server: RunningInteractionServer, root: string) => Promise<T>,
   setup: ServerSetup = {},
 ): Promise<T> {
-  const root = await mkdtemp(join(tmpdir(), 'pg-interaction-web-'));
+  const root = await mkdtemp(join(tmpdir(), 'pg-interaction-api-'));
   const baseFactory = setup.clientFactory ?? (() => createMockClient({ requirements }));
   const clientFactory = (): ChatClient => {
     const client = baseFactory();
@@ -360,6 +362,7 @@ export async function withServer<T>(
     ...(setup.buildMaxCny === undefined ? {} : { buildMaxCny: setup.buildMaxCny }),
     ...(setup.sessionWriter === undefined ? {} : { sessionWriter: setup.sessionWriter }),
     ...(setup.artifactWriter === undefined ? {} : { artifactWriter: setup.artifactWriter }),
+    ...(setup.previewWriter === undefined ? {} : { previewWriter: setup.previewWriter }),
   };
   const server = await startInteractionServer(options);
   try {

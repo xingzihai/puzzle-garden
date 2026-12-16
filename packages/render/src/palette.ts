@@ -10,7 +10,8 @@
  *   fence_gate    facing, in_wall, —, open
  *   stairs        facing, half, shape, —
  *   button        face, facing, —, —
- *   plant         height(1/16), —, —, —
+ *   plant         height(1/16), variant(0 交叉 / 1 草丛 / 2 花 / 3 麦 / 4 盆栽), 盆栽有花, —
+ *   lantern       hanging, —, —, —
  *   sign          kind(0 standing / 1 wall), orientation/facing, rotation, —
  *   chest         facing, —, —, —
  *   axis_cube     axis(0 y / 1 x / 2 z), —, —, —
@@ -21,7 +22,7 @@ import { isAir } from '@pg/core/block-state';
 import type { BlockState } from '@pg/core/block-state';
 import type { BlockInfo } from '@pg/blocks/registry';
 
-import { PAINT } from './mesh.ts';
+import { PAINT, SURFACE } from './mesh.ts';
 
 /** 技术方块：不可见，计入 skipped（RENDER-SPEC §6.1）。 */
 const SKIP_IDS: ReadonlySet<string> = new Set(['barrier', 'light', 'structure_void']);
@@ -97,6 +98,22 @@ const PLANT_FULL_IDS: ReadonlySet<string> = new Set([
 /** shape=plant 里应贴地而不是立十字的方块。 */
 const FLAT_PLANTS: ReadonlySet<string> = new Set(['lily_pad', 'moss_carpet', 'pink_petals']);
 
+/** 注册表均色混合了茎叶和花瓣。分件绘制时仅花瓣取对应的鲜色。 */
+const PETALS: ReadonlyMap<string, number> = new Map([
+  ['poppy', 0xef5943],
+  ['dandelion', 0xffcf40],
+  ['cornflower', 0x679cec],
+  ['azure_bluet', 0xfffaee],
+  ['oxeye_daisy', 0xfffbe6],
+  ['allium', 0xc68fde],
+  ['blue_orchid', 0x6dd2ed],
+  ['lily_of_the_valley', 0xfafbeb],
+  ['red_tulip', 0xe64f3d],
+  ['white_tulip', 0xf9f2e4],
+  ['pink_tulip', 0xf6a4bc],
+  ['orange_tulip', 0xfc873a],
+]);
+
 /** 较高的植物用满格高度；其余默认 12/16。 */
 const TALL_PLANTS: ReadonlySet<string> = new Set([
   'bamboo',
@@ -148,7 +165,24 @@ function plantHeight(id: string): number {
   return TALL_PLANTS.has(id) ? 16 : 12;
 }
 
+function surfaceOf(id: string): number {
+  if (id === 'bookshelf') return SURFACE.books;
+  if (id === 'lantern' || id === 'torch' || id === 'wall_torch' || id === 'campfire') return SURFACE.light;
+  if (id.endsWith('_door') && id !== 'iron_door') return SURFACE.door;
+  if (id.endsWith('_log') || id.endsWith('_wood')) return SURFACE.beam;
+  if (
+    id.endsWith('_planks') ||
+    /^(?:oak|dark_oak|spruce|birch|mangrove|acacia|jungle|cherry|bamboo)_(?:stairs|slab|trapdoor)$/.test(id)
+  )
+    return SURFACE.plank;
+  if (id.includes('tiles') || id.includes('_tile_')) return SURFACE.tile;
+  if (id.includes('brick') || id.includes('cobblestone')) return SURFACE.masonry;
+  if (id.endsWith('_leaves') || id === 'grass_block' || id === 'moss_block') return SURFACE.foliage;
+  return SURFACE.plain;
+}
+
 export interface PaletteItem {
+  readonly surface: number;
   readonly paint: number;
   readonly params: readonly [number, number, number, number];
   /** 0–255 的 sRGB 分量。 */
@@ -166,11 +200,13 @@ function rgbOf(rgb: number): readonly [number, number, number] {
 /** 映射一个方块状态到画法编号、参数与颜色。官方模型 id 由调用方查目录后传入。 */
 export function paletteItem(state: BlockState, info: BlockInfo, model = 0): PaletteItem {
   const color = info.color;
-  const rgb: readonly [number, number, number] = color.source === 'none' ? FALLBACK_RGB : rgbOf(color.rgb);
+  const petals = model === 0 ? PETALS.get(info.id.replace(/^potted_/, '')) : undefined;
+  const rgb: readonly [number, number, number] =
+    petals !== undefined ? rgbOf(petals) : color.source === 'none' ? FALLBACK_RGB : rgbOf(color.rgb);
   const fallback = color.source === 'none' && model === 0;
 
   if (isAir(state) || SKIP_IDS.has(info.id)) {
-    return { paint: PAINT.skip, params: [0, 0, 0, 0], rgb, fallback: false, model: 0 };
+    return { surface: 0, paint: PAINT.skip, params: [0, 0, 0, 0], rgb, fallback: false, model: 0 };
   }
 
   const shape = info.shape;
@@ -185,6 +221,9 @@ export function paletteItem(state: BlockState, info: BlockInfo, model = 0): Pale
       paint = PAINT.axis_cube;
       params[0] = axis;
     }
+  } else if (model === 0 && id === 'lantern') {
+    paint = PAINT.lantern;
+    params[0] = state.props['hanging'] === 'true' ? 1 : 0;
   } else if (shape === 'light') {
     paint = LIGHT_FULL_IDS.has(id) ? PAINT.cube : PAINT.small;
   } else if (shape === 'glass') {
@@ -247,6 +286,15 @@ export function paletteItem(state: BlockState, info: BlockInfo, model = 0): Pale
     } else {
       paint = PAINT.plant;
       params[0] = plantHeight(id);
+      if (model === 0 && id === 'wheat') {
+        params[0] = 2 + 2 * Number(state.props['age'] ?? 0);
+        params[1] = 3;
+      } else if (model === 0 && id.startsWith('potted_')) {
+        params[1] = 4;
+        params[2] = petals === undefined ? 0 : 1;
+      } else if (petals !== undefined) params[1] = 2;
+      else if (model === 0 && (id === 'grass' || id === 'fern' || id === 'tall_grass' || id === 'large_fern'))
+        params[1] = 1;
     }
   } else if (shape === 'other') {
     const axis = axisOf(state, info);
@@ -274,5 +322,5 @@ export function paletteItem(state: BlockState, info: BlockInfo, model = 0): Pale
     // sheet / 其余低频形态仍用 8×8×8 小方块。
     paint = PAINT.small;
   }
-  return { paint, params, rgb, fallback, model };
+  return { paint, params, rgb, fallback, model, surface: model === 0 ? surfaceOf(id) : 0 };
 }

@@ -24,6 +24,7 @@ export async function runToolStage(
   invalid: ReadonlySet<number>,
   context: TargetContext,
   options: ToolStageOptions,
+  callErrors?: ReadonlyMap<number, string>,
 ): Promise<ToolStageResult> {
   const controller = new AbortController();
   const timer = new AbortController();
@@ -65,7 +66,7 @@ export async function runToolStage(
         },
       );
     }
-    const turn = await session.runTools(calls, invalid, { ...context, signal: controller.signal });
+    const turn = await session.runTools(calls, invalid, { ...context, signal: controller.signal }, callErrors);
     if (timerFailure.error !== undefined) throw timerFailure.error.cause;
     return result(turn);
   } catch (error) {

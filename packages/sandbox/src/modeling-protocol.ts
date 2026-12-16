@@ -1,5 +1,5 @@
 /**
- * 建模隔离执行的宿主 / child 共享契约（docs/MODELING-SPEC.md §4）。
+ * 建模隔离执行的宿主 / child 共享契约（docs/GEOMETRY-RENDERING.md §4.2）。
  *
  * 负责：child 输入（代码、种子、console 额度）、child 输出（成功文档 / 构建错误）、默认时长与
  * 输出上限、代码与文档的 sha256。宿主与 child 共用同一份 schema（STANDARDS §3）。
@@ -32,7 +32,7 @@ export const modelChildInputSchema = z
   .strictObject({
     protocol: z.literal(MODEL_CHILD_PROTOCOL_VERSION),
     code: z.string().refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_MODEL_CODE_BYTES, {
-      message: `代码超过 ${String(MAX_MODEL_CODE_BYTES)} 字节上限`,
+      error: `代码超过 ${String(MAX_MODEL_CODE_BYTES)} 字节上限`,
     }),
     seed: z
       .int()

@@ -3,6 +3,9 @@
  * 真 Chrome 的端到端在 render.integration.test.ts；本文件不启动浏览器。
  */
 import assert from 'node:assert/strict';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import type { Browser, Page } from 'puppeteer-core';
@@ -75,14 +78,20 @@ class FakePage {
   }
 }
 
+// 假浏览器关闭时会探测进程组。使用 Linux PID 范围之外的值，避免命中真实进程。
+const MISSING_PID = 1_073_741_823;
+
 class FakeBrowser {
   readonly page: FakePage;
   readonly #version: string;
   readonly #pid: number | null;
   closed = false;
+  get connected(): boolean {
+    return !this.closed;
+  }
   constructor(options: { version?: string; pid?: number | null; page: FakePage }) {
     this.#version = options.version ?? 'Chrome/154.0.8037.97';
-    this.#pid = options.pid === undefined ? 4242 : options.pid;
+    this.#pid = options.pid === undefined ? MISSING_PID : options.pid;
     this.page = options.page;
   }
   async newPage(): Promise<Page> {
@@ -100,8 +109,13 @@ class FakeBrowser {
   on(_event: string, _handler: unknown): void {}
 }
 
-function hostWith(launch: LaunchFn): BrowserHost {
-  return new BrowserHost({ chromePath: '/nonexistent/chrome', launchTimeoutMs: 100, launch });
+function hostWith(launch: LaunchFn, temp = tmpdir()): BrowserHost {
+  return new BrowserHost({
+    chromePath: '/nonexistent/chrome',
+    launchTimeoutMs: 100,
+    launch,
+    temporaryRoot: () => temp,
+  });
 }
 
 const FRAME = {
@@ -197,6 +211,22 @@ test('拿不到主进程 pid → crashed', async () => {
   );
 });
 
+test('页面初始化失败按清理前的连接状态区分崩溃和普通页面错误', async () => {
+  for (const disconnected of [false, true]) {
+    const browser = new FakeBrowser({ page: new FakePage({}) });
+    browser.newPage = async () => {
+      browser.closed = disconnected;
+      throw new Error('Requesting main frame too early!');
+    };
+    const host = hostWith(async () => browser as unknown as Browser);
+    await assert.rejects(
+      () => host.renderViews(new Uint8Array(0), [], 256, 256, Date.now() + 5000),
+      (e: unknown) => e instanceof BrowserFailure && e.kind === (disconnected ? 'crashed' : 'page-error'),
+    );
+    assert.equal(browser.closed, true);
+  }
+});
+
 test('WebGL 渲染器不含 SwiftShader → unsupported', async () => {
   const page = new FakePage({ init: { webglRenderer: 'ANGLE (NVIDIA GeForce)', three: '186' } });
   const browser = new FakeBrowser({ page });
@@ -216,3 +246,110 @@ test('flags 原样返回；未启动时 close / discard 幂等', async () => {
   await host.close();
   await host.discard();
 });
+
+test(
+  'Linux 仅在临时路径字节长度超限时为 Chrome 单独指定短目录，关闭后回收',
+  {
+    skip: process.platform !== 'linux',
+  },
+  async () => {
+    const saved = tmpdir();
+    const root = mkdtempSync('/tmp/pg-host-test-');
+    const longer = join(root, '长'.repeat(20));
+    mkdirSync(longer);
+    assert.ok(longer.length < 66 && Buffer.byteLength(longer) > 66);
+    const dirs = new Set<string>();
+    try {
+      for (const temp of [root, longer, longer]) {
+        const host = hostWith(async (options) => {
+          const dir = options.userDataDir;
+          assert.ok(dir && !dirs.has(dir));
+          dirs.add(dir);
+          assert.equal(tmpdir(), saved);
+          assert.equal(lstatSync(dir).mode & 0o777, 0o700);
+          if (temp === root) {
+            assert.equal(dirname(dir), root);
+            assert.equal(options.env, undefined);
+          } else {
+            assert.equal(dirname(dir), '/tmp');
+            assert.equal(options.env?.['TMPDIR'], dir);
+            assert.equal(options.env?.['HOME'], dir);
+            mkdirSync(join(dir, 'private-child-files'));
+          }
+          return new FakeBrowser({ page: new FakePage({}) }) as unknown as Browser;
+        }, temp);
+        try {
+          await host.version(Date.now() + 5000);
+        } finally {
+          await host.close();
+        }
+        assert.equal(tmpdir(), saved);
+        for (const d of dirs) assert.ok(!existsSync(d));
+      }
+      assert.equal(dirs.size, 3);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'Linux 仅清理已退出宿主的私有目录，保留活动目录、链接、共享目录与相似名称',
+  { skip: process.platform !== 'linux' },
+  async () => {
+    const root = mkdtempSync('/tmp/pg-host-test-');
+    const host = hostWith(async () => new FakeBrowser({ page: new FakePage({}) }) as unknown as Browser, root);
+    try {
+      const prefix = join(root, 'pg-render-' + String(MISSING_PID) + '-');
+      const expired = mkdtempSync(prefix);
+      const active = mkdtempSync(join(root, 'pg-render-' + String(process.pid) + '-'));
+      const nearby = mkdtempSync(prefix + 'other-');
+      const shared = mkdtempSync(prefix);
+      chmodSync(shared, 0o750);
+      const link = prefix + 'link01';
+      symlinkSync(active, link);
+      await host.version(Date.now() + 5000);
+      assert.equal(existsSync(expired), false);
+      for (const dir of [active, nearby, shared]) assert.ok(lstatSync(dir).isDirectory());
+      assert.ok(lstatSync(link).isSymbolicLink());
+    } finally {
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'Linux 长路径下启动和版本握手失败都会回收独占目录',
+  {
+    skip: process.platform !== 'linux',
+  },
+  async () => {
+    const saved = tmpdir();
+    const temp = mkdtempSync('/tmp/pg-host-test-' + 'x'.repeat(70));
+    try {
+      for (const stage of ['launch', 'version']) {
+        const browser = new FakeBrowser({ page: new FakePage({}) });
+        let dir: string | undefined;
+        browser.version = async () => {
+          throw new Error('握手失败');
+        };
+        const host = hostWith(async (options) => {
+          dir = options.env?.['TMPDIR'];
+          if (stage === 'launch') throw new Error('启动失败');
+          return browser as unknown as Browser;
+        }, temp);
+        try {
+          await assert.rejects(() => host.version(Date.now() + 5000), BrowserFailure);
+          assert.ok(dir && !existsSync(dir));
+          assert.equal(browser.closed, stage === 'version');
+          assert.equal(tmpdir(), saved);
+        } finally {
+          await host.close();
+        }
+      }
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  },
+);

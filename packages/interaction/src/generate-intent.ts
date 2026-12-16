@@ -1,4 +1,3 @@
-/* eslint-disable max-lines */
 /**
  * DesignIntent 生成：需求图 → 单工具 submit_intent → DesignIntent.parse → 宿主展开。
  *
@@ -13,6 +12,7 @@ import { designConflictFromDatum, designConflictsFromWarnings } from './design-c
 import type { DesignConflict } from './design-conflict.ts';
 import { DesignIntent, IntentValidationError } from './design-intent.ts';
 import type { DesignHostContext } from './design-intent.ts';
+import { specifiesRoofPitch } from './design-intent-support.ts';
 import { DesignIntentDraft } from './design-intent-draft.ts';
 import { normalizeDesignIntent } from './design-intent-normalize.ts';
 import type { IntentNormalizationWarning } from './design-intent-normalize.ts';
@@ -133,11 +133,13 @@ export interface IntentStageDiagnostic {
 export interface ProposeIntentOptions extends GenerateOptions {
   readonly previousIntent?: DesignIntent;
   readonly feedback?: string;
+  /** 上一版方案的事实自检摘要；只进入修订段，不改变输出 schema 或叙事开关。 */
+  readonly previousSelfCheck?: string;
   readonly answers?: readonly ClarificationExchange[];
   readonly capabilitySummary?: string;
   /** 期望交付范围；给出时 intent.meta.scope 必须一致。 */
   readonly scope?: SchemeScope;
-  /** 默认 content-json 开启叙事；tool 模式默认关闭，保持旧路径。 */
+  /** 默认仅 content-json 首版（revision<=1）开启叙事；修订版与 tool 模式默认关闭，显式传入可覆盖。 */
   readonly narrative?: boolean;
   readonly narrativeMaxTokens?: number;
   /** 流式进度：thinking / content / tool / patch / stage；只用于前端临时展示。 */
@@ -189,6 +191,19 @@ export function createIntentHost(requirements: RequirementGraph, options: Intent
       .filter((constraint) => constraint.kind === 'forbidden' && (constraint.hard || constraint.source === 'user'))
       .map((constraint) => constraint.text);
   const flushMustIds = findFlushMustEntries(requirements).map((entry) => entry.id);
+  const specifiedPitch =
+    specifiesRoofPitch(requirements.summary) ||
+    requirements.requirements.some(
+      (item) => item.status !== 'rejected' && specifiesRoofPitch(`${item.text} ${item.quote ?? ''}`),
+    ) ||
+    requirements.constraints.some((item) => specifiesRoofPitch(`${item.text} ${item.value ?? ''}`)) ||
+    requirements.preferences.some((item) => item.status !== 'rejected' && specifiesRoofPitch(item.text)) ||
+    requirements.decisions.some(
+      (item) =>
+        item.status !== 'rejected' &&
+        (item.source === 'user' || item.status === 'confirmed') &&
+        specifiesRoofPitch(`${item.topic} ${item.choice}`),
+    );
   return {
     schemeId: options.schemeId ?? 'scheme-draft',
     revision: options.revision ?? 1,
@@ -208,6 +223,7 @@ export function createIntentHost(requirements: RequirementGraph, options: Intent
     ...(options.roofThickness === undefined ? {} : { roofThickness: options.roofThickness }),
     flushRequired: flushMustIds.length > 0,
     flushMustIds,
+    allowRoofPitchCalibration: !specifiedPitch,
     // 完整 MustLedger（与 compileBuildSpec 同源、同序、不截断）。
     mustEntries: buildMustLedger(requirements).entries,
   };
@@ -487,8 +503,9 @@ function stageDiagnostic(
 }
 
 /**
- * 生成并展开 DesignIntent。content-json 默认先跑一次 thinking enabled 的短叙事，再以
- * thinking disabled 注入完整 JSON Schema 做严格序列化；schema / 展开失败仍走定点 patch。
+ * 生成并展开 DesignIntent。content-json 首版默认先跑一次 thinking enabled 的短叙事（修订版默认跳过，
+ * 可用 narrative:true 强制开启），再以 thinking disabled 注入完整 JSON Schema 做严格序列化；
+ * schema / 展开失败仍走定点 patch。
  */
 export async function proposeIntent(
   client: ChatClient,
@@ -512,7 +529,9 @@ export async function proposeIntent(
   const progressClient = withProgress(client, options.onProgress);
 
   // 阶段一：thinking enabled 的短设计叙事，只作为下一阶段上下文；失败降级跳过。
-  const narrativeEnabled = options.narrative ?? outputMode === 'content-json';
+  // 修订轮（revision>1）只做定向修改，默认不再发额外叙事请求；缺省 revision 视为首版。
+  const revision = (host.revision as number | undefined) ?? 1;
+  const narrativeEnabled = options.narrative ?? (outputMode === 'content-json' && revision <= 1);
   let narrative = '';
   if (narrativeEnabled) {
     const narrativePrompt = intentNarrativePrompt(requirements, {
@@ -524,6 +543,7 @@ export async function proposeIntent(
       ...(options.answers === undefined ? {} : { answers: options.answers }),
       ...(options.previousIntent === undefined ? {} : { previousIntent: options.previousIntent }),
       ...(options.feedback === undefined ? {} : { feedback: options.feedback }),
+      ...(options.previousSelfCheck === undefined ? {} : { previousSelfCheck: options.previousSelfCheck }),
     });
     const narrativeOptions: GenerateOptions = {
       ...options,
@@ -571,6 +591,7 @@ export async function proposeIntent(
     ...(options.capabilitySummary === undefined ? {} : { capabilitySummary: options.capabilitySummary }),
     ...(options.previousIntent === undefined ? {} : { previousIntent: options.previousIntent }),
     ...(options.feedback === undefined ? {} : { feedback: options.feedback }),
+    ...(options.previousSelfCheck === undefined ? {} : { previousSelfCheck: options.previousSelfCheck }),
     ...(narrative === '' ? {} : { narrative }),
   });
   const spec: StructuredSubmission<DesignIntentDraft> = {
@@ -670,7 +691,10 @@ export async function proposeIntent(
             );
           }
         }
-        resolved = expandDesignIntent(intent, host);
+        const pitchRequested =
+          specifiesRoofPitch(options.feedback ?? '') ||
+          options.answers?.some(({ question, answer }) => specifiesRoofPitch(`${question} ${answer}`));
+        resolved = expandDesignIntent(intent, pitchRequested ? { ...host, allowRoofPitchCalibration: false } : host);
         break;
       } catch (error) {
         if (!(error instanceof IntentValidationError)) throw error;

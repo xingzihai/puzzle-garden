@@ -1,4 +1,3 @@
-/* eslint-disable max-lines */
 /**
  * DesignScheme：交互层唯一的设计方案源（用户确认的是它，构建简报也从它派生）。
  *
@@ -169,6 +168,12 @@ export const SchemeOpening = z
   })
   .readonly();
 export type SchemeOpening = z.infer<typeof SchemeOpening>;
+
+/** 沿立面量洞口净宽。另一水平轴量到的是墙厚。 */
+export function openingWidth({ side, bounds }: Pick<SchemeOpening, 'side' | 'bounds'>): number {
+  const axis = side === 'north' || side === 'south' ? 0 : 2;
+  return bounds.max[axis] - bounds.min[axis];
+}
 
 export const CirculationKind = z.enum(['entry', 'corridor', 'stair', 'ramp', 'path']);
 export type CirculationKind = z.infer<typeof CirculationKind>;

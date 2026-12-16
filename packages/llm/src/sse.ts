@@ -6,8 +6,8 @@
  * 本文件是纯函数：`clock` 由调用方注入；不做 I/O、不用全局时钟。
  */
 
-import { invalidResponse, isLlmError, LlmError, transportFailure } from './errors.ts';
-import { StreamChunk } from './schema.ts';
+import { invalidResponse, isLlmError, LlmError, serverFailure, transportFailure } from './errors.ts';
+import { ChatResponseSchema, StreamChunk, ToolCall } from './schema.ts';
 import type {
   AssistantMessage,
   ChatResponse,
@@ -37,6 +37,187 @@ export interface SseAssembler {
   partial(): PartialResponse;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasOwn(record: Record<string, unknown>, key: string): boolean {
+  return Object.hasOwn(record, key);
+}
+
+function statusOf(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 400 && value <= 599 ? value : null;
+  if (typeof value === 'string' && /^\d{3}$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return parsed >= 400 && parsed <= 599 ? parsed : null;
+  }
+  return null;
+}
+
+function normalizeHint(text: string): string {
+  return text.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+const PERMANENT_ERROR_HINTS = [
+  'invalid api key',
+  'invalid request',
+  'authentication',
+  'unauthorized',
+  'permission',
+  'forbidden',
+  'model not found',
+  'does not exist',
+  'not found',
+  'context length',
+  'maximum context',
+  'context window',
+  'insufficient quota',
+  'quota',
+  'billing',
+  'payment',
+  'content filter',
+  'content policy',
+  'invalid parameter',
+  'unsupported',
+] as const;
+
+const RETRIABLE_ERROR_HINTS = [
+  'rate limit',
+  'too many requests',
+  'overloaded',
+  'overload',
+  'server error',
+  'internal error',
+  'service unavailable',
+  'unavailable',
+  'timeout',
+  'timed out',
+  'temporarily',
+  'try again',
+  'bad gateway',
+  'gateway timeout',
+  'connection',
+  'busy',
+  'capacity',
+] as const;
+
+function hintClass(text: string): boolean | null {
+  if (text === '') return null;
+  if (PERMANENT_ERROR_HINTS.some((hint) => text.includes(hint))) return false;
+  if (RETRIABLE_ERROR_HINTS.some((hint) => text.includes(hint))) return true;
+  return null;
+}
+
+function classifyServerError(status: number | null, code: string, type: string, detail: string): boolean {
+  if (status !== null) return status === 429 || status >= 500;
+  const byCode = hintClass(normalizeHint(code));
+  if (byCode !== null) return byCode;
+  const byType = hintClass(normalizeHint(type));
+  if (byType !== null) return byType;
+  const byMessage = hintClass(normalizeHint(detail));
+  return byMessage ?? true;
+}
+
+interface ServerErrorInfo {
+  readonly message: string;
+  readonly status: number | null;
+  readonly retriable: boolean;
+}
+
+/** 服务端在 data JSON 里返回非空 error 字段时提取原因并分类；error 缺失或为 null 时忽略。 */
+function serverErrorInfo(parsed: unknown): ServerErrorInfo | null {
+  if (!isPlainRecord(parsed)) return null;
+  const error = parsed['error'];
+  if (error === undefined || error === null) return null;
+  let detail = '';
+  let code = '';
+  let type = '';
+  let status: number | null = null;
+  if (typeof error === 'string') detail = error;
+  else if (isPlainRecord(error)) {
+    const message = error['message'];
+    if (typeof message === 'string') detail = message;
+    const codeValue = error['code'];
+    if (typeof codeValue === 'string') {
+      code = codeValue;
+      status ??= statusOf(codeValue);
+    } else {
+      status ??= statusOf(codeValue);
+    }
+    const typeValue = error['type'];
+    if (typeof typeValue === 'string') type = typeValue;
+    for (const key of ['status', 'status_code', 'http_status'] as const) {
+      status ??= statusOf(error[key]);
+    }
+  }
+  status ??= statusOf(parsed['status']);
+  const clean = detail
+    .replace(/\s*\n\s*/g, ' ')
+    .trim()
+    .slice(0, 160);
+  return {
+    message: clean === '' ? 'SSE 服务端返回错误' : `SSE 服务端返回错误：${clean}`,
+    status,
+    retriable: classifyServerError(status, code, type, detail),
+  };
+}
+
+function serverErrorOfInfo(info: ServerErrorInfo): LlmFailure {
+  return serverFailure({ message: info.message, status: info.status, retriable: info.retriable });
+}
+
+function serverErrorFromEventData(payload: string): LlmFailure {
+  const fallback = 'SSE 服务端错误事件（event: error）';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return transportFailure('network', fallback);
+  }
+  const info = serverErrorInfo(parsed);
+  if (info === null) return transportFailure('network', fallback);
+  return serverErrorOfInfo(info);
+}
+
+function looksLikeChoice(choice: Record<string, unknown>): boolean {
+  return hasOwn(choice, 'index') || hasOwn(choice, 'delta') || hasOwn(choice, 'finish_reason');
+}
+
+/**
+ * 兼容部分网关省略 id / model / choices / finish_reason 字段的流块：只在对象有明确
+ * ChatCompletion chunk 形状（合法 choices 数组 / 非空 usage 对象 / 字符串 id+model）时补缺失字段；
+ * 缺失字段才补缺省、不覆盖显式 null，畸形对象留给 StreamChunk 校验按 invalid-response 拒绝。
+ */
+function normalizeChunk(parsed: unknown): unknown {
+  if (!isPlainRecord(parsed)) return parsed;
+  const hasChoices = hasOwn(parsed, 'choices');
+  const hasUsage = hasOwn(parsed, 'usage');
+  const hasId = hasOwn(parsed, 'id');
+  const hasModel = hasOwn(parsed, 'model');
+  const choices = parsed['choices'];
+  const usage = parsed['usage'];
+  const looksLikeChunk =
+    (hasChoices && Array.isArray(choices)) ||
+    (hasUsage && isPlainRecord(usage)) ||
+    (hasId && typeof parsed['id'] === 'string' && hasModel && typeof parsed['model'] === 'string');
+  if (!looksLikeChunk) return parsed;
+  const out: Record<string, unknown> = { ...parsed };
+  if (!hasId) out['id'] = '';
+  if (!hasModel) out['model'] = '';
+  if (!hasChoices) out['choices'] = [];
+  if (Array.isArray(out['choices'])) {
+    out['choices'] = (out['choices'] as unknown[]).map((choice) => {
+      if (!isPlainRecord(choice) || !looksLikeChoice(choice)) return choice;
+      const item: Record<string, unknown> = { ...choice };
+      if (!hasOwn(choice, 'index')) item['index'] = 0;
+      if (!hasOwn(choice, 'delta')) item['delta'] = {};
+      if (!hasOwn(choice, 'finish_reason')) item['finish_reason'] = null;
+      return item;
+    });
+  }
+  return out;
+}
+
 /**
  * 创建一个 SSE 拼装器。`clock` 是单调毫秒，用于 timing（MODEL-SPEC §3.2 的 ChatResponse.timing）。
  */
@@ -46,6 +227,7 @@ export function createSseAssembler(clock: () => number): SseAssembler {
   let buffer = '';
   let done = false;
   let flushed = false;
+  let pendingEventError = false;
 
   let firstByteAt: number | null = null;
   let firstTokenAt: number | null = null;
@@ -59,7 +241,9 @@ export function createSseAssembler(clock: () => number): SseAssembler {
   let reasoningText = '';
   let finishReason: FinishReason | null = null;
   let usage: Usage | null = null;
+  // 按供应方 index 归并流式分片；最终输出前按 index 升序排序，rawArguments 下标改用排序后的数组位置。
   const toolCalls = new Map<number, ToolCallAccumulator>();
+  const toolCallIds = new Map<string, number>();
 
   function markToken(): void {
     firstTokenAt ??= clock();
@@ -67,8 +251,8 @@ export function createSseAssembler(clock: () => number): SseAssembler {
 
   function absorbChunk(chunk: StreamChunk): Delta[] {
     const deltas: Delta[] = [];
-    id = chunk.id;
-    model = chunk.model;
+    if (chunk.id !== '') id = chunk.id;
+    if (chunk.model !== '') model = chunk.model;
     if (chunk.system_fingerprint !== undefined) systemFingerprint = chunk.system_fingerprint;
     if (chunk.usage !== undefined && chunk.usage !== null) usage = chunk.usage;
 
@@ -94,15 +278,50 @@ export function createSseAssembler(clock: () => number): SseAssembler {
         }
       }
 
+      // 同一 delta 数组内 index 必须唯一；跨 chunk 重复 index 是同一调用的参数分片（id/name 必须一致）。
+      const seenIndices = new Set<number>();
       for (const call of delta.tool_calls ?? []) {
+        if (seenIndices.has(call.index)) {
+          throw new LlmError(invalidResponse(`同一 delta 内 tool_call index 重复：${String(call.index)}`));
+        }
+        seenIndices.add(call.index);
+
         let acc = toolCalls.get(call.index);
         if (acc === undefined) {
-          // 首块须带 id 与 function.name，否则后续无法拼出可回传的 tool_call（MODEL-SPEC §3.2 规则 4）。
-          if (call.id === undefined || call.function?.name === undefined) {
-            throw new LlmError(invalidResponse(`tool_call index ${String(call.index)} 的首块缺少 id 或 function.name`));
+          // 首块须带非空 id 与合法 function.name，否则后续无法拼出可回传的 tool_call（MODEL-SPEC §3.2 规则 4）。
+          if (
+            call.id === undefined ||
+            call.id.trim() === '' ||
+            call.function?.name === undefined ||
+            call.function.name.trim() === ''
+          ) {
+            throw new LlmError(
+              invalidResponse(`tool_call index ${String(call.index)} 的首块缺少 id 或 function.name（或为空）`),
+            );
+          }
+          const existingIndex = toolCallIds.get(call.id);
+          if (existingIndex !== undefined) {
+            throw new LlmError(
+              invalidResponse(
+                `tool_call id 重复：index ${String(existingIndex)} 与 ${String(call.index)} 使用了相同 id`,
+              ),
+            );
+          }
+          const candidate = ToolCall.safeParse({
+            id: call.id,
+            type: 'function',
+            function: { name: call.function.name, arguments: '' },
+          });
+          if (!candidate.success) {
+            throw new LlmError(
+              invalidResponse(
+                `tool_call index ${String(call.index)} 的 id 或 function.name 不合法：${candidate.error.issues[0]?.message ?? '未知问题'}`,
+              ),
+            );
           }
           acc = { index: call.index, id: call.id, name: call.function.name, arguments: '' };
           toolCalls.set(call.index, acc);
+          toolCallIds.set(call.id, call.index);
         } else {
           if (call.id !== undefined && call.id !== acc.id) {
             throw new LlmError(invalidResponse(`tool_call index ${String(call.index)} 的 id 前后不一致`));
@@ -123,18 +342,38 @@ export function createSseAssembler(clock: () => number): SseAssembler {
   }
 
   function handleLine(line: string): Delta[] {
-    if (done) {
-      if (line !== '' && !line.startsWith(':')) {
-        throw new LlmError(invalidResponse('收到 data: [DONE] 之后仍有数据'));
+    if (line === '' || line.startsWith(':')) {
+      // 空行与 keep-alive 注释算活动（§3.2 规则 3）；挂起的 event: error 没有 data 也按服务端错误失败。
+      if (line === '' && pendingEventError) {
+        pendingEventError = false;
+        throw new LlmError(transportFailure('network', 'SSE 服务端错误事件（event: error）'));
       }
       return [];
     }
-    if (line === '' || line.startsWith(':')) return []; // 空行与 keep-alive 注释算活动（§3.2 规则 3）
-    if (!line.startsWith('data:')) {
-      throw new LlmError(invalidResponse(`SSE 行既不是空行、注释也不是 data:：${line.slice(0, 80)}`));
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (done) {
+      // [DONE] 之后仍允许标准 SSE 元数据 / 注释行；任何 data 行仍视为多余数据。
+      if (field === 'data') throw new LlmError(invalidResponse('收到 data: [DONE] 之后仍有数据'));
+      return [];
     }
-    let payload = line.slice('data:'.length);
-    if (payload.startsWith(' ')) payload = payload.slice(1);
+    if (field === 'event') {
+      pendingEventError = value.trim().toLowerCase() === 'error';
+      return [];
+    }
+    if (field === 'id' || field === 'retry') return [];
+    // 按 SSE 规范忽略未知字段行；data 行仍严格校验 JSON / StreamChunk。
+    if (field !== 'data') return [];
+    const payload = value;
+    if (pendingEventError) {
+      pendingEventError = false;
+      if (payload === '[DONE]') {
+        throw new LlmError(transportFailure('network', 'SSE 服务端错误事件（event: error）'));
+      }
+      throw new LlmError(serverErrorFromEventData(payload));
+    }
     if (payload === '[DONE]') {
       if (usage === null) {
         throw new LlmError(invalidResponse('[DONE] 之前没有 usage，不能静默记 0', 'no-usage'));
@@ -151,7 +390,9 @@ export function createSseAssembler(clock: () => number): SseAssembler {
     } catch {
       throw new LlmError(invalidResponse(`SSE data 不是合法 JSON：${payload.slice(0, 80)}`));
     }
-    const result = StreamChunk.safeParse(parsed);
+    const streamError = serverErrorInfo(parsed);
+    if (streamError !== null) throw new LlmError(serverErrorOfInfo(streamError));
+    const result = StreamChunk.safeParse(normalizeChunk(parsed));
     if (!result.success) {
       throw new LlmError(
         invalidResponse(`SSE data 不符合 StreamChunk：${result.error.issues[0]?.message ?? '未知问题'}`),
@@ -166,13 +407,14 @@ export function createSseAssembler(clock: () => number): SseAssembler {
     }
     const calls = [...toolCalls.values()].sort((a, b) => a.index - b.index);
     const rawArguments: { index: number; text: string }[] = [];
-    const serializedCalls = calls.map((call) => {
+    const serializedCalls = calls.map((call, position) => {
       let args = call.arguments;
       try {
         JSON.parse(args);
       } catch {
         // 参数不是合法 JSON（常见于 finish_reason: length 截断）：替换为 "{}" 并把原文留给调用方（§3.3）。
-        rawArguments.push({ index: call.index, text: args });
+        // index 用排序后的最终数组位置（不是供应方流式 index），与 message.tool_calls 下标严格一致。
+        rawArguments.push({ index: position, text: args });
         args = '{}';
       }
       return { id: call.id, type: 'function' as const, function: { name: call.name, arguments: args } };
@@ -195,7 +437,7 @@ export function createSseAssembler(clock: () => number): SseAssembler {
       usage.prompt_cache_hit_tokens !== undefined && usage.prompt_cache_miss_tokens !== undefined
         ? usage.prompt_cache_hit_tokens + usage.prompt_cache_miss_tokens !== usage.prompt_tokens
         : false;
-    return {
+    const response: ChatResponse = {
       id,
       model,
       systemFingerprint,
@@ -210,6 +452,16 @@ export function createSseAssembler(clock: () => number): SseAssembler {
         totalMs: clock() - startedAt,
       },
     };
+    // 返回 ok 前做最终完整校验：ToolCall schema、重复 id、rawArguments 下标都必须合法，避免 runner 收到非法响应。
+    const validated = ChatResponseSchema.safeParse(response);
+    if (!validated.success) {
+      const issue = validated.error.issues[0];
+      const where = issue === undefined || issue.path.length === 0 ? '' : `${issue.path.map(String).join('.')}：`;
+      throw new LlmError(
+        invalidResponse(`拼装出的响应不符合 ChatResponse schema：${where}${issue?.message ?? '未知问题'}`),
+      );
+    }
+    return response;
   }
 
   function partial(): PartialResponse {
@@ -279,7 +531,12 @@ export function createSseAssembler(clock: () => number): SseAssembler {
         }
       }
       if (!done) return { kind: 'failed', failure: transportFailure('network', '响应流在 data: [DONE] 之前结束') };
-      return { kind: 'ok', response: buildResponse() };
+      try {
+        return { kind: 'ok', response: buildResponse() };
+      } catch (error) {
+        if (!isLlmError(error)) throw error;
+        return { kind: 'failed', failure: error.failure };
+      }
     },
 
     partial,

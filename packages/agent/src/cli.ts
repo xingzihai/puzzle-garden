@@ -74,7 +74,10 @@ export async function main(argv: readonly string[]): Promise<number> {
 
   let task;
   try {
-    task = readTask(opts.taskPath);
+    task = readTask(
+      opts.taskPath,
+      opts.provided?.promptVariant === true ? opts.promptVariant : (model.replayInputs?.variant ?? opts.promptVariant),
+    );
   } catch (error) {
     console.error(`读题面失败：${error instanceof Error ? error.message : String(error)}`);
     return 2;
@@ -110,7 +113,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
   }
 
-  let gates: GateConfig | undefined;
+  let gates: GateConfig | undefined = model.replayInputs?.gates;
   if (opts.gatesPath !== undefined) {
     try {
       gates = readGates(opts.gatesPath);
@@ -133,6 +136,8 @@ export async function main(argv: readonly string[]): Promise<number> {
       store,
       clock: model.clock,
       ...(model.sleep === undefined ? {} : { sleep: model.sleep }),
+      ...(model.signal === undefined ? {} : { signal: model.signal }),
+      ...(model.replay === undefined ? {} : { replay: model.replay }),
       versions: computeVersions(prechecker),
       worldDts,
       countTokens: estimateTokens,

@@ -13,9 +13,11 @@ import { fileURLToPath } from 'node:url';
 
 import { writeArchive } from '@pg/core/archive';
 import { API_VERSION } from '@pg/geometry';
+import { compileBuildSpec } from '@pg/interaction/brief';
+import { exampleScheme } from '@pg/interaction/example';
 
 import { buildBuildSheet } from './build-sheet.ts';
-import { computeShadowConformance, computeShadowForArchive } from './conformance-shadow.ts';
+import { computeArchiveCheck, computeShadowConformance, computeShadowForArchive } from './conformance-shadow.ts';
 import type { ShadowDatumInput } from './conformance-shadow.ts';
 import type { ConformanceDiffReport } from './conformance-diff.ts';
 import { buildFixture } from './conformance-matrix-fixtures.ts';
@@ -44,6 +46,25 @@ function reportBody(report: ConformanceDiffReport | null): unknown {
 }
 
 describe('Wave 3B S1 影子适配器：archive-bytes 中性接口', () => {
+  it('实时施工能看到缺失的指定平台，过期方案不介入，历史证据不变', () => {
+    withTempDir((dir) => {
+      const confirmedScheme = exampleScheme();
+      const specPath = join(dir, 'build-spec.json');
+      writeFileSync(specPath, JSON.stringify(compileBuildSpec(confirmedScheme)));
+      const archive = writeArchive(buildFixture('H1', 'good').grid, API_VERSION);
+      const input = { specPath, archive, outDir: dir };
+      const live = computeArchiveCheck({ ...input, confirmedScheme });
+      assert.equal(live.shadow.error, null);
+      assert.match(live.feedback.materialWarnings?.join('\n') ?? '', /铺装阻断.*平台.*stone_bricks/u);
+      const stale = computeArchiveCheck({
+        ...input,
+        confirmedScheme: { ...confirmedScheme, meta: { ...confirmedScheme.meta, revision: 99 } },
+      });
+      assert.doesNotMatch(stale.feedback.materialWarnings?.join('\n') ?? '', /铺装阻断/u);
+      assert.deepEqual(live.shadow, stale.shadow);
+    });
+  });
+
   it('H1–H4 good：blocking=false，5/5 pass，洞口逐项唯一，写两份 JSON', () => {
     for (const house of ['H1', 'H2', 'H3', 'H4'] as const) {
       withTempDir((dir) => {
@@ -174,8 +195,8 @@ describe('Wave 3B S1 影子适配器：archive-bytes 中性接口', () => {
 
       assert.equal(evidence.mode, 'report-only');
       assert.equal(evidence.mapping, 'heuristic');
-      // 父 must 状态改为来自 clause group 聚合；run-9 的缺失家具 / 覆盖失败也计入 not-met。
-      assert.equal(evidence.summary.notMet, 21);
+      assert.equal(evidence.musts.find((must) => must.mustId === 'req-entrance-from-north')?.status, 'not-met');
+      assert.equal(evidence.summary.notMet, 22);
       assert.equal(evidence.summary.acceptEligible, false);
       assert.ok(result.diffPath !== null && existsSync(result.diffPath));
       assert.ok(result.evidencePath !== null && existsSync(result.evidencePath));

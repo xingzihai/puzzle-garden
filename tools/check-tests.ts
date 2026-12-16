@@ -36,13 +36,13 @@ export function isTypeOnly(source: string): boolean {
 /**
  * 由集成测试覆盖、不要求同名单元测试的入口：
  * - `packages/render/src/page/main.ts`：离不开画布与 WebGL（RENDER-SPEC §3.2），由 `render.integration.test.ts` 覆盖。
- * - `packages/web/src/page/main.ts`：草模 DOM/WebGL 入口，由 `viewer.integration.test.ts` 覆盖。
+ * - `packages/web/src/page/mesh-viewer.ts`：函数草模渲染页 DOM/WebGL 入口，由 `model-viewer.integration.test.ts` 覆盖。
  * - `packages/agent/src/cli-deps.ts`：只做真实 I/O 组装（prechecker / Chrome / 文件），单元测试会牵进 Chrome，
  *   由 `run.integration.test.ts` 覆盖。参数解析已拆到可单测的 `cli-args.ts`。
  * 这是 STANDARDS §8 列出的例外。
  */
 export const COVERED_BY_INTEGRATION =
-  /(?:^|\/)(?:packages\/(?:render|web)\/src\/page\/main|packages\/web\/src\/page\/mesh-viewer|packages\/agent\/src\/cli-deps)\.ts$/;
+  /(?:^|\/)(?:packages\/render\/src\/page\/main|packages\/web\/src\/page\/mesh-viewer|packages\/agent\/src\/cli-deps)\.ts$/;
 
 /** 返回缺少配对测试的源文件。`exists`、`read` 注入便于测试。 */
 export function missingTests(

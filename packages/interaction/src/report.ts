@@ -13,6 +13,7 @@ import type { FloorDatumResult } from './floor-datum.ts';
 import { areaOfBounds, boundsSize } from './primitives.ts';
 import type { Bounds, Vec3 } from './primitives.ts';
 import type { RequirementGraph, RequirementPriority, RequirementSource, RequirementStatus } from './requirements.ts';
+import { openingWidth } from './scheme.ts';
 import type {
   CirculationKind,
   DesignScheme,
@@ -260,7 +261,7 @@ export function compileDesignReport(scheme: DesignScheme, requirements?: Require
     lines.push('未记录门窗洞口。');
   } else {
     for (const opening of scheme.openings) {
-      const width = opening.bounds.max[0] - opening.bounds.min[0];
+      const width = openingWidth(opening);
       const height = opening.bounds.max[1] - opening.bounds.min[1];
       lines.push(
         `- ${opening.name}（${OPENING_KIND_LABEL[opening.kind]}，${SIDE_LABEL[opening.side]}，宿主 ${opening.host}）：${boundsText(opening.bounds)}，宽 ${String(width)} 格、高 ${String(height)} 格。`,
@@ -442,7 +443,7 @@ function floorDatumLines(result: FloorDatumResult): string[] {
   if (result.conflict !== null) {
     lines.push(`- 冲突：${result.conflict.id}；${result.conflict.actual}；处置：${result.conflict.resolution}`);
   }
-  lines.push('- 本节以 DesignScheme 的实际 bounds 为准；设计决策 / 未决项中与本节日冲突的标高表述已按实际高差改写。');
+  lines.push('- 本节以 DesignScheme 的实际 bounds 为准；设计决策 / 未决项中与本节冲突的标高表述已按实际高差改写。');
   return lines;
 }
 
