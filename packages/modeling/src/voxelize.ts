@@ -97,7 +97,7 @@ export interface VoxelResult {
 
 const modeSchema = z.enum(['shell', 'solid']);
 const thicknessSchema = z.number().refine((value) => Number.isInteger(value) && value >= 1 && value <= MAX_THICKNESS, {
-  message: `thickness 必须是 1–${String(MAX_THICKNESS)} 的整数`,
+  error: `thickness 必须是 1–${String(MAX_THICKNESS)} 的整数`,
 });
 const overrideSchema = z
   .strictObject({ mode: modeSchema.optional(), thickness: thicknessSchema.optional() })

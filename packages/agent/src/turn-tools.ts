@@ -340,7 +340,7 @@ async function runCheck(state: ToolState, ctx: ToolContext, out: Mutable): Promi
   const { draft } = state;
   if (draftVersion(state) === null) return { status: 'no-code', text: '当前稿还没有代码，先 write_code。' };
   const key = checkCacheKey(state, ctx);
-  const cached = state.lastCheckResult !== null && state.lastCheckResult.key === key ? state.lastCheckResult : null;
+  const cached = state.lastCheckResult?.key === key ? state.lastCheckResult : null;
   const checkDeps: CheckDeps =
     ctx.signal === undefined || ctx.check.signal === ctx.signal ? ctx.check : { ...ctx.check, signal: ctx.signal };
   let r: CheckResult;
@@ -414,7 +414,7 @@ async function runCheck(state: ToolState, ctx: ToolContext, out: Mutable): Promi
     state.lastCheck = { version: draft.version, outcome, ...gatesPart };
   }
   out.measures = r.measures ?? null;
-  if (r.status === 'ok' && r.run !== null && r.run.kind === 'ok' && r.measures !== undefined) {
+  if (r.status === 'ok' && r.run?.kind === 'ok' && r.measures !== undefined) {
     state.progress = recordProgress(state.progress, {
       turn: ctx.turn,
       version: draft.version,
@@ -549,10 +549,7 @@ function runSubmit(
   state.note = args['note'] as string;
   const version = draftVersion(state);
   const risk =
-    version !== null &&
-    state.lastCheck !== null &&
-    state.lastCheck.version === version &&
-    state.lastCheck.outcome === 'ok'
+    version !== null && state.lastCheck?.version === version && state.lastCheck.outcome === 'ok'
       ? checkRiskOf(state.lastCheckResult?.measures)
       : null;
   const softWarning = risk === null ? undefined : `最后检查尚有${checkRiskText(risk)}（不阻止提交）。`;
@@ -881,7 +878,7 @@ export async function deliver(
   // 有生成器但证据不可用时，写“不可用”而不是回退到模型自述。
   const baseNote = hasGenerator ? (generatedNote ?? UNAVAILABLE_DELIVERY_NOTE) : state.note;
   const risk =
-    state.lastCheck !== null && state.lastCheck.version === sub.draft.version && state.lastCheck.outcome === 'ok'
+    state.lastCheck?.version === sub.draft.version && state.lastCheck.outcome === 'ok'
       ? checkRiskOf(state.lastCheckResult?.measures)
       : null;
   const riskSection =

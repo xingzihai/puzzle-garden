@@ -49,7 +49,7 @@ export type Message = z.infer<typeof Message>;
  * 放在 schema 层拒绝，避免带 `$schema` 的请求体真的发出去。
  */
 const toolParameters = z.record(z.string(), z.unknown()).refine((parameters) => !Object.hasOwn(parameters, '$schema'), {
-  message: '工具参数 JSON Schema 不应包含 $schema 键：agent 生成后要删掉（C19）。',
+  error: '工具参数 JSON Schema 不应包含 $schema 键：agent 生成后要删掉（C19）。',
 });
 
 export const ToolDef = z.strictObject({

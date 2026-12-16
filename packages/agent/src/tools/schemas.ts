@@ -88,13 +88,13 @@ export const ViewBuildingArgs = z
       .array(z.enum(VIEW_NAMES))
       .min(1)
       .max(4)
-      .refine((views) => new Set(views).size === views.length, { message: 'views 不能重复' })
+      .refine((views) => new Set(views).size === views.length, { error: 'views 不能重复' })
       .optional(),
     focus: ViewFocusSchema.optional(),
   })
   .refine((args) => args.focus === undefined || supportsFocus(args.views ?? []), {
     path: ['focus'],
-    message: 'focus 不支持 interior 或 cutaway，请选斜视、立面或 top',
+    error: 'focus 不支持 interior 或 cutaway，请选斜视、立面或 top',
   });
 
 /** probe 单次最多查询的点数（与 tools/probe.ts 的 PROBE_MAX_POINTS 一致）。 */

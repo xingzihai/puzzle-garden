@@ -91,7 +91,7 @@ export const workerRequestSchema = z
   .object({
     id: z.int().positive(),
     code: z.string().refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_CODE_BYTES, {
-      message: `代码超过 ${String(MAX_CODE_BYTES)} 字节上限`,
+      error: `代码超过 ${String(MAX_CODE_BYTES)} 字节上限`,
     }),
   })
   .readonly();
@@ -204,7 +204,7 @@ export const overlapSchema = z
   .refine(
     (o) =>
       o.sampleDetail === undefined || (o.kind === 'cross-layer' && o.lostDecor !== undefined && o.sample !== undefined),
-    { message: 'sampleDetail 必须绑定跨层 lostDecor 的 sample' },
+    { error: 'sampleDetail 必须绑定跨层 lostDecor 的 sample' },
   )
   .readonly();
 export type OverlapReport = z.infer<typeof overlapSchema>;
@@ -261,7 +261,7 @@ export type ChildInput = z.infer<typeof childInputSchema>;
 export const runInputSchema = z
   .strictObject({
     code: z.string().refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_CODE_BYTES, {
-      message: `代码超过 ${String(MAX_CODE_BYTES)} 字节上限`,
+      error: `代码超过 ${String(MAX_CODE_BYTES)} 字节上限`,
     }),
     seed: z
       .int()

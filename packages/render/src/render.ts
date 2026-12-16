@@ -165,7 +165,7 @@ const requestSchema = z
       .array(viewNameSchema)
       .min(1)
       .max(VIEW_NAMES.length)
-      .refine((views) => new Set(views).size === views.length, { message: 'views 不能重复' }),
+      .refine((views) => new Set(views).size === views.length, { error: 'views 不能重复' }),
     width: z.number().int().min(256).max(4096),
     height: z.number().int().min(256).max(4096),
     framingBounds: framingBoundsSchema.optional(),

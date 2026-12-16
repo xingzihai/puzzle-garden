@@ -57,7 +57,7 @@ function focusPoint(end: 0 | 1) {
       (p): p is [number, number, number] =>
         p.length === 3 &&
         p.every((n, axis) => (axis === 1 ? n >= end && n <= Y_MAX + end : n >= XZ_MIN + end && n <= XZ_MAX + end)),
-      { message: 'focus 坐标超出可见世界范围，y 从 0 起' },
+      { error: 'focus 坐标超出可见世界范围，y 从 0 起' },
     );
 }
 

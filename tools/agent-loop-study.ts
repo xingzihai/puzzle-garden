@@ -1513,7 +1513,7 @@ export function parseV04Run(source: RunSource, root: string): ParsedRun | null {
       let spanX: number | null = null;
       let spanY: number | null = null;
       let spanZ: number | null = null;
-      if (c.bounds !== null && c.bounds.length === 6) {
+      if (c.bounds?.length === 6) {
         spanX = (c.bounds[3] ?? 0) - (c.bounds[0] ?? 0) + 1;
         spanY = (c.bounds[4] ?? 0) - (c.bounds[1] ?? 0) + 1;
         spanZ = (c.bounds[5] ?? 0) - (c.bounds[2] ?? 0) + 1;

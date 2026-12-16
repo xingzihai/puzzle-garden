@@ -915,11 +915,7 @@ function tableLeaves(spec: BuildSpec, must: Must): readonly MustClausePlan[] {
   const dims = parsed ?? (table === undefined ? undefined : furnitureDims(table));
   const eastWall = boundaryWalls(spec).east;
   const relation =
-    table === undefined
-      ? undefined
-      : eastWall !== null && table.bounds.max[0] === eastWall.bounds.min[0]
-        ? 'east-wall'
-        : 'not-east-wall';
+    table === undefined ? undefined : table.bounds.max[0] === eastWall?.bounds.min[0] ? 'east-wall' : 'not-east-wall';
   const referenceId = eastWall?.id ?? 'wall:east';
   const checkId = `check:furniture:${table?.id ?? 'missing-table'}`;
   const ref = `furniture:${table?.id ?? 'missing-table'}`;
@@ -1165,7 +1161,7 @@ function counterLeaves(spec: BuildSpec, must: Must): readonly MustClausePlan[] {
   const relation =
     counter === undefined
       ? undefined
-      : westWall !== null && counter.bounds.min[0] === westWall.bounds.max[0]
+      : counter.bounds.min[0] === westWall?.bounds.max[0]
         ? 'west-wall'
         : 'not-west-wall';
   const checkId = `check:furniture:${counter?.id ?? 'missing-counter'}`;

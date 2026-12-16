@@ -130,7 +130,7 @@ describe('checkCode 执行成功', () => {
     assert.match(result.text, /console（1 条）：\n {2}\[log\] hi$/);
     assert.ok(!result.text.includes('到不了'));
     assert.deepEqual(result.precheck, { kind: 'ok' });
-    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.ok(result.run?.kind === 'ok');
     assert.equal(result.run.cells, build.grid.size);
     assert.equal(result.run.hash, build.hash);
     assert.equal(result.run.overlaps.sameLayer, 1);
@@ -187,7 +187,7 @@ describe('checkCode 执行成功', () => {
     assert.equal(result.status, 'ok');
     assert.match(result.text, /包围盒 无，调用 0 次/);
     assert.match(result.text, /console（2 条）：\n {2}…另有 2 条被丢弃/);
-    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.ok(result.run?.kind === 'ok');
     assert.deepEqual(result.run.bounds, [0, 0, 0, 0, 0, 0]);
   });
   it('旧报告截断时 run.overlaps 仅记保留项的已知分类，工具明确省略数与分类未知', async () => {
@@ -196,7 +196,7 @@ describe('checkCode 执行成功', () => {
     const run: RunResult = { ...base, report: { ...base.report, overlapsTruncated: 4 } };
     const { deps } = depsOf({ run: () => Promise.resolve(run) });
     const result = await checkCode({ code: 'x', version: 2, seed: 0 }, deps);
-    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.ok(result.run?.kind === 'ok');
     assert.deepEqual(result.run.overlaps, { sameLayer: 1, crossLayer: 0 });
     assert.match(result.text, /覆盖：保留项同层替代 1 处 \/ 跨层覆盖 0 处/);
     assert.match(result.text, /覆盖明细省略 4 项，同层\/跨层分类未知/);
@@ -227,7 +227,7 @@ describe('checkCode 执行成功', () => {
     assert.match(result.text, /执行成功，但测量\/分析不可用：测量读取方块表失败/);
     assert.match(result.text, /执行成功，但门槛判定不可用：测量读取方块表失败/);
     assert.match(result.text, /console（1 条）：/);
-    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.ok(result.run?.kind === 'ok');
     assert.ok(result.apiCalls !== undefined);
   });
 
@@ -249,7 +249,7 @@ describe('checkCode 执行成功', () => {
     assert.equal(result.measures, undefined);
     assert.equal('gates' in result, false);
     assert.equal(result.archive, build.archive);
-    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.ok(result.run?.kind === 'ok');
     assert.match(result.text, /^第 v10 版：执行成功/);
     assert.match(result.text, /执行成功，但测量\/分析不可用：测量读取方块表失败/);
     assert.ok(!result.text.includes('门槛'));
@@ -264,7 +264,7 @@ describe('checkCode 执行成功', () => {
     assert.equal('gates' in result, false);
     assert.ok(result.measures !== undefined);
     assert.equal(result.archive, build.archive);
-    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.ok(result.run?.kind === 'ok');
     assert.match(result.text, /^第 v11 版：执行成功/);
     assert.match(result.text, /执行成功，但门槛判定不可用：/);
     assert.match(result.text, /测量（事实，不判合格）：/);
@@ -962,7 +962,7 @@ describe('checkCode 质量事实（仅报告，不改 gates / submit / status）
     assert.deepEqual(result.gates, baseline.gates);
     assert.ok(result.archive instanceof Uint8Array);
     assert.equal(result.archive, build.archive);
-    assert.ok(result.run !== null && result.run.kind === 'ok');
+    assert.ok(result.run?.kind === 'ok');
     const measures = result.measures;
     assert.ok(measures !== undefined);
     const quality = measures.quality;

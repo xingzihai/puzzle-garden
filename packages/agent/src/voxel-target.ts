@@ -151,10 +151,7 @@ export function resolveTarget(input: RunnerInput, deps: RunnerDeps | TargetRunne
           const version = draftVersion(state);
           const progress = progressNotice(state.progress, facts.nextTurn - 1) ?? undefined;
           const viewFreshness =
-            version !== null &&
-            state.lastCheck !== null &&
-            state.lastCheck.version === version &&
-            state.lastCheck.outcome === 'ok'
+            version !== null && state.lastCheck?.version === version && state.lastCheck.outcome === 'ok'
               ? { version, lastViewVersion: state.lastViewVersion }
               : undefined;
           const notice = formatFacts({

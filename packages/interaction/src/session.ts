@@ -351,8 +351,7 @@ export function reviewAcceptBlockers(
     if (must.status === 'met') return false;
     if (
       must.status === 'waived' &&
-      must.waiver !== null &&
-      must.waiver.mustId === must.requirementId &&
+      must.waiver?.mustId === must.requirementId &&
       must.waiver.designRevision === revision &&
       explicit.some((waiver) => waiver.mustId === must.requirementId)
     ) {
@@ -365,9 +364,7 @@ export function reviewAcceptBlockers(
 
 /** web/API 唯一可见的评审：必须与当前 build.runId 绑定；旧 run 的评审视为 stale。 */
 export function currentReview(state: SessionState): ReviewReport | null {
-  return state.review !== null && state.build !== null && state.review.buildRunId === state.build.runId
-    ? state.review
-    : null;
+  return state.build !== null && state.review?.buildRunId === state.build.runId ? state.review : null;
 }
 
 /** 只保留当前 revision 的豁免；新 revision 不继承旧 revision 的 waiver。 */

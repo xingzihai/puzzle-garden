@@ -484,14 +484,13 @@ async function restorePostReviewSession(
     // 若 run 目录已有 review.json，按同一 run 恢复，避免重启后 404。
     if (
       !hadStoredReview &&
-      state !== null &&
-      state.stage === 'post-review' &&
+      state?.stage === 'post-review' &&
       state.review === null &&
       state.build?.status === 'succeeded' &&
       buildRunRoot !== undefined
     ) {
       const persisted = await readPersistedRunReview(join(buildRunRoot, state.build.runId));
-      if (persisted !== null && persisted.buildRunId === state.build.runId) {
+      if (persisted?.buildRunId === state.build.runId) {
         try {
           const recovered = reduceSession(state, {
             kind: 'adoptBuildReview',
@@ -767,12 +766,7 @@ export class SessionManager {
     const pending = record.pendingDecision;
     // 评审后重新生成的 revision 没有 pendingDecision，但同样停在 review 等确认。
     const revisionState =
-      pending === null &&
-      record.state !== null &&
-      record.state.stage === 'review' &&
-      record.state.check?.passed === true
-        ? record.state
-        : null;
+      pending === null && record.state?.stage === 'review' && record.state.check?.passed === true ? record.state : null;
     if (pending === null && revisionState === null) {
       throw new HttpError(409, '当前会话不在等待确认。');
     }

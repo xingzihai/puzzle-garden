@@ -32,7 +32,7 @@ export const modelChildInputSchema = z
   .strictObject({
     protocol: z.literal(MODEL_CHILD_PROTOCOL_VERSION),
     code: z.string().refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_MODEL_CODE_BYTES, {
-      message: `代码超过 ${String(MAX_MODEL_CODE_BYTES)} 字节上限`,
+      error: `代码超过 ${String(MAX_MODEL_CODE_BYTES)} 字节上限`,
     }),
     seed: z
       .int()

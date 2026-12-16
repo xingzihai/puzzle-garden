@@ -42,13 +42,13 @@ export const COLOR_PATTERN = /^#[0-9a-f]{6}$/;
 const boundedNumber = z
   .number()
   .refine((value) => Number.isFinite(value) && Math.abs(value) <= ABS_MAX, {
-    message: `必须是绝对值 ≤ ${String(ABS_MAX)} 的有限数`,
+    error: `必须是绝对值 ≤ ${String(ABS_MAX)} 的有限数`,
   })
   .transform((value) => (value === 0 ? 0 : value));
 
 /** 有限浮点，位于 (0, ABS_MAX]；用于尺寸与缩放分量。 */
 const positiveNumber = z.number().refine((value) => Number.isFinite(value) && value > 0 && value <= ABS_MAX, {
-  message: `必须是 (0, ${String(ABS_MAX)}] 内的有限数`,
+  error: `必须是 (0, ${String(ABS_MAX)}] 内的有限数`,
 });
 
 const segmentCount = z.int().min(MIN_SEGMENTS).max(MAX_SEGMENTS);
