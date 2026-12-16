@@ -9,6 +9,7 @@
     "./capability-catalog": "./src/capability-catalog.ts",
     "./color": "./src/color.ts",
     "./load": "./src/load.ts",
+    "./optics": "./src/optics.ts",
     "./registry": "./src/registry.ts"
   },
   "dependencies": {

@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 41 条 run-7 must 的显式拆分规则集中在同一张表；拆文件会让 clause id 与 check id 漂移。 */
+/* 41 条 run-7 must 的显式拆分规则集中在同一张表；拆文件会让 clause id 与 check id 漂移。 */
 /**
  * Must Clause Compiler：把 BuildSpec.musts 拆成可独立测量 / 可独立报告的 clause。
  *
@@ -6,7 +6,7 @@
  * 把 must 目标与 BuildSpec 派生值并排记录，冲突时写 conflict，而不是静默通过。
  * 不负责：读文件、跑几何检查、调用模型或决定最终 met；本文件是确定性纯函数。
  */
-import { boundsSize, selectEntranceOpening } from '@pg/interaction/schema';
+import { boundsSize, buildDetailMustId, selectEntranceOpening } from '@pg/interaction/schema';
 import type { BuildSpec, BuildOpening } from '@pg/interaction/schema';
 
 import type {
@@ -915,11 +915,7 @@ function tableLeaves(spec: BuildSpec, must: Must): readonly MustClausePlan[] {
   const dims = parsed ?? (table === undefined ? undefined : furnitureDims(table));
   const eastWall = boundaryWalls(spec).east;
   const relation =
-    table === undefined
-      ? undefined
-      : eastWall !== null && table.bounds.max[0] === eastWall.bounds.min[0]
-        ? 'east-wall'
-        : 'not-east-wall';
+    table === undefined ? undefined : table.bounds.max[0] === eastWall?.bounds.min[0] ? 'east-wall' : 'not-east-wall';
   const referenceId = eastWall?.id ?? 'wall:east';
   const checkId = `check:furniture:${table?.id ?? 'missing-table'}`;
   const ref = `furniture:${table?.id ?? 'missing-table'}`;
@@ -1165,7 +1161,7 @@ function counterLeaves(spec: BuildSpec, must: Must): readonly MustClausePlan[] {
   const relation =
     counter === undefined
       ? undefined
-      : westWall !== null && counter.bounds.min[0] === westWall.bounds.max[0]
+      : counter.bounds.min[0] === westWall?.bounds.max[0]
         ? 'west-wall'
         : 'not-west-wall';
   const checkId = `check:furniture:${counter?.id ?? 'missing-counter'}`;
@@ -1383,6 +1379,72 @@ function genericFurniture(spec: BuildSpec, must: Must): readonly MustClausePlan[
   return null;
 }
 
+function detailProjectedRefs(spec: BuildSpec, detail: BuildSpec['details'][number]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (ref: string): void => {
+    if (seen.has(ref) || out.length >= 50) return;
+    seen.add(ref);
+    out.push(ref);
+  };
+  for (const reference of detail.elementIds) {
+    if (
+      reference === 'roof' ||
+      reference.startsWith('opening:') ||
+      reference.startsWith('furniture:') ||
+      reference.startsWith('check:')
+    ) {
+      push(reference);
+      continue;
+    }
+    if (reference.startsWith('material:') || reference.startsWith('site:')) continue;
+    const element = spec.elements.find((candidate) => candidate.id === reference);
+    if (element !== undefined) {
+      if (element.kind === 'wall' || element.kind === 'column') push(`wall:${element.level}`);
+      else if (element.kind === 'slab') push(`slab:${element.level}`);
+      else if (element.kind === 'roof') push('roof');
+      else if (element.kind === 'furniture') push(`furniture:${element.id}`);
+      continue;
+    }
+    const opening = spec.openings.find((candidate) => candidate.id === reference);
+    if (opening !== undefined) {
+      push(`opening:${opening.id}`);
+      continue;
+    }
+    const furniture = spec.interiors
+      .flatMap((interior) => interior.furnitureSpecs)
+      .find((candidate) => candidate.id === reference);
+    if (furniture !== undefined) push(`furniture:${furniture.id}`);
+  }
+  return out;
+}
+
+/**
+ * detail-* must 来自 scheme.details（priority=must）：保留其关联对象引用与 linkScope 诊断，
+ * 但没有专用几何检查器，仍是 qualitative unverified，不把对象存在伪装成细部满足。
+ */
+function detailLeaves(spec: BuildSpec, must: Must): readonly MustClausePlan[] | null {
+  if (!must.id.startsWith('detail-')) return null;
+  const detail = spec.details.find((candidate) => buildDetailMustId(candidate.id) === must.id);
+  if (detail === undefined) return null;
+  const refs = detailProjectedRefs(spec, detail);
+  return [
+    leaf(must, {
+      kind: 'qualitative',
+      suffix: 'detail',
+      target: null,
+      check: check('qualitative', `check:qualitative:${must.id}:detail`, refs, {
+        metric: 'detail',
+        detailId: detail.id,
+        linkScope: detail.linkScope ?? 'declared',
+      }),
+      reason: `detail ${detail.id} 需要按细部说明人工 / 看图核对（linkScope=${
+        detail.linkScope ?? 'declared'
+      }，关联对象 ${String(refs.length)} 个）`,
+    }),
+  ];
+}
+
 function genericLeaves(spec: BuildSpec, must: Must): readonly MustClausePlan[] {
   // 预算的“不超过”是上限关系，不是对象否定项；先走预算规则。
   const budget = genericBudget(spec, must);
@@ -1506,6 +1568,8 @@ function compileExplicit(spec: BuildSpec, must: Must): readonly MustClausePlan[]
 /** deterministic：输入同一 BuildSpec，输出逐字节相同的计划；不读文件、不加时间戳。 */
 export function compileMustClauses(spec: BuildSpec): MustClausePlanFile {
   const groups = spec.musts.map((must) => {
+    const detail = detailLeaves(spec, must);
+    if (detail !== null) return group(must, detail);
     const explicit = compileExplicit(spec, must);
     return group(must, explicit ?? genericLeaves(spec, must));
   });

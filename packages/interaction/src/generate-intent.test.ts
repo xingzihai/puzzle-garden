@@ -509,7 +509,7 @@ test('tool 模式空 arguments：repair 失败时诊断保留首轮 rawArguments
       assert.ok(previous.rawArguments !== undefined);
       assert.equal(previous.rawArguments[0]?.text, '');
       assert.equal(previous.reasoningContent, '首轮思考');
-      assert.equal(previous.argumentChars, 2);
+      assert.equal(previous.argumentChars, 0);
       assert.equal(previous.usage?.total_tokens, 150);
       return true;
     },
@@ -772,6 +772,28 @@ test('真实 raw fixture：模型 patch 修房间 / adjacency / 家具后 strict
   const brief = compileBuildBrief(result.scheme, requirements);
   assert.deepEqual(lintBrief(brief, requirements), []);
   assert.ok(renderPreviewBundle(result.scheme).files.length >= 5);
+});
+
+test('用户提出具体度数、坡比或修订目标时，不自动改写意图坡度', async () => {
+  const requirements = exampleRequirements();
+  const host = createIntentHost(requirements);
+  assert.equal(host.allowRoofPitchCalibration, true);
+  for (const value of ['30°', '三十度', '1:2', '50%']) {
+    const specified = createIntentHost({
+      ...requirements,
+      constraints: [
+        ...requirements.constraints,
+        { id: 'pitch', kind: 'dimension', hard: true, text: '双坡屋面坡度', value, source: 'user' },
+      ],
+    });
+    assert.equal(specified.allowRoofPitchCalibration, false);
+  }
+  const original = exampleIntent();
+  const client = scriptedClient(() => ({ ...original, roof: { ...original.roof, pitchDegrees: 35 } }));
+  const result = await proposeIntent(client, requirements, host, { feedback: '屋面坡度须为 35°。' });
+  assert.equal(result.intent.roof.pitchDegrees, 35);
+  assert.equal(result.scheme.roof.pitchDegrees, 35);
+  assert.ok(result.warnings.some((w) => w.code === 'roof-pitch-unrepresentable'));
 });
 
 test('宿主 sourceRequirements 不一致时在调用模型前失败', async () => {

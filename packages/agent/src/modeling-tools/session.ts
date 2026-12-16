@@ -15,8 +15,10 @@ import type { ModelExecution } from '@pg/sandbox/modeling';
 import type { Ref, StopReason } from '@pg/store/events';
 import type { RunWriter } from '@pg/store/run-dir';
 
+import { isAbortError, raceWithAbort } from '../abort.ts';
 import type { ToolCallSummary } from '../guards/types.ts';
 import { viewAllowed } from '../guards/image.ts';
+import { normalizeToolCalls } from '../tool-calls.ts';
 import { editCode, lineCount, readCode, windowBlocksWrite, writeCode } from '../tools/code-edit.ts';
 import type { Draft, Edit } from '../tools/code-edit.ts';
 import type { ViewContentPart } from '../tools/view.ts';
@@ -28,6 +30,16 @@ import type { ModelToolName } from './schemas.ts';
 export const NOT_EXECUTED_INVALID_JSON = '参数不是合法 JSON（可能被输出上限截断），没有执行。';
 export const NOT_EXECUTED_SUBMITTED = '已提交，未执行';
 export const VIEW_SUPERSEDED = '本轮已有看图请求，以最后一次为准。';
+export const MODEL_TOOL_ABORTED_TEXT = '工具执行被中止（cancelled），结果未计入。';
+export const MODEL_NOT_EXECUTED_CANCELLED = '本轮已取消（cancelled），未执行。';
+function notExecutedStopped(reason: StopReason): string {
+  return `本轮已停止（${reason}），未执行。`;
+}
+
+/** 用函数读取避免 TS 在 await 后沿用旧的 aborted=false 收窄。 */
+function signalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
 export const NO_RENDERER =
   '本运行没有配置模型渲染器：view_model 不可用，没有看图（不是模型没有内容，而是宿主未接渲染）。';
 
@@ -82,7 +94,7 @@ export interface ModelState {
 
 export function initialModelState(seedCode?: string): ModelState {
   return {
-    draft: seedCode === undefined || seedCode === '' ? { code: '', version: 0 } : { code: seedCode, version: 1 },
+    draft: seedCode === undefined || seedCode.trim() === '' ? { code: '', version: 0 } : { code: seedCode, version: 1 },
     lastOk: null,
     lastCheck: null,
     lastViewVersion: null,
@@ -136,6 +148,9 @@ export interface ModelToolContext {
   readonly render?: ModelRender;
   readonly cache: Map<string, readonly RenderedModelView[]>;
   readonly signal?: AbortSignal;
+  /** 回放取消触发点（工具分发前 / 进入执行前）。 */
+  readonly onToolBeforeCall?: (index: number, callId: string) => void;
+  readonly onToolBeforeExecute?: (index: number, callId: string) => void;
 }
 
 export interface ModelTurn {
@@ -189,9 +204,12 @@ async function runModel(state: ModelState, ctx: ModelToolContext, out: Mutable):
   try {
     execution = await ctx.execute(code, options);
   } catch (error) {
-    // 外部取消（runner 的 deps.signal）不是宿主缺陷：归 aborted + cancelled，不记 internal-error。
-    const aborted = ctx.signal?.aborted === true;
-    const status = aborted ? 'aborted' : 'internal-error';
+    // 外部取消（runner 的 deps.signal）不是宿主缺陷：不记录 model.check、不更新 lastCheck。
+    if (signalAborted(ctx.signal)) {
+      out.stop = 'cancelled';
+      return { status: 'aborted', text: '执行被中止（cancelled）。' };
+    }
+    const status = 'internal-error';
     const resultRef = blob(ctx.store, JSON.stringify({ kind: status, message: errorText(error) }));
     ctx.store.append('model.check', ctx.turn, {
       codeVersion: version,
@@ -201,11 +219,18 @@ async function runModel(state: ModelState, ctx: ModelToolContext, out: Mutable):
       result: resultRef,
     });
     state.lastCheck = { version, outcome: 'not-finished' };
-    out.stop = aborted ? 'cancelled' : 'internal-error';
+    out.stop = 'internal-error';
     return {
       status,
-      text: aborted ? '执行被中止（cancelled）。' : `执行宿主异常（internal-error）：${errorText(error)}`,
+      text: `执行宿主异常（internal-error）：${errorText(error)}`,
     };
+  }
+
+  if (signalAborted(ctx.signal)) {
+    // 取消/墙钟发生在执行期间：无论底层返回成功还是失败，都不算本次结果，
+    // 不写 model.check、不更新 lastOk/lastCheck。
+    out.stop = 'cancelled';
+    return { status: 'aborted', text: '执行被中止（cancelled）。' };
   }
 
   const resultRef = blob(ctx.store, JSON.stringify(summarize(execution)));
@@ -282,35 +307,44 @@ function toRendered(image: ModelRenderImage): RenderedModelView {
 }
 
 async function runView(state: ModelState, ctx: ModelToolContext, out: Mutable): Promise<Done> {
+  if (signalAborted(ctx.signal)) {
+    out.stop ??= 'cancelled';
+    return { status: 'aborted', text: '看图被中止（cancelled）。' };
+  }
   if (ctx.render === undefined) return { status: 'no-renderer', text: NO_RENDERER };
   const ok = state.lastOk;
   if (ok === null) return { status: 'no-document', text: '还没有执行成功的版本，先 run_model。' };
   if (!viewAllowed(ctx.budget.imageBytes)) {
-    return { status: 'image-budget', text: '累计图片已超过上限，view_model 不再可用。' };
+    return { status: 'image-budget', text: '当前保留图片已超过上限，view_model 不再可用。' };
   }
   let views = ctx.cache.get(ok.documentHash);
   if (views === undefined) {
     let rendered: readonly ModelRenderImage[];
     try {
-      rendered = await ctx.render(ok.document, ctx.signal === undefined ? undefined : { signal: ctx.signal });
+      const renderPromise = ctx.render(ok.document, ctx.signal === undefined ? undefined : { signal: ctx.signal });
+      rendered = await raceWithAbort(renderPromise, ctx.signal, '看图被中止');
     } catch (error) {
       // 外部取消不是宿主缺陷；render 的 AbortError 与 signal 已中止都归 cancelled。
-      if (ctx.signal?.aborted === true) {
+      if (signalAborted(ctx.signal) || isAbortError(error)) {
         out.stop = 'cancelled';
         return { status: 'aborted', text: '看图被中止（cancelled）。' };
       }
       out.stop = 'internal-error';
       return { status: 'internal-error', text: `渲染宿主异常（internal-error）：${errorText(error)}` };
     }
-    if (ctx.signal?.aborted === true) {
+    if (signalAborted(ctx.signal)) {
       out.stop = 'cancelled';
       return { status: 'aborted', text: '看图被中止（cancelled）。' };
     }
     views = rendered.map(toRendered);
     ctx.cache.set(ok.documentHash, views);
+  } else if (signalAborted(ctx.signal)) {
+    out.stop = 'cancelled';
+    return { status: 'aborted', text: '看图被中止（cancelled）。' };
   }
   out.images.push(
     ...views.flatMap((v): ViewContentPart[] => [
+      // 标签保持“模型视图 X”；view-retention 同时解析该前缀与 overall/top/side 等草模视角名。
       { type: 'text', text: `模型视图 ${v.name}` },
       { type: 'image_url', image_url: { url: v.dataUrl } },
     ]),
@@ -474,23 +508,28 @@ function issuesText(issues: readonly { readonly path: readonly PropertyKey[]; re
 
 /**
  * 按序执行一个响应里的全部草模工具调用。`invalidIndices` 是 client 替换成 "{}" 的截断参数下标（C12）。
- * 每个调用前先看 `ctx.signal`：已中止就不再执行剩余调用（含 submit），直接以 cancelled 停止；
- * 这样同一轮里某个工具执行期间被中止后，后面的写 / 提交也不会在截止后继续。遇到宿主缺陷（stop）时同理立即返回。
+ * 每个调用前后检查 `ctx.signal`：已中止就拒绝该调用及后续调用（含 submit），但仍按原顺序补齐
+ * tool.call/tool.result 与 tool 消息（状态 cancelled/stopped），保证消息配对与事件一致。
+ * 遇到宿主缺陷（`stop`）或提交后同理：不执行剩余调用，但补齐对应消息与事件。
  */
 export async function runModelToolCalls(
   calls: readonly ToolCall[],
   invalidIndices: ReadonlySet<number>,
   state: ModelState,
   ctx: ModelToolContext,
+  precomputedErrors?: ReadonlyMap<number, string>,
 ): Promise<ModelTurn> {
+  const prepared = normalizeToolCalls(calls);
+  const safeCalls = prepared.calls;
+  const errors = new Map<number, string>(prepared.errors);
+  if (precomputedErrors !== undefined) {
+    for (const [index, message] of precomputedErrors) errors.set(index, message);
+  }
   const out: Mutable = { toolMessages: [], images: [], summaries: [], measures: null, stop: null, submitted: false };
-  const lastView = calls.findLastIndex((c) => c.function.name === 'view_model');
-  for (const [index, call] of calls.entries()) {
-    // 轮内每个 tool 之前检查一次：信号已中止就不执行该调用，不写 tool.call/result，也不接受提交。
-    if (ctx.signal?.aborted === true) {
-      out.stop = 'cancelled';
-      break;
-    }
+  const lastView = safeCalls.findLastIndex((c) => c.function.name === 'view_model');
+  let hostError: unknown;
+  let hasHostError = false;
+  for (const [index, call] of safeCalls.entries()) {
     const started = ctx.clock();
     const { name, arguments: raw } = call.function;
     let parsed: unknown;
@@ -506,9 +545,16 @@ export async function runModelToolCalls(
     const checked = known && parse === 'ok' ? MODEL_TOOL_ARGS[name].safeParse(parsed) : null;
     if (parse === 'ok' && checked?.success !== true) parse = 'invalid-args';
     ctx.store.append('tool.call', ctx.turn, { callId: call.id, name, arguments: blob(ctx.store, raw), parse });
+    ctx.onToolBeforeCall?.(index, call.id);
 
+    const callError = errors.get(index);
     let done: Done;
     if (state.submitted !== null) done = { status: 'skipped-submitted', text: NOT_EXECUTED_SUBMITTED };
+    else if (out.stop !== null) done = { status: 'stopped', text: notExecutedStopped(out.stop) };
+    else if (signalAborted(ctx.signal)) {
+      out.stop = 'cancelled';
+      done = { status: 'cancelled', text: MODEL_NOT_EXECUTED_CANCELLED };
+    } else if (callError !== undefined) done = { status: 'invalid-tool-call', text: callError };
     else if (parse === 'invalid-json') done = { status: 'invalid-json', text: NOT_EXECUTED_INVALID_JSON };
     else if (!known) {
       done = {
@@ -520,7 +566,26 @@ export async function runModelToolCalls(
     } else if (name === 'write_code' && windowBlocksWrite(state.draft, ctx.budget.inWindow)) {
       done = { status: 'window-blocked', text: MODEL_WINDOW_BLOCKED };
     } else {
-      done = await executeTool(name, checked.data, call, index === lastView, state, ctx, out);
+      try {
+        ctx.onToolBeforeExecute?.(index, call.id);
+        done = await executeTool(name, checked.data, call, index === lastView, state, ctx, out);
+      } catch (error) {
+        if (isAbortError(error) || signalAborted(ctx.signal)) {
+          out.stop ??= 'cancelled';
+          done = { status: 'cancelled', text: MODEL_TOOL_ABORTED_TEXT };
+        } else {
+          // 宿主缺陷：为当前调用写可读 error 结果并补齐后续调用配对，最后仍把原异常交回 runner。
+          out.stop = 'internal-error';
+          if (!hasHostError) {
+            hasHostError = true;
+            hostError = error;
+          }
+          done = { status: 'internal-error', text: `工具执行异常（internal-error）：${errorText(error)}` };
+        }
+      }
+      if (signalAborted(ctx.signal) && out.stop === null) {
+        out.stop = 'cancelled';
+      }
     }
     ctx.store.append('tool.result', ctx.turn, {
       callId: call.id,
@@ -530,9 +595,9 @@ export async function runModelToolCalls(
       wallMs: Math.max(0, Math.round(ctx.clock() - started)),
     });
     out.toolMessages.push({ role: 'tool', tool_call_id: call.id, content: done.text });
-    out.summaries.push({ name, arguments: raw, result: done.text });
-    if (out.stop !== null) break;
+    out.summaries.push({ name, arguments: raw, result: done.text, status: done.status });
   }
+  if (hasHostError) throw hostError;
   return {
     toolMessages: out.toolMessages,
     images: out.images,

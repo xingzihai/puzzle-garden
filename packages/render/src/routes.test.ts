@@ -4,7 +4,7 @@ import { test } from 'node:test';
 
 import { routeRequest } from './routes.ts';
 
-test('白名单 10 个路径各返回正确资源键与 Content-Type', () => {
+test('白名单 13 个路径各返回正确资源键与 Content-Type', () => {
   const cases: readonly [string, string, string][] = [
     ['http://render.invalid/', 'index', 'text/html; charset=utf-8'],
     ['http://render.invalid/src/page/main.ts', 'main', 'text/javascript; charset=utf-8'],
@@ -14,6 +14,9 @@ test('白名单 10 个路径各返回正确资源键与 Content-Type', () => {
     ['http://render.invalid/src/model-pack.ts', 'model-pack', 'text/javascript; charset=utf-8'],
     ['http://render.invalid/three/three.module.js', 'three', 'text/javascript; charset=utf-8'],
     ['http://render.invalid/three/three.core.js', 'three-core', 'text/javascript; charset=utf-8'],
+    ['http://render.invalid/src/exposure.ts', 'exposure', 'text/javascript; charset=utf-8'],
+    ['http://render.invalid/src/page/lighting.ts', 'lighting', 'text/javascript; charset=utf-8'],
+    ['http://render.invalid/lighting.bin', 'lighting-bin', 'application/octet-stream'],
     ['http://render.invalid/scene.bin', 'scene-bin', 'application/octet-stream'],
     ['http://render.invalid/model-pack.bin', 'model-pack-bin', 'application/octet-stream'],
   ];

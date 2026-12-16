@@ -204,10 +204,13 @@ test('宿主支持 outdoorZone 家具：示例平台长凳展开为 zone 室内�
     interior.furnitureSpecs.map((spec) => spec.id),
     ['f-terrace-bench'],
   );
-  assert.deepEqual(interior.furnitureSpecs[0]?.bounds, {
-    min: [6, 0, 10],
-    max: [8, 1, 11],
+  const [bench] = interior.furnitureSpecs;
+  assert.ok(bench);
+  assert.deepEqual(bench.bounds, {
+    min: [6, 1, 10],
+    max: [8, 2, 11],
   });
+  assert.equal(bench.bounds.min[1], zone.bounds.max[1], '长凳必须放在铺面之上');
   assert.equal(resolved.scheme.interiors.find((entry) => entry.spaceId === 'tea')?.furnitureSpecs.length, 3);
   assert.equal(resolved.facts.counts.furniture, 4);
   assert.equal(

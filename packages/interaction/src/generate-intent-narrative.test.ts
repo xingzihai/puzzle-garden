@@ -66,6 +66,20 @@ function narrativeResponse(
   };
 }
 
+function submittedResponse(name: string, value: unknown): ChatResponse {
+  return {
+    id: `resp-${name}`,
+    model: 'deepseek-flash',
+    systemFingerprint: null,
+    message: { role: 'assistant', content: null, tool_calls: [call(name, JSON.stringify(value))] },
+    rawArguments: [],
+    finishReason: 'tool_calls',
+    usage: USAGE,
+    usageMismatch: false,
+    timing: { firstByteMs: 0, firstTokenMs: 0, totalMs: 0 },
+  };
+}
+
 function messageText(request: ChatRequest, index: number): string {
   const content = request.messages[index]?.content;
   if (typeof content === 'string') return content;
@@ -154,6 +168,112 @@ test('叙事失败降级：记录 narrative-skipped，仍完成严格 JSON 与�
     ['intent'],
   );
   assert.equal(result.scheme.meta.id, 'scheme-narrative-skip');
+});
+
+test('修订轮默认跳过叙事，显式开启仍调用；缺省 revision 按首版；tool 默认不变', async () => {
+  const requirements = exampleRequirements();
+  const requests: ChatRequest[] = [];
+  const client: ChatClient = {
+    complete(request) {
+      requests.push(request);
+      if (request.tools[0]?.function.name === INTENT_NARRATIVE_TOOL_NAME) {
+        return Promise.resolve({ kind: 'ok', response: narrativeResponse('修订叙事。') });
+      }
+      return Promise.resolve({ kind: 'ok', response: contentOnlyResponse(INTENT_TOOL_NAME, exampleIntent()) });
+    },
+  };
+
+  // revision=2 默认只发严格 JSON，不额外发 thinking 叙事。
+  const hostRev2 = createIntentHost(requirements, { schemeId: 'scheme-rev2', revision: 2 });
+  const skipped = await proposeIntent(client, requirements, hostRev2, { outputMode: 'content-json' });
+  assert.equal(requests.length, 1);
+  const skippedRequest = requests[0];
+  assert.ok(skippedRequest !== undefined);
+  assert.equal(skippedRequest.tools.length, 0);
+  assert.deepEqual(skippedRequest.thinking, { type: 'disabled' });
+  assert.deepEqual(
+    skipped.stageDiagnostics.map((item) => item.stage),
+    ['intent'],
+  );
+  assert.equal(
+    skipped.warnings.some((warning) => warning.code === 'narrative-skipped'),
+    false,
+  );
+  assert.equal(messageText(skippedRequest, 1).includes('设计叙事（只作上下文，不进入 JSON）'), false);
+
+  // revision=2 显式 narrative:true 仍会调用，并保留 narrativeMaxTokens。
+  requests.length = 0;
+  const forced = await proposeIntent(client, requirements, hostRev2, {
+    outputMode: 'content-json',
+    narrative: true,
+    narrativeMaxTokens: 2_048,
+  });
+  assert.equal(requests.length, 2);
+  const narrativeRequest = requests[0];
+  const forcedIntentRequest = requests[1];
+  assert.ok(narrativeRequest !== undefined && forcedIntentRequest !== undefined);
+  assert.equal(narrativeRequest.tools[0]?.function.name, INTENT_NARRATIVE_TOOL_NAME);
+  assert.equal(narrativeRequest.max_tokens, 2_048);
+  assert.deepEqual(narrativeRequest.thinking, { type: 'enabled' });
+  assert.deepEqual(
+    forced.stageDiagnostics.map((item) => item.stage),
+    ['narrative', 'intent'],
+  );
+  assert.ok(messageText(forcedIntentRequest, 1).includes('修订叙事。'));
+
+  // revision 缺省（createIntentHost 不传 revision）默认为首版 rev1，默认开启叙事。
+  requests.length = 0;
+  const defaultHost = createIntentHost(requirements, { schemeId: 'scheme-default-revision' });
+  assert.equal(defaultHost.revision, 1);
+  const defaultResult = await proposeIntent(client, requirements, defaultHost, { outputMode: 'content-json' });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(
+    defaultResult.stageDiagnostics.map((item) => item.stage),
+    ['narrative', 'intent'],
+  );
+
+  // tool 模式默认行为不变：无论 revision，都不额外调用叙事。
+  const toolRequests: ChatRequest[] = [];
+  const toolClient: ChatClient = {
+    complete(request) {
+      toolRequests.push(request);
+      return Promise.resolve({ kind: 'ok', response: submittedResponse(INTENT_TOOL_NAME, exampleIntent()) });
+    },
+  };
+  await proposeIntent(toolClient, requirements, hostRev2, { outputMode: 'tool' });
+  assert.equal(toolRequests.length, 1);
+  const toolRequest = toolRequests[0];
+  assert.ok(toolRequest !== undefined);
+  assert.equal(toolRequest.tools[0]?.function.name, INTENT_TOOL_NAME);
+});
+
+test('修订轮默认跳过叙事，同时把 previousSelfCheck 传入定向修订段', async () => {
+  const requirements = exampleRequirements();
+  const host = createIntentHost(requirements, { schemeId: 'scheme-rev-selfcheck', revision: 2 });
+  const requests: ChatRequest[] = [];
+  const client: ChatClient = {
+    complete(request) {
+      requests.push(request);
+      return Promise.resolve({ kind: 'ok', response: contentOnlyResponse(INTENT_TOOL_NAME, exampleIntent()) });
+    },
+  };
+  const result = await proposeIntent(client, requirements, host, {
+    outputMode: 'content-json',
+    previousIntent: exampleIntent(),
+    feedback: '喝茶区空房补家具。',
+    previousSelfCheck: '体量：占地 12×10m，1 层\n室内：记录 0，家具 0 件，空房/无家具 1（喝茶区）',
+  });
+  assert.equal(requests.length, 1);
+  const request = requests[0];
+  assert.ok(request !== undefined);
+  const user = messageText(request, 1);
+  assert.match(user, /上一版方案事实自检/);
+  assert.ok(user.includes('空房/无家具 1（喝茶区）'));
+  assert.match(user, /对照上一版自检事实/);
+  assert.equal(
+    result.stageDiagnostics.some((item) => item.stage === 'narrative'),
+    false,
+  );
 });
 
 test('content-json repair 继承完整 schema / thinking disabled，并拒绝整段 /site、/program', async () => {

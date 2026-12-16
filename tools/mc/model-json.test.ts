@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { resolveModel, rotateModelBoxes } from './model-json.ts';
-import type { ModelReader } from './model-json.ts';
+import type { ModelBox, ModelReader } from './model-json.ts';
 
 const files: Record<string, string> = {
   'assets/minecraft/models/block/block.json': '{}',
@@ -77,4 +77,43 @@ test('parent 循环明确报错', () => {
   const loop: ModelReader = (path) =>
     path.endsWith('a.json') ? JSON.stringify({ parent: 'block/b' }) : JSON.stringify({ parent: 'block/a' });
   assert.throws(() => resolveModel('block/a', loop), /循环/);
+});
+
+test('局部面默认 UV 随朝向换轴，四次四分之一转还原模型和 UV，缓存不变', () => {
+  const source: ModelReader = () =>
+    JSON.stringify({
+      elements: [
+        {
+          from: [1, 2, 3],
+          to: [6, 7, 9],
+          faces: Object.fromEntries(
+            ['north', 'south', 'east', 'west', 'up', 'down'].map((f) => [f, { texture: 'block/' + f }]),
+          ),
+        },
+      ],
+    });
+  const model = resolveModel('block/part', source);
+  assert.ok(model);
+  const original = structuredClone(model.boxes);
+  assert.deepEqual(
+    model.boxes[0]?.faces.map((face) => face?.uv),
+    [
+      [7, 9, 13, 14],
+      [3, 9, 9, 14],
+      [1, 3, 6, 9],
+      [1, 7, 6, 13],
+      [1, 9, 6, 14],
+      [10, 9, 15, 14],
+    ],
+  );
+  for (const axis of ['x', 'y'] as const)
+    for (const uvlock of [true, false]) {
+      let boxes: readonly ModelBox[] = model.boxes;
+      for (let i = 0; i < 4; i++) boxes = rotateModelBoxes(boxes, axis, 90, uvlock);
+      assert.deepEqual(boxes, original);
+    }
+  assert.deepEqual(rotateModelBoxes(model.boxes, 'y', 90, true)[0]?.faces[2]?.uv, [7, 1, 13, 6]);
+  assert.equal(rotateModelBoxes(model.boxes, 'y', 90)[0]?.faces[2]?.rotation, 3);
+  assert.deepEqual(model.boxes, original);
+  assert.throws(() => rotateModelBoxes(model.boxes, 'y', 45), /90°/);
 });

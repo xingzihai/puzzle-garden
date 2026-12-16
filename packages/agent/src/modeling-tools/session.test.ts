@@ -562,7 +562,7 @@ it('execute 返回 aborted → stop cancelled，不记 internal-error', async ()
   assert.equal(eventsOf(openRunDir(h.store.dir).events(), 'model.check').at(-1)?.body.status, 'aborted');
 });
 
-it('signal 在 execute 期间被中止且 execute 抛错 → cancelled，不记 internal-error', async () => {
+it('signal 在 execute 期间被中止且 execute 抛错 → cancelled，不写 model.check/不更新 lastCheck', async () => {
   const controller = new AbortController();
   const h = harness({
     code: 'const a = 1;',
@@ -574,9 +574,9 @@ it('signal 在 execute 期间被中止且 execute 抛错 → cancelled，不记 
   });
   const turn = await runModelToolCalls([call('run_model', {})], new Set(), h.state, h.ctx);
   assert.equal(turn.stop, 'cancelled');
-  const status = eventsOf(openRunDir(h.store.dir).events(), 'model.check').at(-1)?.body.status;
-  assert.equal(status, 'aborted');
-  assert.notEqual(status, 'internal-error');
+  assert.equal(eventsOf(openRunDir(h.store.dir).events(), 'model.check').length, 0);
+  assert.equal(h.state.lastCheck, null);
+  assert.equal(h.state.lastOk, null);
 });
 
 it('render 收到 signal；中止时 stop cancelled', async () => {
@@ -607,26 +607,39 @@ it('当前成功快照的 codeHash 被改动（非法）时 submit 拒绝', asyn
   assert.match(turn.toolMessages[0]?.content ?? '', /代码已改动/);
 });
 
-it('已中止时整轮调用都不执行：不写 tool.call/result，stop cancelled', async () => {
+it('已中止时整轮调用都不执行，但仍补齐 tool 消息/tool.call/result 配对', async () => {
   const controller = new AbortController();
   controller.abort();
   const h = harness({ code: 'const a = 1;', signal: controller.signal });
   const turn = await runModelToolCalls(
-    [call('write_code', { code: 'x' }), call('run_model', {}), call('submit_model', { note: 'n' })],
+    [call('write_code', { code: 'x' }, 'c0'), call('run_model', {}, 'c1'), call('submit_model', { note: 'n' }, 'c2')],
     new Set(),
     h.state,
     h.ctx,
   );
   assert.equal(turn.stop, 'cancelled');
   assert.equal(turn.submitted, false);
-  assert.equal(turn.toolMessages.length, 0);
-  assert.equal(turn.summaries.length, 0);
+  assert.deepEqual(
+    turn.toolMessages.map((m) => m.tool_call_id),
+    ['c0', 'c1', 'c2'],
+  );
+  assert.equal(turn.toolMessages[0]?.content, '本轮已取消（cancelled），未执行。');
+  assert.match(turn.toolMessages[1]?.content ?? '', /本轮已停止（cancelled），未执行/);
+  assert.equal(turn.summaries.length, 3);
   assert.equal(h.state.draft.version, 1, 'write_code 不应执行');
-  // 整轮被拦：连 tool.call/result 都不写，事件文件都没建。
-  assert.equal(existsSync(join(h.store.dir, 'events.jsonl')), false);
+  const events = openRunDir(h.store.dir).events();
+  assert.equal(events.filter((e) => e.type === 'tool.call').length, 3);
+  assert.deepEqual(
+    events.filter((e) => e.type === 'tool.result').map((e) => e.body.status),
+    ['cancelled', 'stopped', 'stopped'],
+  );
+  assert.equal(
+    events.some((e) => e.type === 'submit' || e.type === 'model.check'),
+    false,
+  );
 });
 
-it('execute 返回成功前被中止：后续 submit 不执行、不 accepted、stop cancelled', async () => {
+it('execute 返回成功前被中止：不记成功快照，后续 submit 不执行但有配对结果', async () => {
   const controller = new AbortController();
   const h = harness({
     code: 'const a = 1;',
@@ -637,18 +650,171 @@ it('execute 返回成功前被中止：后续 submit 不执行、不 accepted、
     },
   });
   const turn = await runModelToolCalls(
-    [call('run_model', {}), call('submit_model', { note: 'n' })],
+    [call('run_model', {}, 'c0'), call('submit_model', { note: 'n' }, 'c1')],
     new Set(),
     h.state,
     h.ctx,
   );
   assert.equal(turn.stop, 'cancelled');
   assert.equal(turn.submitted, false);
-  // run_model 已执行并回消息，但 submit 在下一 tool 前被拦下。
-  assert.equal(turn.toolMessages.length, 1);
-  assert.equal(turn.toolMessages[0]?.tool_call_id, 'run_model');
+  assert.deepEqual(
+    turn.toolMessages.map((m) => m.tool_call_id),
+    ['c0', 'c1'],
+  );
+  assert.equal(turn.toolMessages[0]?.content, '执行被中止（cancelled）。');
+  assert.match(turn.toolMessages[1]?.content ?? '', /本轮已停止（cancelled），未执行/);
   const events = openRunDir(h.store.dir).events();
-  assert.equal(events.filter((e) => e.type === 'tool.result').length, 1);
+  assert.deepEqual(
+    events.filter((e) => e.type === 'tool.result').map((e) => e.body.status),
+    ['aborted', 'stopped'],
+  );
   assert.equal(events.filter((e) => e.type === 'submit').length, 0);
-  assert.equal(events.filter((e) => e.type === 'model.check').at(-1)?.body.status, 'ok');
+  assert.equal(events.filter((e) => e.type === 'model.check').length, 0);
+  assert.equal(h.state.lastOk, null, '取消后不得留下成功快照');
+  assert.equal(h.state.lastCheck, null, '取消后不得更新 lastCheck');
+});
+
+it('execute 返回非 ok 结果前被中止：同样不写 model.check/不更新 lastCheck', async () => {
+  const controller = new AbortController();
+  const h = harness({
+    code: 'const a = 1;',
+    signal: controller.signal,
+    execute: () => {
+      controller.abort();
+      return Promise.resolve(buildError());
+    },
+  });
+  const turn = await runModelToolCalls(
+    [call('run_model', {}, 'c0'), call('submit_model', { note: 'n' }, 'c1')],
+    new Set(),
+    h.state,
+    h.ctx,
+  );
+  assert.equal(turn.stop, 'cancelled');
+  assert.equal(turn.submitted, false);
+  assert.equal(turn.toolMessages[0]?.content, '执行被中止（cancelled）。');
+  assert.match(turn.toolMessages[1]?.content ?? '', /本轮已停止（cancelled），未执行/);
+  const events = openRunDir(h.store.dir).events();
+  assert.deepEqual(
+    events.filter((e) => e.type === 'tool.result').map((e) => e.body.status),
+    ['aborted', 'stopped'],
+  );
+  assert.equal(events.filter((e) => e.type === 'model.check').length, 0);
+  assert.equal(h.state.lastCheck, null);
+  assert.equal(h.state.lastOk, null);
+});
+
+it('工具宿主抛非 Abort 异常：当前调用写 error 结果、后续补 stopped 配对，再原样抛出交 runner internal-error', async () => {
+  const h = harness();
+  const inner = h.store;
+  let failVersion = true;
+  const wrapped: RunWriter = {
+    dir: inner.dir,
+    runId: inner.runId,
+    append(type, turn, body) {
+      if (type === 'code.version' && failVersion) {
+        failVersion = false;
+        throw new Error('版本事件宿主异常');
+      }
+      return inner.append(type, turn, body);
+    },
+    putBlob: (bytes) => inner.putBlob(bytes),
+    writeDelivery: (files) => {
+      inner.writeDelivery(files);
+    },
+    close: () => {
+      inner.close();
+    },
+  };
+  await assert.rejects(
+    runModelToolCalls(
+      [call('write_code', { code: 'const a = 1;' }, 'c0'), call('read_code', {}, 'c1')],
+      new Set(),
+      h.state,
+      { ...h.ctx, store: wrapped },
+    ),
+    /版本事件宿主异常/,
+  );
+  const events = openRunDir(inner.dir).events();
+  assert.equal(eventsOf(events, 'tool.call').length, 2);
+  const results = eventsOf(events, 'tool.result');
+  assert.deepEqual(
+    results.map((e) => [e.body.status, e.body.callId]),
+    [
+      ['internal-error', 'c0'],
+      ['stopped', 'c1'],
+    ],
+  );
+  const textOf = (sha: string): string => new TextDecoder().decode(openRunDir(inner.dir).blob(sha));
+  const first = results[0];
+  const second = results[1];
+  assert.ok(first !== undefined && second !== undefined);
+  assert.match(textOf(first.body.text.sha256), /工具执行异常（internal-error）：版本事件宿主异常/);
+  assert.match(textOf(second.body.text.sha256), /本轮已停止（internal-error），未执行/);
+  assert.equal(
+    events.some((event) => event.type === 'code.version'),
+    false,
+  );
+  inner.close();
+});
+
+it('宿主缺陷停止时同轮剩余调用补齐 stopped 结果与事件；不再执行后续工具', async () => {
+  const h = harness({ code: 'const a = 1;' });
+  await runModelToolCalls([call('run_model', {})], new Set(), h.state, h.ctx);
+  if (h.state.lastOk !== null) h.state.lastOk = { ...h.state.lastOk, documentHash: 'f'.repeat(64) };
+  const turn = await runModelToolCalls(
+    [call('submit_model', { note: 'n' }, 'c0'), call('edit_code', { edits: [{ find: 'a', replace: 'b' }] }, 'c1')],
+    new Set(),
+    h.state,
+    h.ctx,
+  );
+  assert.equal(turn.stop, 'internal-error');
+  assert.equal(turn.toolMessages.length, 2);
+  const stopped = turn.toolMessages[1];
+  assert.ok(stopped !== undefined);
+  assert.equal(stopped.tool_call_id, 'c1');
+  assert.match(stopped.content, /本轮已停止（internal-error），未执行/);
+  const results = eventsOf(openRunDir(h.store.dir).events(), 'tool.result');
+  assert.deepEqual(
+    results.map((e) => e.body.status),
+    ['ok', 'internal-error', 'stopped'],
+  );
+  assert.equal(h.state.draft.code, 'const a = 1;');
+});
+
+it('initialModelState 空串/纯空白种子稿为 v0 空稿，与 runner 不写 seed 事件一致', () => {
+  assert.deepEqual(initialModelState('').draft, { code: '', version: 0 });
+  assert.deepEqual(initialModelState(' \n\t').draft, { code: '', version: 0 });
+  assert.equal(initialModelState('const a = 1;').draft.version, 1);
+});
+
+it('非法 tool_call（id 缺失/重复、name 非法）返回可读错误而不写坏事件，也不执行', async () => {
+  const h = harness({ code: 'const a = 1;' });
+  const missingId = {
+    type: 'function',
+    function: { name: 'write_code', arguments: JSON.stringify({ code: 'hacked' }) },
+  } as unknown as ToolCall;
+  const duplicate = call('read_code', {}, 'dup');
+  const duplicate2 = call('write_code', { code: 'hacked2' }, 'dup');
+  const badName = {
+    id: 'badName',
+    type: 'function',
+    function: { name: 'Bad-Name', arguments: '{}' },
+  } as unknown as ToolCall;
+  const turn = await runModelToolCalls([missingId, duplicate, duplicate2, badName], new Set(), h.state, h.ctx);
+  assert.equal(turn.stop, null);
+  assert.equal(turn.toolMessages.length, 4);
+  assert.match(turn.toolMessages[0]?.content ?? '', /工具调用格式非法/);
+  assert.match(turn.toolMessages[2]?.content ?? '', /工具调用格式非法/);
+  assert.match(turn.toolMessages[3]?.content ?? '', /工具调用格式非法/);
+  assert.equal(h.state.draft.code, 'const a = 1;', '非法调用都不执行');
+  const events = openRunDir(h.store.dir).events();
+  assert.equal(events.filter((e) => e.type === 'tool.call').length, 4);
+  assert.deepEqual(
+    events.filter((e) => e.type === 'tool.result').map((e) => e.body.status),
+    ['invalid-tool-call', 'ok', 'invalid-tool-call', 'invalid-tool-call'],
+  );
+  // 第二个重复 id 被修复为新 id，事件与消息保持一一对应且 id 唯一。
+  const ids = turn.toolMessages.map((m) => m.tool_call_id);
+  assert.equal(new Set(ids).size, 4);
 });

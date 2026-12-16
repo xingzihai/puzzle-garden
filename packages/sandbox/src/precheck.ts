@@ -33,11 +33,57 @@ export interface PrecheckOptions {
   readonly expectedEntryType?: string;
 }
 
+export interface PrecheckCallOptions {
+  /** 外部取消（墙钟/调用方）：中止时终止当前预检线程并立刻以 AbortError 拒绝。 */
+  readonly signal?: AbortSignal;
+}
+
 export interface Prechecker {
-  readonly check: (code: string) => Promise<PrecheckResult>;
+  readonly check: (code: string, options?: PrecheckCallOptions) => Promise<PrecheckResult>;
   /** sha256(world.d.ts + typescript 版本 + 预检规则版本)；进第 9 步的事件流。 */
   readonly version: string;
   readonly close: () => Promise<void>;
+}
+
+function abortError(message = '类型预检已中止'): Error {
+  const error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(abortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(abortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
 }
 
 function computeVersion(declaration: string, options: PrecheckOptions): string {
@@ -142,85 +188,143 @@ export function createPrechecker(declaration: string, options: PrecheckOptions =
   // 创建即预热：worker 在后台加载 typescript、建运行时并空跑一次（§3.5），就绪后才开始超时计时。
   spawn();
 
-  function runOnce(code: string): Promise<PrecheckResult> {
-    const target = ensureWorker();
+  function waitReady(target: Worker, signal: AbortSignal | undefined): Promise<void> {
     const readiness = ready ?? Promise.resolve();
-    // 超时从 worker 就绪后开始：重建 worker 的启动 / 预热时间不计入请求（F7）。
-    return readiness.then(
-      () =>
-        new Promise<PrecheckResult>((resolve, reject) => {
-          const id = nextId++;
-          let settled = false;
-          const finish = (action: () => void): void => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            target.off('message', onMessage);
-            target.off('exit', onExit);
-            target.off('error', onError);
-            action();
-          };
-          const timer = setTimeout(() => {
-            discard(target);
-            void target.terminate();
-            finish(() => {
-              resolve({ kind: 'timeout', limitMs: timeoutMs });
-            });
-          }, timeoutMs);
-          const onMessage = (raw: unknown): void => {
-            // 就绪消息可能先到；不是本请求的响应，忽略。
-            if (workerReadySchema.safeParse(raw).success) return;
-            const parsed = workerResponseSchema.safeParse(raw);
-            if (!parsed.success) {
-              finish(() => {
-                reject(new SandboxError('protocol-error', '预检线程返回了不合协议的消息。'));
-              });
-              return;
-            }
-            const message = parsed.data;
-            if (message.id !== id) return;
-            finish(() => {
-              if (message.ok) resolve(message.result);
-              else reject(new SandboxError('invalid-declaration', message.error.message));
-            });
-          };
-          const onExit = (): void => {
-            discard(target);
-            finish(() => {
-              reject(new SandboxError('internal', '预检线程在返回结果前退出。'));
-            });
-          };
-          const onError = (error: Error): void => {
-            discard(target);
-            if (workerErrorCode(error) === 'ERR_WORKER_OUT_OF_MEMORY') {
-              finish(() => {
-                resolve({ kind: 'out-of-memory', limitMiB: MEMORY_LIMIT_MIB });
-              });
-            } else {
-              finish(() => {
-                reject(new SandboxError('internal', `预检线程异常：${error.message}`));
-              });
-            }
-          };
-          target.on('message', onMessage);
-          target.on('exit', onExit);
-          target.on('error', onError);
-          const request: WorkerRequest = { id, code };
-          target.postMessage(request);
-        }),
-    );
+    if (signal === undefined) return readiness;
+    if (signal.aborted) {
+      discard(target);
+      void target.terminate().catch(() => undefined);
+      readiness.catch(() => undefined);
+      return Promise.reject(abortError());
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => {
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        discard(target);
+        void target.terminate().catch(() => undefined);
+        reject(abortError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      readiness.then(
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
   }
 
-  function check(code: string): Promise<PrecheckResult> {
+  function runOnce(code: string, signal?: AbortSignal): Promise<PrecheckResult> {
+    if (signal?.aborted === true) return Promise.reject(abortError());
+    const target = ensureWorker();
+    // 超时从 worker 就绪后开始：重建 worker 的启动 / 预热时间不计入请求（F7）。
+    return waitReady(target, signal).then(() => {
+      if (signal?.aborted === true) throw abortError();
+      return new Promise<PrecheckResult>((resolve, reject) => {
+        const id = nextId++;
+        let settled = false;
+        const finish = (action: () => void): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          target.off('message', onMessage);
+          target.off('exit', onExit);
+          target.off('error', onError);
+          signal?.removeEventListener('abort', onAbort);
+          action();
+        };
+        const onAbort = (): void => {
+          discard(target);
+          void target.terminate().catch(() => undefined);
+          finish(() => {
+            reject(abortError());
+          });
+        };
+        const timer = setTimeout(() => {
+          discard(target);
+          void target.terminate().catch(() => undefined);
+          finish(() => {
+            resolve({ kind: 'timeout', limitMs: timeoutMs });
+          });
+        }, timeoutMs);
+        const onMessage = (raw: unknown): void => {
+          // 就绪消息可能先到；不是本请求的响应，忽略。
+          if (workerReadySchema.safeParse(raw).success) return;
+          const parsed = workerResponseSchema.safeParse(raw);
+          if (!parsed.success) {
+            finish(() => {
+              reject(new SandboxError('protocol-error', '预检线程返回了不合协议的消息。'));
+            });
+            return;
+          }
+          const message = parsed.data;
+          if (message.id !== id) return;
+          finish(() => {
+            if (message.ok) resolve(message.result);
+            else reject(new SandboxError('invalid-declaration', message.error.message));
+          });
+        };
+        const onExit = (): void => {
+          discard(target);
+          finish(() => {
+            reject(new SandboxError('internal', '预检线程在返回结果前退出。'));
+          });
+        };
+        const onError = (error: Error): void => {
+          discard(target);
+          if (workerErrorCode(error) === 'ERR_WORKER_OUT_OF_MEMORY') {
+            finish(() => {
+              resolve({ kind: 'out-of-memory', limitMiB: MEMORY_LIMIT_MIB });
+            });
+          } else {
+            finish(() => {
+              reject(new SandboxError('internal', `预检线程异常：${error.message}`));
+            });
+          }
+        };
+        target.on('message', onMessage);
+        target.on('exit', onExit);
+        target.on('error', onError);
+        if (signal !== undefined) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        const request: WorkerRequest = { id, code };
+        target.postMessage(request);
+      });
+    });
+  }
+
+  function check(code: string, options: PrecheckCallOptions = {}): Promise<PrecheckResult> {
     if (closed) return Promise.reject(new SandboxError('internal', '预检器已关闭。'));
     const bytes = Buffer.byteLength(code, 'utf8');
     if (bytes > MAX_CODE_BYTES) return Promise.resolve({ kind: 'too-large', bytes, limit: MAX_CODE_BYTES });
-    const run = queue.then(() => runOnce(code));
+    const signal = options.signal;
+    if (signal?.aborted === true) return Promise.reject(abortError());
+    const run = queue.then(() => runOnce(code, signal));
     queue = run.then(
       () => undefined,
       () => undefined,
     );
-    return run;
+    // 排队期间取消也要立刻拒绝；到点时 runOnce 会再次检查 signal，不启动新工作。
+    return raceWithAbort(run, signal);
   }
 
   async function close(): Promise<void> {

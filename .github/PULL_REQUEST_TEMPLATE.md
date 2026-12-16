@@ -22,3 +22,7 @@
 - [ ] 新增第三方代码 / 数据已更新 `THIRD_PARTY_NOTICES.md` 与 `assets/README.md`
 - [ ] 文档已同步（命令 / 行为 / 限制有变化时）
 - [ ] 我没有把“技术成功”写成“构建已接受”
+
+## 贡献授权
+
+- [ ] 对于希望并入项目的新增原创内容，我已阅读并明确同意[贡献指南第 7 节](https://github.com/xingzihai/puzzle-garden/blob/HEAD/CONTRIBUTING.md#7-许可证与贡献授权)中的授权，包括由 xingzihai 商业使用和按不同条款再许可。我已列明第三方内容、其他贡献者和适用的例外协议。

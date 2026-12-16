@@ -1,12 +1,9 @@
-/* eslint-disable max-lines */
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import type { Config } from '@pg/config';
 import { exampleRequirements, exampleScheme } from '@pg/interaction/example';
 import { GenerationError } from '@pg/interaction/generate';
 import type { GenerationDiagnostics } from '@pg/interaction/generate';
@@ -39,10 +36,10 @@ import {
   waitUntil,
   withServer,
 } from './interaction-server-test-support.ts';
-import type { StoredSession } from './interaction-server-test-support.ts';
+import type { SessionBody, StoredSession } from './interaction-server-test-support.ts';
 import { createMockClient } from './interaction-server-mock.ts';
 import { FAILURE_TEXT_LIMIT } from './interaction-server-diagnostics.ts';
-import { parseInteractionServerArgs, runInteractionServerCli } from './interaction-server.ts';
+import { writePreviewBundle } from './interaction-server-preview.ts';
 import type { WebReviewBuilder } from './interaction-server-build.ts';
 import { startInteractionServer } from './interaction-server-core.ts';
 import type { InteractionServerOptions } from './interaction-server-core.ts';
@@ -162,28 +159,13 @@ async function waitForStoredStage(root: string, id: string, stage: string): Prom
   }
 }
 
-test('页面静态资源包含 SSE 工作台 / 心跳 / 临时思考区', async () => {
+test('网页工作台入口已移除：/、/app.js、/style.css 均 404', async () => {
   await withServer(exampleRequirements(), async (server) => {
-    const page = await send(`${server.url}/`);
-    assert.equal(page.status, 200);
-    assert.match(page.text, /id="workbench"/);
-    assert.match(page.text, /id="thinkingPanel"/);
-    assert.match(page.text, /id="workbenchHeartbeat"/);
-
-    const app = await send(`${server.url}/app.js`);
-    assert.equal(app.status, 200);
-    assert.match(app.headers['content-type'] ?? '', /text\/javascript/);
-    assert.match(app.text, /new EventSource/);
-    assert.match(app.text, /\/stream/);
-    assert.match(app.text, /\/review-waiver/);
-    assert.match(app.text, /豁免该必须项/);
-    assert.match(app.text, /仍在工作/);
-    assert.match(app.text, /contentPreview/);
-
-    const css = await send(`${server.url}/style.css`);
-    assert.equal(css.status, 200);
-    assert.match(css.text, /\.workbench/);
-    assert.match(css.text, /\.workbench-heartbeat/);
+    for (const path of ['/', '/app.js', '/style.css', '/favicon.ico']) {
+      const response = await send(`${server.url}${path}`);
+      assert.equal(response.status, 404, path);
+      assert.ok(!response.text.includes('workbench'), path);
+    }
   });
 });
 
@@ -494,12 +476,6 @@ function stringLength(value: unknown): number {
 
 test('mock 正常路径：创建 → 等待确认 → 预览 → 确认 → artifacts', async () => {
   await withServer(exampleRequirements(), async (server, root) => {
-    const page = await send(`${server.url}/`);
-    assert.equal(page.status, 200);
-    assert.match(page.text, /拼图花园 · 交互设计台/);
-    assert.match(page.text, /mock · 离线/);
-    assert.doesNotMatch(page.text, /\{\{MODE_LABEL\}\}/);
-
     const created = await createSession(server);
     assert.match(created.id, /^[a-z0-9][a-z0-9_-]{0,63}$/);
     assert.equal(created.mode, 'mock');
@@ -510,6 +486,11 @@ test('mock 正常路径：创建 → 等待确认 → 预览 → 确认 → arti
     assert.equal(waiting.canStartBuild, false);
     assert.ok(waiting.summary !== null);
     assert.equal(waiting.summary.title, '稻田茶亭');
+    const waitingSummary = waiting.summary as typeof waiting.summary & { readonly selfCheck?: string };
+    assert.equal(typeof waitingSummary.selfCheck, 'string');
+    assert.match(waitingSummary.selfCheck ?? '', /体量：/);
+    assert.match(waitingSummary.selfCheck ?? '', /未决：/);
+    assert.ok((waitingSummary.selfCheck ?? '').split('\n').length <= 4);
     assert.ok(waiting.previews.length >= 4);
     assert.ok(waiting.previews.some((preview) => preview.name === 'site.svg'));
     assert.ok(waiting.previews.some((preview) => preview.name === 'axon.svg'));
@@ -1202,7 +1183,11 @@ test('评审定向修改：生成 revision 2、旧版本保留，并可确认写
     async (server, root) => {
       const confirmed = await createConfirmedSession(server);
       await postJson(`${server.url}/api/sessions/${confirmed.id}/build`, {});
-      await waitForSession(server, confirmed.id, (session) => session.stage === 'post-review');
+      await waitForSession(
+        server,
+        confirmed.id,
+        (session) => session.stage === 'post-review' && session.status === 'done' && session.review !== null,
+      );
 
       const decision = await postJson(`${server.url}/api/sessions/${confirmed.id}/review-decision`, {
         action: 'targeted-revision',
@@ -1261,6 +1246,181 @@ test('评审定向修改：生成 revision 2、旧版本保留，并可确认写
   );
 });
 
+test('修订 / 确认快照原子发布：并发轮询不会读到新 state 与旧 summary/previews/artifacts 混用', async () => {
+  const fake = fakeBuildStarter({ events: successEvents() });
+  const reviewBuilder = passingReviewBuilder();
+
+  const previewStarted = gate();
+  const previewGate = gate();
+  let blockRevisionPreview = false;
+
+  const compileSaveStarted = gate();
+  const compileSaveGate = gate();
+  let blockCompileSave = false;
+
+  const assertConsistent = (session: SessionBody): void => {
+    if (session.summary !== null) {
+      assert.equal(
+        session.summary.revision,
+        session.revisions,
+        `summary 必须与当前 state 的最新 revision 一致：summary=${String(session.summary.revision)} state=${String(session.revisions)}`,
+      );
+      if (session.revisions >= 2) assert.match(session.summary.concept, /网页 mock 修订/);
+      else assert.equal(session.summary.concept.includes('网页 mock 修订'), false);
+    }
+    for (const preview of session.previews) {
+      assert.ok(
+        preview.title.endsWith(` · v${String(session.revisions)}`),
+        `preview 元数据必须与当前 revision 一致：${preview.title} @ revisions=${String(session.revisions)}`,
+      );
+    }
+    if (session.revisions >= 2 && session.stage === 'review') {
+      assert.equal(session.artifacts, null, '未确认的新 revision 不能显示旧 artifacts');
+      assert.equal(session.briefStats, null, '未确认的新 revision 不能显示旧 briefStats');
+      assert.equal(session.confirmed, false);
+    }
+    if (session.revisions >= 2 && session.artifacts !== null) {
+      assert.equal(session.stage, 'compile');
+      assert.equal(session.confirmed, true);
+      assert.ok(session.briefStats !== null);
+    }
+  };
+
+  await withServer(
+    exampleRequirements(),
+    async (server) => {
+      const confirmed = await createConfirmedSession(server);
+
+      await postJson(`${server.url}/api/sessions/${confirmed.id}/build`, {});
+      await waitForSession(
+        server,
+        confirmed.id,
+        (session) => session.stage === 'post-review' && session.status === 'done' && session.review !== null,
+      );
+
+      const polling = { active: true };
+      let polled = 0;
+      const pollErrors: unknown[] = [];
+      const poller = (async () => {
+        while (polling.active) {
+          try {
+            const snapshot = await getSession(server, confirmed.id);
+            polled += 1;
+            assertConsistent(snapshot);
+          } catch (error) {
+            pollErrors.push(error);
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+      })();
+
+      try {
+        blockRevisionPreview = true;
+        const decision = await postJson(`${server.url}/api/sessions/${confirmed.id}/review-decision`, {
+          action: 'targeted-revision',
+          instructions: '屋檐再深一点，入口不要正对柜台。',
+        });
+        assert.equal(decision.status, 200);
+        const baseline = asSession(parseJson(decision.text));
+        assert.equal(baseline.stage, 'revise');
+        assert.equal(baseline.revisions, 1);
+        assertConsistent(baseline);
+
+        await previewStarted.promise;
+        // 此时 rev2 的预览写出被测试闸门卡住：旧实现已经提前把 record.state 换成 rev2，
+        // 会读到 revisions=2 但 summary/previews 仍是 rev1；修复后应保持完整的旧快照。
+        const duringPreview = await getSession(server, confirmed.id);
+        assert.equal(duringPreview.revisions, 1);
+        assert.equal(duringPreview.stage, 'revise');
+        assert.deepEqual(duringPreview.summary, baseline.summary);
+        assert.deepEqual(duringPreview.previews, baseline.previews);
+        assert.deepEqual(duringPreview.artifacts, baseline.artifacts);
+        assert.deepEqual(duringPreview.briefStats, baseline.briefStats);
+        assertConsistent(duringPreview);
+        const concurrent = await Promise.all(Array.from({ length: 12 }, () => getSession(server, confirmed.id)));
+        for (const snapshot of concurrent) {
+          assert.equal(snapshot.revisions, 1);
+          assertConsistent(snapshot);
+        }
+        previewGate.release();
+
+        const revised = await waitForSession(
+          server,
+          confirmed.id,
+          (session) => session.stage === 'review' && session.status === 'waiting_decision' && session.revisions === 2,
+        );
+        assertConsistent(revised);
+        assert.ok(revised.summary?.concept.includes('网页 mock 修订'));
+        assert.equal(revised.artifacts, null);
+        assert.equal(revised.briefStats, null);
+        assert.equal(revised.confirmed, false);
+
+        blockCompileSave = true;
+        const confirm = await postJson(`${server.url}/api/sessions/${confirmed.id}/decision`, {
+          action: 'confirm',
+        });
+        assert.equal(confirm.status, 200);
+        const confirming = asSession(parseJson(confirm.text));
+        assert.equal(confirming.revisions, 2);
+        assertConsistent(confirming);
+
+        await compileSaveStarted.promise;
+        // compile 状态落盘被卡住：旧实现此时已把新 artifacts 写进 record，但 state 仍是 review；
+        // 修复后 artifacts / briefStats 必须保持旧快照（为空），直到 compile 状态一起发布。
+        const duringCompile = await getSession(server, confirmed.id);
+        assert.equal(duringCompile.stage, 'review');
+        assert.equal(duringCompile.revisions, 2);
+        assert.equal(duringCompile.artifacts, null);
+        assert.equal(duringCompile.briefStats, null);
+        assert.equal(duringCompile.confirmed, false);
+        assertConsistent(duringCompile);
+        compileSaveGate.release();
+
+        const done = await waitForSession(
+          server,
+          confirmed.id,
+          (session) => session.stage === 'compile' && session.status === 'done' && session.artifacts !== null,
+        );
+        assertConsistent(done);
+        assert.equal(done.revisions, 2);
+        assert.equal(done.confirmed, true);
+        assert.ok(done.briefStats !== null);
+      } finally {
+        blockRevisionPreview = false;
+        blockCompileSave = false;
+        previewGate.release();
+        compileSaveGate.release();
+        polling.active = false;
+        await poller;
+      }
+      assert.equal(pollErrors.length, 0, `并发轮询读到不一致快照：${String(pollErrors[0])}`);
+      assert.ok(polled > 0);
+    },
+    {
+      mode: 'live',
+      buildStarter: fake.starter,
+      reviewBuilder,
+      previewWriter: async (input) => {
+        if (blockRevisionPreview && input.scheme.meta.revision === 2) {
+          previewStarted.release();
+          await previewGate.promise;
+        }
+        const previews = await writePreviewBundle(input);
+        const revision = input.scheme.meta.revision;
+        return previews.map((preview) => ({ ...preview, title: `${preview.title} · v${String(revision)}` }));
+      },
+      sessionWriter: async (state, options) => {
+        if (blockCompileSave && state.stage === 'compile' && state.confirmedDesignRevision === 2) {
+          compileSaveStarted.release();
+          await compileSaveGate.promise;
+        }
+        return saveSession(state, options);
+      },
+    },
+  );
+});
+
 test('评审后 revision 可在 review 阶段再次修改并确认', async () => {
   const fake = fakeBuildStarter({ events: successEvents() });
   const reviewBuilder = passingReviewBuilder();
@@ -1269,11 +1429,16 @@ test('评审后 revision 可在 review 阶段再次修改并确认', async () =>
     async (server) => {
       const confirmed = await createConfirmedSession(server);
       await postJson(`${server.url}/api/sessions/${confirmed.id}/build`, {});
-      await waitForSession(server, confirmed.id, (session) => session.stage === 'post-review');
-      await postJson(`${server.url}/api/sessions/${confirmed.id}/review-decision`, {
+      await waitForSession(
+        server,
+        confirmed.id,
+        (session) => session.stage === 'post-review' && session.status === 'done' && session.review !== null,
+      );
+      const decision = await postJson(`${server.url}/api/sessions/${confirmed.id}/review-decision`, {
         action: 'targeted-revision',
         instructions: '屋檐再深一点。',
       });
+      assert.equal(decision.status, 200);
       await waitForSession(
         server,
         confirmed.id,
@@ -1712,96 +1877,24 @@ test('评审失败后可 POST /review-retry 恢复；伪造通过评审 accept �
   );
 });
 
-test('live CLI：PG_MAX_RUN_COST_CNY 传入 buildMaxCny', async () => {
-  const config: Config = {
-    llm: { baseUrl: 'http://127.0.0.1:1', apiKey: 'not-used', model: 'deepseek-flash', timeoutMs: 1000 },
-    maxRunCostCny: 1.25,
-    liveConfirm: true,
-  };
-  let captured: InteractionServerOptions | undefined;
-  const code = await runInteractionServerCli(['--live'], {
-    io: { stdout: () => undefined, stderr: () => undefined },
-    loadConfig: () => config,
-    createLiveClient: () => ({
-      complete: () => Promise.reject(new Error('测试不应调用底层 client')),
-    }),
-    startServer: (options) => {
-      captured = options;
-      return Promise.resolve({
-        server: createServer(),
-        port: 0,
-        url: 'http://127.0.0.1:0',
-        close: () => Promise.resolve(),
-      });
-    },
-    waitForStop: () => Promise.resolve(),
-  });
-  assert.equal(code, 0);
-  assert.equal(captured?.buildMaxCny, 1.25);
-});
-
-test('--live 未确认返回 2，且不创建 client / 不启动服务', async () => {
-  const out: string[] = [];
-  const err: string[] = [];
-  let clientCreated = false;
-  let serverStarted = false;
-  const config: Config = {
-    llm: { baseUrl: 'http://127.0.0.1:1', apiKey: '', model: 'deepseek-flash', timeoutMs: 1000 },
-    maxRunCostCny: 0,
-    liveConfirm: false,
-  };
-  const code = await runInteractionServerCli(['--live'], {
-    io: {
-      stdout: (line) => {
-        out.push(line);
-      },
-      stderr: (line) => {
-        err.push(line);
-      },
-    },
-    loadConfig: () => config,
-    createLiveClient: () => {
-      clientCreated = true;
-      throw new Error('未确认时不应创建 live client');
-    },
-    startServer: () => {
-      serverStarted = true;
-      throw new Error('未确认时不应启动服务');
-    },
-  });
-  assert.equal(code, 2);
-  assert.equal(clientCreated, false);
-  assert.equal(serverStarted, false);
-  assert.equal(out.length, 0);
-  assert.ok(err.some((line) => line.includes('PG_LIVE_CONFIRM=1')));
-});
-
-test('参数解析：默认端口 / session root / 互斥模式', () => {
-  assert.deepEqual(parseInteractionServerArgs(['--mock']), {
-    mode: 'mock',
-    port: 4174,
-    sessionRoot: '.work/sessions/web',
-    open: false,
-    designMode: 'intent',
-  });
-  assert.deepEqual(
-    parseInteractionServerArgs(['--live', '--port', '5000', '--session-root', '/tmp/x', '--open', '--legacy-scheme']),
-    {
-      mode: 'live',
-      port: 5000,
-      sessionRoot: '/tmp/x',
-      open: true,
-      designMode: 'legacy',
-    },
+test('构建日志：check.result 带非 ok status 时不显示检查：ok', async () => {
+  const events = successEvents().map((event) =>
+    event.type === 'check.result'
+      ? buildEvent('check.result', event.turn, { ...event.body, status: 'measurement-error' }, event.seq)
+      : event,
   );
-  assert.deepEqual(parseInteractionServerArgs([]), {
-    mode: 'live',
-    port: 4174,
-    sessionRoot: '.work/sessions/web',
-    open: false,
-    designMode: 'intent',
-  });
-  assert.throws(() => parseInteractionServerArgs(['--mock', '--live']), /只能选一个/);
-  assert.throws(() => parseInteractionServerArgs(['--mock', '--port', 'x']), /--port/);
-  assert.throws(() => parseInteractionServerArgs(['--mock', '--wat']), /不认识的参数/);
+  const fake = fakeBuildStarter({ events });
+  await withServer(
+    exampleRequirements(),
+    async (server) => {
+      const confirmed = await createConfirmedSession(server);
+      const started = await postJson(`${server.url}/api/sessions/${confirmed.id}/build`, {});
+      assert.equal(started.status, 202);
+      const build = await waitForBuild(server, confirmed.id, (value) => value.status === 'done');
+      const texts = build.events.map((event) => event.text);
+      assert.ok(texts.includes('检查：measurement-error'), JSON.stringify(texts));
+      assert.equal(texts.includes('检查：ok'), false);
+    },
+    { mode: 'live', buildStarter: fake.starter },
+  );
 });

@@ -36,6 +36,184 @@ test('无覆盖与纯同层替换：零损失、不凭空生成状态变化样�
   assert.equal(result.overlaps[0]?.sampleDetail, undefined);
 });
 
+test('先前开洞遮掉手写设施，按末态坐标去重并保留匹配的双方行号，不改装饰统计与原件', () => {
+  let line = 90;
+  const w = new Writer(table, () => line);
+  w.commit(
+    'box',
+    {},
+    [-1, 0, 1, 2].map((x) => cell(w, x, 'air', 'opening')),
+  );
+  line = 80;
+  w.commit('set', {}, [cell(w, -1, 'air', 'opening')]);
+  line = 10;
+  w.commit('box', {}, [cell(w, 0, 'red_bed', 'structure'), cell(w, 1, 'barrel', 'structure')]);
+  line = 11;
+  w.commit('set', {}, [cell(w, -1, 'red_bed[part=head]', 'structure')]);
+  line = 12;
+  w.commit('set', {}, [cell(w, 1, 'flower_pot', 'decoration'), cell(w, 2, 'lantern', 'decoration')]);
+  const { grid, overlapSummary } = w.compose();
+  assert.equal(grid.size, 0);
+  assert.equal(overlapSummary.lostDecor, 2);
+  assert.equal(overlapSummary.groups.length, 1);
+  assert.deepEqual(overlapSummary.maskedFixtures, {
+    cells: 4,
+    samples: [
+      { block: 'red_bed', point: [-1, 1, 0], line: 11, carveLine: 80 },
+      { block: 'barrel', point: [1, 1, 0], line: 10, carveLine: 90 },
+      { block: 'lantern', point: [2, 1, 0], line: 12, carveLine: 90 },
+    ],
+  });
+  assert.deepEqual(w.compose().overlapSummary, overlapSummary);
+  assert.deepEqual(writeArchive(grid, API_VERSION), writeArchive(w.compose().grid, API_VERSION));
+});
+
+test('后开洞、实心洞口、生成器构件、普通材料、同层改写与非 opening 空气不产生失踪设施', () => {
+  const w = new Writer(table);
+  w.commit('set', {}, [cell(w, 0, 'chest', 'structure')]);
+  w.commit('opening', {}, [
+    cell(w, 0, 'air', 'opening'),
+    cell(w, 1, 'glass', 'opening'),
+    cell(w, 2, 'air', 'opening'),
+    cell(w, 3, 'air', 'opening'),
+    cell(w, 4, 'air', 'opening'),
+    cell(w, 5, 'air', 'structure'),
+  ]);
+  w.commit('rail', {}, [cell(w, 2, 'lantern', 'decoration')]);
+  w.commit('set', {}, [
+    cell(w, 1, 'crafting_table', 'structure'),
+    cell(w, 3, 'oak_trapdoor', 'structure'),
+    cell(w, 4, 'barrel', 'structure'),
+    cell(w, 5, 'bell', 'decoration'),
+  ]);
+  w.commit('set', {}, [cell(w, 4, 'glass', 'structure')]);
+  assert.equal('maskedFixtures' in w.compose().overlapSummary, false);
+});
+
+test('opening 同层空气只记录第一次清除时双方的真实来源，恢复后删除，再清除时换成新来源', () => {
+  let line = 87;
+  function sequence(first: string, second: string) {
+    const w = new Writer(table, () => line);
+    line = 87;
+    w.commit('box', {}, [cell(w, 2, first, 'opening'), cell(w, 3, second, 'opening')]);
+    line = 20;
+    w.commit('set', {}, [cell(w, 2, 'air', 'opening')]);
+    line = 21;
+    w.commit('box', {}, [cell(w, 2, 'air', 'opening'), cell(w, 3, 'air', 'opening')]);
+    line = 22;
+    w.commit('box', {}, [cell(w, 2, 'air', 'opening'), cell(w, 3, 'air', 'opening')]);
+    return w;
+  }
+  const w = sequence('bell', 'barrel');
+  const { grid, overlapSummary } = w.compose();
+  assert.deepEqual(overlapSummary, {
+    sameLayer: 4,
+    crossLayer: 0,
+    lostDecor: 0,
+    groups: [],
+    groupsOmitted: 0,
+    clearedFixtures: {
+      cells: 2,
+      samples: [
+        { block: 'barrel', point: [3, 1, 0], line: 87, carveLine: 21 },
+        { block: 'bell', point: [2, 1, 0], line: 87, carveLine: 20 },
+      ],
+    },
+  });
+  assert.deepEqual(w.compose().overlapSummary, overlapSummary);
+  assert.equal(grid.size, 0);
+  assert.equal(w.get(2, 1, 0), 'air');
+  // PGAR 保留最终挖空调用及其位置，使用写入顺序相同的普通材料作对照。
+  const control = sequence('stone', 'stone').compose();
+  assert.equal('clearedFixtures' in control.overlapSummary, false);
+  assert.deepEqual(control.overlaps, w.compose().overlaps);
+  const empty = control.grid;
+  assert.equal(hashGrid(grid), hashGrid(empty));
+  assert.deepEqual(writeArchive(grid, API_VERSION), writeArchive(empty, API_VERSION));
+  line = 56;
+  w.commit('set', {}, [cell(w, 2, 'stone', 'opening'), cell(w, 3, 'lantern', 'opening')]);
+  assert.equal('clearedFixtures' in w.compose().overlapSummary, false);
+  line = 91;
+  w.commit('box', {}, [cell(w, 2, 'air', 'opening'), cell(w, 3, 'air', 'opening')]);
+  line = 92;
+  w.commit('set', {}, [cell(w, 3, 'loom', 'decoration')]);
+  const summary = w.compose().overlapSummary;
+  assert.deepEqual(summary.clearedFixtures, {
+    cells: 1,
+    samples: [{ block: 'lantern', point: [3, 1, 0], line: 56, carveLine: 91 }],
+  });
+  assert.deepEqual(summary.maskedFixtures, {
+    cells: 1,
+    samples: [{ block: 'loom', point: [3, 1, 0], line: 92, carveLine: 91 }],
+  });
+  assert.equal(summary.lostDecor, 1);
+});
+
+test('同层清空诊断排除其他层、构件生成物、同次写入和已被实体替换的手写设施', () => {
+  const w = new Writer(table);
+  w.commit('set', {}, [
+    cell(w, 0, 'barrel', 'structure'),
+    cell(w, 1, 'lantern', 'decoration'),
+    cell(w, 2, 'furnace', 'opening'),
+  ]);
+  w.commit('rail', {}, [cell(w, 3, 'bell', 'opening')]);
+  w.commit('box', {}, [cell(w, 2, 'stone', 'opening')]);
+  w.commit('box', {}, [
+    cell(w, 0, 'air', 'structure'),
+    cell(w, 1, 'air', 'decoration'),
+    cell(w, 2, 'air', 'opening'),
+    cell(w, 3, 'air', 'opening'),
+    cell(w, 4, 'loom', 'opening'),
+    cell(w, 4, 'air', 'opening'),
+  ]);
+  assert.equal('clearedFixtures' in w.compose().overlapSummary, false);
+});
+
+test('设施样例按用途、原始 ID 选取，最多八种，插入顺序和方块属性不影响优先级', () => {
+  const blocks = [
+    'candle',
+    'soul_lantern',
+    'campfire',
+    'cake',
+    'bell',
+    'jukebox',
+    'potted_poppy',
+    'crafting_table',
+    'furnace',
+    'oak_door',
+    'white_bed',
+    'white_bed[part=head]',
+  ];
+  function result(reverse: boolean) {
+    const w = new Writer(table);
+    w.commit(
+      'set',
+      {},
+      blocks.map((_, i) => cell(w, i, 'air', 'opening')),
+    );
+    const writes = blocks.map((name, i) => cell(w, i, name, 'structure'));
+    w.commit('box', {}, reverse ? writes.reverse() : writes);
+    return w.compose().overlapSummary.maskedFixtures;
+  }
+  const report = result(false);
+  assert.ok(report);
+  assert.deepEqual(result(true), report);
+  assert.equal(report.cells, blocks.length);
+  const cleared = new Writer(table);
+  cleared.commit('box', {}, blocks.map((name, i) => cell(cleared, i, name, 'opening')).reverse());
+  cleared.commit(
+    'set',
+    {},
+    blocks.map((_, i) => cell(cleared, i, 'air', 'opening')),
+  );
+  assert.deepEqual(cleared.compose().overlapSummary.clearedFixtures, report);
+  assert.deepEqual(
+    report.samples.map((s) => s.block),
+    ['oak_door', 'white_bed', 'crafting_table', 'furnace', 'bell', 'cake', 'campfire', 'jukebox'],
+  );
+  assert.ok(report.samples.every((s) => s.line === 0 && s.carveLine === 0));
+});
+
 test('全盖败方不在存档调用表仍有真实来源；部分盖只统计损失，hash/字节不受报告影响', () => {
   let line = 10;
   const w = new Writer(table, () => line);

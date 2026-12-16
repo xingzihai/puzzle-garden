@@ -1,6 +1,6 @@
 /**
- * 图片预算护栏（AGENT-SPEC §6.2）：累计 base64 字节 > 32 MB 警告并拒绝后续 view_building；
- * > 40 MB 停止（官方请求体上限 48 MiB）。
+ * 图片预算护栏（AGENT-SPEC §6.2）：当前请求上下文保留的 base64 字节 > 32 MB 警告并拒绝后续 view_building；
+ * > 40 MB 停止（官方请求体上限 48 MiB）。缓存命中与旧图淘汰由 runner 按实际保留量重算。
  *
  * `viewAllowed` 供 runner 在 view_building 前查询；本文件纯函数，不自己发警告，只返回动作。
  */
@@ -21,7 +21,7 @@ export function viewAllowed(imageBytes: number, soft = IMAGE_BYTES_SOFT): boolea
 
 function warnText(imageBytes: number, soft: number): string {
   return (
-    `累计图片 ${String(Math.round(imageBytes / MB))} MB，超过 ${String(soft / MB)} MB：` +
+    `当前保留图片 ${String(Math.round(imageBytes / MB))} MB，超过 ${String(soft / MB)} MB：` +
     '后续 view_building 将被拒绝。'
   );
 }

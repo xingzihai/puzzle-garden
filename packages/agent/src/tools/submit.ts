@@ -23,6 +23,8 @@ export interface SubmitInput {
   readonly requireDesign?: boolean;
   /** 当前设计文档内容；requireDesign 为 true 且为空串时拒绝提交。 */
   readonly design?: string;
+  /** 接受后的非阻断提醒（例如最后检查仍有悬空/夹层）；不改变接受条件。 */
+  readonly softWarning?: string;
 }
 
 export interface SubmitAccepted {
@@ -41,6 +43,8 @@ const OUTCOME_TEXT: Record<Exclude<CheckOutcome, 'ok'>, string> = {
   'precheck-failed': '类型预检未通过',
   'build-error': '执行出错',
   'not-finished': '执行未完成',
+  'measurement-error': '执行成功但测量不可用',
+  'gates-error': '执行成功但门槛不可用',
 };
 
 /** 通过条件（C14 之"提交条件"）：返回是否接受与给模型看的说明。 */
@@ -76,5 +80,7 @@ export function submit(input: SubmitInput): SubmitResult {
       text: `第 v${String(version)} 版没过骨架门槛（${gates.failed.join('；')}），先修改并 check_code 让门槛全过后再 submit。`,
     };
   }
-  return { accepted: true, text: `已提交第 v${String(version)} 版。` };
+  const base = `已提交第 v${String(version)} 版。`;
+  const warning = input.softWarning?.trim();
+  return { accepted: true, text: warning === undefined || warning === '' ? base : `${base}\n${warning}` };
 }

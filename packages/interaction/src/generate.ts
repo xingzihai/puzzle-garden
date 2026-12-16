@@ -1,4 +1,3 @@
-/* eslint-disable max-lines */
 /**
  * 交互 agent 的结构化生成：调用注入的 ChatClient，通过单个 submit 工具取回需求图或方案。
  *
@@ -44,7 +43,7 @@ import {
   toolCallArguments,
 } from './generate-content.ts';
 import type { ResponseFormatEcho } from './generate-content.ts';
-import { RequirementGraph } from './requirements.ts';
+import { deduplicateRequirementFields, RequirementGraph, requirementRepairError } from './requirements.ts';
 import type { RequirementGraph as RequirementGraphType } from './requirements.ts';
 import {
   DesignScheme,
@@ -57,8 +56,10 @@ import type { BoundsRepair, DesignScheme as DesignSchemeType, NormalizedSubmissi
 
 /** 方案输出上限：完整 DesignScheme 约 10–30KB，给 tool_call 参数留足余量。 */
 export const DEFAULT_SCHEME_MAX_TOKENS = 32_768;
-/** 需求图输出上限：最高思考会占用 completion 预算，16k 在真实 brief 上会截断。 */
+/** 需求图输出上限：完整 RequirementGraph 工具参数较长，16k 在真实 brief 上会截断。 */
 export const DEFAULT_REQUIREMENTS_MAX_TOKENS = 32_768;
+/** 需求抽取默认关闭思考：思考 token 会与完整 RequirementGraph 工具参数争抢 completion 预算。 */
+export const DEFAULT_REQUIREMENTS_THINKING: ThinkingPreference = 'disabled';
 
 export {
   contentJsonRepairRequest,
@@ -92,8 +93,11 @@ export type GenerationErrorCode =
 /** 结构化提交的输入来源：tool_call 参数，或 message.content 里的 JSON。 */
 export type SubmissionOutputMode = 'tool' | 'content-json';
 
-/** 交互层请求的思考档位：max = 当前 provider/schema 允许的最高档；disabled 仅保留既有路径。 */
-export type ThinkingPreference = 'max' | 'disabled';
+/**
+ * 交互层请求的思考档位：max / enabled = 开启 provider 当前允许的最高思考档；disabled = 关闭。
+ * 未显式指定时由具体生成入口决定（需求抽取默认 disabled，其余入口沿用默认开启）。
+ */
+export type ThinkingPreference = 'max' | 'enabled' | 'disabled';
 
 /**
  * 失败诊断。前四项保持既有字段供服务端日志使用；其余字段用于排查 arguments 为空、
@@ -182,7 +186,7 @@ export interface GenerateOptions {
   /** 只支持价格表里的 deepseek-flash；GPT 需要 owner 另行授权。 */
   readonly model?: 'deepseek-flash';
   readonly maxTokens?: number;
-  /** 默认 max：interaction 请求开启 provider 当前允许的最高思考档；build agent 不走这里。 */
+  /** 未指定时由生成入口决定：需求抽取默认 disabled，其余默认 max；显式值优先。 */
   readonly thinking?: ThinkingPreference;
   /** 默认 tool：沿用单工具 submit；content-json：tools: [] + response_format。 */
   readonly outputMode?: SubmissionOutputMode;
@@ -381,7 +385,7 @@ export async function completeStructured<T>(
   };
 }
 
-/** 需求图的 id / revision 由宿主控制；在 schema 校验前归一化，并留下 warning。 */
+/** 校验前固定宿主控制的 id / revision，清除同值的重复字段，并留下 warning。 */
 export function normalizeRequirementsIdentity(
   value: unknown,
   existing: RequirementGraphType | undefined,
@@ -411,11 +415,20 @@ export function normalizeRequirementsIdentity(
       message: `模型返回 id=${String(rawId)}，宿主沿用旧 id=${existing.id}。`,
     });
   }
+  const deduplicated = deduplicateRequirementFields(record['requirements']);
+  if (deduplicated.count > 0) {
+    warnings.push({
+      code: 'requirements-duplicate-fields',
+      path: 'requirements',
+      message: `模型重复提交了 ${String(deduplicated.count)} 个同值需求字段，宿主已保留正式字段并移除重复项。`,
+    });
+  }
   if (warnings.length === 0) return { value, repairs: [] };
   return {
     value: {
       ...record,
       revision: expectedRevision,
+      ...(deduplicated.count === 0 ? {} : { requirements: deduplicated.items }),
       ...(existing === undefined ? {} : { id: existing.id }),
     },
     repairs: [],
@@ -443,23 +456,58 @@ export async function extractRequirements(
     '提交完整的 RequirementGraph。只在所有歧义、矛盾、缺失与能力限制都标注后调用一次。',
     RequirementGraph,
   );
-  const generated = await completeStructured(
-    client,
-    requestFor(prompt.system, prompt.user, tool, {
-      ...options,
-      maxTokens: options.maxTokens ?? DEFAULT_REQUIREMENTS_MAX_TOKENS,
-    }),
-    {
-      toolName: REQUIREMENTS_TOOL_NAME,
-      repairToolName: REPAIR_REQUIREMENTS_TOOL_NAME,
-      label: 'RequirementGraph',
-      allowedFields: REQUIREMENTS_TOP_LEVEL_FIELDS,
-      schema: RequirementGraph,
-      normalize: (value) => normalizeRequirementsIdentity(value, input.existingRequirements),
-    },
-    options,
-  );
-  return generated;
+  const spec: StructuredSubmission<RequirementGraphType> = {
+    toolName: REQUIREMENTS_TOOL_NAME,
+    repairToolName: REPAIR_REQUIREMENTS_TOOL_NAME,
+    label: 'RequirementGraph',
+    allowedFields: REQUIREMENTS_TOP_LEVEL_FIELDS,
+    schema: RequirementGraph,
+    repairError: requirementRepairError,
+    normalize: (value) => normalizeRequirementsIdentity(value, input.existingRequirements),
+  };
+  const requestWith = (generateOptions: GenerateOptions): ChatRequest =>
+    requestFor(prompt.system, prompt.user, tool, generateOptions);
+  const optionsWith = (thinking: ThinkingPreference): GenerateOptions => ({
+    ...options,
+    thinking,
+    maxTokens: options.maxTokens ?? DEFAULT_REQUIREMENTS_MAX_TOKENS,
+  });
+  const initialOptions = optionsWith(options.thinking ?? DEFAULT_REQUIREMENTS_THINKING);
+  try {
+    return await completeStructured(client, requestWith(initialOptions), spec, initialOptions);
+  } catch (error) {
+    if (
+      error instanceof GenerationError &&
+      error.code === 'truncated' &&
+      error.diagnostics?.finishReason === 'length' &&
+      initialOptions.thinking !== 'disabled'
+    ) {
+      // 调用方显式开启思考仍被 length 截断时只做一次确定性降级重试：关闭思考重发同一份提交请求。
+      const fallbackOptions = optionsWith('disabled');
+      const firstDiagnostics = error.diagnostics;
+      try {
+        const result = await completeStructured(client, requestWith(fallbackOptions), spec, fallbackOptions);
+        const firstUsage = firstDiagnostics.usage;
+        return firstUsage === undefined ? result : { ...result, usage: sumUsage([firstUsage, result.usage]) };
+      } catch (fallbackError) {
+        if (
+          fallbackError instanceof GenerationError &&
+          fallbackError.diagnostics !== null &&
+          fallbackError.diagnostics.previous === undefined
+        ) {
+          throw new GenerationError(
+            fallbackError.code,
+            fallbackError.message,
+            fallbackError.cause,
+            { ...fallbackError.diagnostics, previous: firstDiagnostics },
+            fallbackError.repairFailed,
+          );
+        }
+        throw fallbackError;
+      }
+    }
+    throw error;
+  }
 }
 
 function validateProposedScheme(

@@ -1,5 +1,5 @@
 /**
- * 体素化内核（M1a 转换层，docs/MASSING-CONVERSION-SPEC.md §2–§4）。
+ * 体素化内核（M1a 转换层，docs/GEOMETRY-RENDERING.md §4.3）。
  *
  * 负责：对二次校验通过的 ModelDocument 逐部件逐三角求交（三角 AABB 候选格 + 13 轴 SAT + 整数平面对齐的
  * 共面特判），生成壳格集；shell 模式按 thickness 做 6 邻接膨胀，solid 模式用 6 邻接洪水填内部并给开放壳标
@@ -97,7 +97,7 @@ export interface VoxelResult {
 
 const modeSchema = z.enum(['shell', 'solid']);
 const thicknessSchema = z.number().refine((value) => Number.isInteger(value) && value >= 1 && value <= MAX_THICKNESS, {
-  message: `thickness 必须是 1–${String(MAX_THICKNESS)} 的整数`,
+  error: `thickness 必须是 1–${String(MAX_THICKNESS)} 的整数`,
 });
 const overrideSchema = z
   .strictObject({ mode: modeSchema.optional(), thickness: thicknessSchema.optional() })

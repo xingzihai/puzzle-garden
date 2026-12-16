@@ -23,6 +23,8 @@ test('需求提示词保留用户原话、已有需求图与澄清回答，并�
   assert.match(prompt.user, /req-tea/);
   assert.match(prompt.user, /问：稻田在哪一侧？ 答：南侧。/);
   assert.match(prompt.user, /submit_requirements/);
+  assert.match(prompt.user, /预算限制用 kind=constraint/);
+  assert.match(prompt.user, /严禁重复键/);
   assert.ok(prompt.system.length + prompt.user.length < 30_000);
 });
 

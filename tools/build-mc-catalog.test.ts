@@ -119,6 +119,22 @@ test('生成状态索引、16 组连接、图集与可解码模型包', () => {
     const decoded = decodeModelPack(encodeModelPack(built.pack));
     assert.equal(decoded.models.length, built.pack.models.length);
     assert.ok(decoded.atlas.rgba.length > 4);
+    // 单臂在掩码方向触及格边界，无遮盖的端面也必须随之换向。双向对称时肉眼难发现镜像。
+    for (const [mask, id] of (built.catalog.connections['oak_fence'] ?? []).entries()) {
+      const boxes = decoded.models[id - 1]?.boxes;
+      assert.ok(boxes);
+      let actual = 0;
+      for (const arm of boxes.slice(1)) {
+        const side = arm.from[2] === 0 ? 1 : arm.to[0] === 16 ? 2 : arm.to[2] === 16 ? 4 : arm.from[0] === 0 ? 8 : 0;
+        assert.ok(side);
+        assert.deepEqual(
+          arm.faces.map(Boolean),
+          [2, 8, 0, 0, 4, 1].map((bit) => bit === side),
+        );
+        actual |= side;
+      }
+      assert.equal(actual, mask);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -17,7 +17,7 @@ import {
 } from './conversation-support.ts';
 import type { ConversationIO } from './conversation-types.ts';
 import { extractRequirements } from './generate.ts';
-import type { ExtractRequirementsInput, GenerationResult } from './generate.ts';
+import type { ExtractRequirementsInput, GenerateOptions, GenerationResult } from './generate.ts';
 import type { InteractionProgressCallback } from './generate-intent.ts';
 import type { BriefIssue } from './lint.ts';
 import type { RequirementGraph } from './requirements.ts';
@@ -42,10 +42,11 @@ export async function extractWithProgress(
   client: ChatClient,
   input: ExtractRequirementsInput,
   onProgress: InteractionProgressCallback | undefined,
+  options?: GenerateOptions,
 ): Promise<GenerationResult<RequirementGraph>> {
   onProgress?.({ kind: 'stage', stage: 'requirements', status: 'start' });
   try {
-    const result = await extractRequirements(client, input);
+    const result = await extractRequirements(client, input, options ?? {});
     const warnings = result.warnings?.map((warning) => `[${warning.code}] ${warning.message}`).join('；');
     onProgress?.({
       kind: 'stage',

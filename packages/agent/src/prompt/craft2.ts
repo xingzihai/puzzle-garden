@@ -5,7 +5,7 @@
  *   换成 DECOR-PLAN §3 的"表面装饰"整段，再复用 craft 的三段范例；由 system.ts 在 `variant: 'craft2'` 时
  *   插到"工作方式"之后、world.d.ts 之前（与 craft 相同位置）。
  * 不负责：拼接与 variant 选择（system.ts）、范例能否通过预检（craft.integration.test.ts）。
- * 内容来源：docs/DECOR-PLAN.md §3，逐字照抄；不保留旧立面层次段，避免重复堆叠。
+ * 内容来源：原 DECOR-PLAN §3 草稿，逐字照抄；不保留旧立面层次段，避免重复堆叠。
  */
 
 import { CRAFT_EXAMPLES, CRAFT_HINTS } from './craft.ts';

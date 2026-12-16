@@ -10,7 +10,7 @@
  */
 import { z } from 'zod';
 
-/** 各字段上限（docs/STANDARDS.md §3：字符串非空有合理上限、数组有上限）。 */
+/** 各字段上限（docs/DEVELOPMENT.md §4.4：字符串非空有合理上限、数组有上限）。 */
 const ID_MAX = 64;
 const NAME_MAX = 128;
 const TITLE_MAX = 200;

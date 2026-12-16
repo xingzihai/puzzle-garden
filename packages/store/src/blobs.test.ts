@@ -3,7 +3,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -53,5 +53,24 @@ describe('blobs', () => {
     writeFileSync(join(dir, 'd', 'leftover'), 'x');
     store.put(Uint8Array.from([9]));
     assert.equal(readdirSync(join(dir, 'd')).includes('leftover'), true);
+  });
+
+  it('原子写入：不留下临时文件；已存在 blob 跳过重写；两个 store 写同一 sha 只剩一份', () => {
+    const blobDir = join(dir, 'e');
+    const store = createBlobStore(blobDir);
+    const bytes = Uint8Array.from([10, 20, 30]);
+    const first = store.put(bytes);
+    assert.deepEqual(readdirSync(blobDir), [first.sha256]);
+    const target = join(blobDir, first.sha256);
+    writeFileSync(target, bytes);
+    const before = readFileSync(target);
+    const other = createBlobStore(blobDir);
+    assert.deepEqual(other.put(Uint8Array.from([10, 20, 30])), first);
+    assert.deepEqual(readdirSync(blobDir), [first.sha256]);
+    assert.deepEqual(readFileSync(target), before);
+    assert.equal(
+      readdirSync(blobDir).some((name) => name.endsWith('.tmp')),
+      false,
+    );
   });
 });

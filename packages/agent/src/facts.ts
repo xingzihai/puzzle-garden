@@ -1,3 +1,4 @@
+/* 事实行、测量段与覆盖段格式化同属一个纯模块，拆分另立任务。 */
 /**
  * 事实文本（AGENT-SPEC §3.2、§5、§6.1）：check_code 的测量段、每轮末尾的事实行、退化取消后的替代消息。
  *
@@ -7,6 +8,8 @@
  */
 
 import type { FloatingReport } from '@pg/analysis/floating';
+import { qualityFactLines } from '@pg/analysis/quality-facts';
+import type { QualityFacts } from '@pg/analysis/quality-facts';
 import type { Blocker, ReachReport } from '@pg/analysis/reach';
 import type { MissingReason, ReachTargets } from '@pg/analysis/reach-targets';
 import type { RoofProfile } from '@pg/analysis/roof-profile';
@@ -15,16 +18,32 @@ import type { SymmetryReport } from '@pg/analysis/symmetry';
 import type { CallDef } from '@pg/core/grid';
 import type { OverlapReport, OverlapSampleDetail, OverlapSummary } from '@pg/sandbox/run';
 
+import type { GateOutcome } from './gates.ts';
 import { planDigest, type PlanState } from './tools/plan.ts';
+import { isMassingToolName, TOOL_NAMES } from './tools/schemas.ts';
 
 /**
- * 提交窗口内仍可用的工具（AGENT-SPEC §13 第 6 条）。窗口通知用它，runner 也把它传给 systemPrompt，两处同源。
+ * 按草模 host 是否接线过滤提交窗口工具：窗口内始终停用 massing；host 未接线时也不列 read_massing，
+ * 与发给模型的工具表 / system 提示同源（决策 #112）。
+ */
+export function filterWindowTools<T extends string>(tools: readonly T[], massingEnabled: boolean): readonly T[] {
+  return tools.filter((tool) => tool !== 'massing' && (massingEnabled || !isMassingToolName(tool)));
+}
+
+/** 草模 host 接线（缺省）时可用的窗口工具；未接线时用 {@link filterWindowTools} 过滤。 */
+export function windowToolsFor(massingEnabled = true): readonly (typeof TOOL_NAMES)[number][] {
+  return filterWindowTools(TOOL_NAMES, massingEnabled);
+}
+
+/**
+ * 提交窗口内仍可用的工具：只停用 massing，其余工具放行，便于末轮修复、看图与核对。
+ * 窗口通知用它，runner 也把它传给 systemPrompt，两处同源；host 未接线时再按 massingEnabled 过滤 read_massing。
  * 放在这里而不是 prompt/system.ts：窗口通知与提示词共用同一份常量，避免 prompt 反向依赖运行状态。
  */
-export const WINDOW_TOOLS = ['read_code', 'edit_code', 'check_code', 'submit'] as const;
+export const WINDOW_TOOLS: readonly (typeof TOOL_NAMES)[number][] = windowToolsFor(true);
 
 /** 事实文本格式版本（进 `versions.factsFormat`）；措辞、截断规则或事实行结构改动时加 1。 */
-export const FACTS_FORMAT_VERSION = 10;
+export const FACTS_FORMAT_VERSION = 17;
 
 /** 测量段上限（§5）。 */
 export const MEASURES_MAX_CHARS = 2500;
@@ -65,8 +84,11 @@ function headUnits(text: string, n: number): string {
 
 // ───────────── 测量段 ─────────────
 
+/** 可选质量事实：成功时给结构化事实；失败时只保留一条降级文本，不改变测量/门槛状态。 */
+export type MeasureQuality = { readonly facts: QualityFacts } | { readonly unavailable: string };
+
 export interface MeasureInput {
-  /** 存档调用表：来源调用名与"用了"计数都从这里来（只信代码，`v02:docs/LESSONS.md` §2.5）。 */
+  /** 存档调用表：来源调用名与"用了"计数都从这里来（只信代码）。 */
   readonly calls: readonly CallDef[];
   /** `measureFloating(grid, { tag: 屋面格 })`。 */
   readonly floating: FloatingReport;
@@ -93,6 +115,8 @@ export interface MeasureInput {
     readonly covered: number;
     readonly total: number;
   }[];
+  /** 可选质量事实摘要（最多 5 行）；缺省时输出与旧格式一致，不可用时只写一行提示。 */
+  readonly quality?: MeasureQuality | undefined;
 }
 
 interface Caps {
@@ -159,6 +183,8 @@ const MISSING_TEXT: Record<MissingReason, string> = {
 function blockerText(b: Blocker, apiById: ReadonlyMap<number, string>): string {
   const step = `${pt(b.from)}→${pt(b.to)}`;
   switch (b.reason) {
+    case 'door-panel':
+      return `${step} 开门后侧向碰到门板`;
     case 'too-high':
       return `${step} 高差 2 格以上`;
     case 'too-far-down':
@@ -184,22 +210,26 @@ function reachLines(input: MeasureInput, apiById: ReadonlyMap<number, string>, c
     `可达：站立点 ${String(reach.standable)}，能到 ${String(reach.reached)}；` +
       `能到的最高站立高度 ${y(reach.maxReachedY)}，最高站立点 ${y(reach.maxStandableY)}。`,
   ];
+  // 超过展示上限时优先列出到不了和未定位的目标，避免后建楼层被前面的正常楼层挤掉。
+  const crowded = reachTargets.targets.length + reachTargets.missing.length > LIMITS.targets;
   const items = [
     ...reachTargets.targets.map((t, i) => ({
       callId: t.callId,
+      priority: reach.targets[i]?.reached === true ? 2 : 0,
       text:
         `${t.api}#${String(t.callId)}${t.api === 'roof' ? '（平顶）' : ''} ${pt(t.cell)} ` +
         (reach.targets[i]?.reached === true ? '能到' : '到不了'),
     })),
     ...reachTargets.missing.map((m) => ({
       callId: m.callId,
+      priority: 1,
       text: `${m.api}#${String(m.callId)}${m.api === 'roof' && m.reason !== 'args-truncated' && m.reason !== 'args-invalid' ? '（平顶）' : ''}${MISSING_TEXT[m.reason]}`,
     })),
-  ].sort((a, b) => a.callId - b.callId);
+  ].sort((a, b) => (crowded ? a.priority - b.priority : 0) || a.callId - b.callId);
   const skipped = reachTargets.skipped;
   if (items.length > 0) {
     const shown = items.slice(0, LIMITS.targets).map((t) => t.text);
-    const rest = items.length > LIMITS.targets ? `；…另 ${String(items.length - LIMITS.targets)} 个` : '';
+    const rest = crowded ? `；…另 ${String(items.length - LIMITS.targets)} 个` : '';
     lines.push(`  目标：${shown.join('；')}${rest}`);
   } else if (skipped.length === 0) {
     lines.push('  目标：没有 floorPlate 或平顶 roof 调用');
@@ -235,6 +265,54 @@ export function usedLine(calls: readonly CallDef[]): string {
   return sorted.length === 0 ? '用了：没有调用。' : `用了：${sorted.map(([n, k]) => `${n} ${String(k)}`).join('、')}。`;
 }
 
+/** 构件提示阈值：低层 set/box 至少 10 次且占全部调用 ≥80%，且没有 walls/roof/opening。 */
+export const CONSTRUCTION_HINT_MIN_CALLS = 10;
+export const CONSTRUCTION_HINT_LOW_LEVEL_RATIO = 0.8;
+
+/**
+ * 可测性软提示：低层 set/box 占绝对多数且缺少 walls/roof/opening 时，提醒高层构件能让质量事实识别
+ * 洞口/屋面/平墙等；只读调用表，不涉及门槛、submit 或测量结果。
+ */
+export function constructionHint(calls: readonly CallDef[]): string | null {
+  if (calls.length === 0) return null;
+  let setCalls = 0;
+  let boxCalls = 0;
+  for (const call of calls) {
+    if (call.api === 'set') setCalls += 1;
+    else if (call.api === 'box') boxCalls += 1;
+    else if (call.api === 'walls' || call.api === 'roof' || call.api === 'opening') return null;
+  }
+  const lowLevel = setCalls + boxCalls;
+  if (lowLevel < CONSTRUCTION_HINT_MIN_CALLS) return null;
+  if (lowLevel / calls.length < CONSTRUCTION_HINT_LOW_LEVEL_RATIO) return null;
+  const pct = Math.round((lowLevel / calls.length) * 100);
+  return (
+    `构件提示：本次 set ${String(setCalls)} 次、box ${String(boxCalls)} 次（占调用 ${String(pct)}%），walls/roof/opening 0 次；` +
+    '建议主结构/屋面/洞口改用高层构件生成，质量事实（洞口/屋面等）才能自动识别，也便于后续修订。'
+  );
+}
+
+/** 最后成功检查仍残留的可测项（仅作非阻断提示，不改变 submit 接受条件）。 */
+export interface CheckRisk {
+  readonly floating: number;
+  readonly seams: number;
+}
+
+export function checkRiskOf(measures: MeasureInput | undefined): CheckRisk | null {
+  if (measures === undefined) return null;
+  const floating = measures.floating.cells;
+  const seams = measures.seams.cells;
+  if (floating === 0 && seams === 0) return null;
+  return { floating, seams };
+}
+
+export function checkRiskText(risk: CheckRisk): string {
+  const parts: string[] = [];
+  if (risk.floating > 0) parts.push(`悬空 ${String(risk.floating)} 格`);
+  if (risk.seams > 0) parts.push(`夹层 ${String(risk.seams)} 格`);
+  return parts.join('、');
+}
+
 /** 存档里 y ≤ 0 的实体格：地表以下的事实，不判合格。 */
 function belowGroundLines(input: MeasureInput): string[] {
   const { cells, sources } = input.belowGround;
@@ -249,13 +327,28 @@ function wallCoverageLines(input: MeasureInput): string[] {
   for (const w of input.wallCoverage) {
     if (w.total === 0 || w.covered * 2 >= w.total) continue;
     const at = w.line > 0 ? `（第 ${String(w.line)} 行）` : '';
-    const pct = Math.round((w.covered / w.total) * 100);
+    const coverage =
+      w.covered === 0 ? '上方没有屋面，覆盖 0%' : `上方屋面或楼板覆盖 ${String(w.covered)}/${String(w.total)} 列`;
     lines.push(
       `walls#${String(w.callId)}${at}围合的 x∈[${String(w.minX)}, ${String(w.maxX)}]、` +
-        `z∈[${String(w.minZ)}, ${String(w.maxZ)}] 上方没有屋面，覆盖 ${String(pct)}%。`,
+        `z∈[${String(w.minZ)}, ${String(w.maxZ)}] ${coverage}。`,
     );
   }
   return lines;
+}
+
+/** 质量事实可选摘要：成功时最多 5 行；格式化自身异常也降级为一行提示，不破坏测量段。 */
+function qualityLines(quality: MeasureInput['quality']): string[] {
+  if (quality === undefined) return [];
+  if ('facts' in quality) {
+    try {
+      return [...qualityFactLines(quality.facts)];
+    } catch {
+      return ['质量事实不可用。'];
+    }
+  }
+  const reason = quality.unavailable.replace(/\s*\n\s*/g, ' ').trim();
+  return [reason === '' ? '质量事实不可用。' : `质量事实不可用：${reason}`];
 }
 
 /** 每个基本对称的轴一行；有只在一侧的玻璃 / 实体时列出前 cap 组（AGENT-SPEC §5）。 */
@@ -283,7 +376,7 @@ function symmetryLines(input: MeasureInput, apiById: ReadonlyMap<number, string>
   return lines;
 }
 
-function measureLines(input: MeasureInput, caps: Caps): string[] {
+function measureDetailLines(input: MeasureInput, caps: Caps): string[] {
   const apiById = new Map(input.calls.map((c) => [c.id, c.api]));
   return [
     '测量（事实，不判合格）：',
@@ -294,13 +387,56 @@ function measureLines(input: MeasureInput, caps: Caps): string[] {
     ...belowGroundLines(input),
     ...wallCoverageLines(input),
     ...symmetryLines(input, apiById, caps.symmetryGroups),
-    usedLine(input.calls),
   ];
+}
+
+/** 不带质量事实时的按行截断（保持旧行为逐字节不变）。 */
+function truncateLines(lines: readonly string[], note: string): string {
+  const kept: string[] = [];
+  let used = note.length;
+  for (const line of lines) {
+    if (used + line.length + 1 > MEASURES_MAX_CHARS) {
+      // 一行本身就放不下时截这一行的头部，保证至少有内容。
+      if (kept.length === 0) kept.push(headUnits(line, MEASURES_MAX_CHARS - note.length - 1));
+      break;
+    }
+    kept.push(line);
+    used += line.length + 1;
+  }
+  return [...kept, note].join('\n');
+}
+
+/** 带质量事实时的按行截断：优先保留头部与全部质量行，再把可用空间给其余明细。 */
+function truncateWithQuality(
+  detail: readonly string[],
+  quality: readonly string[],
+  used: string,
+  note: string,
+): string {
+  const header = detail[0] ?? '测量（事实，不判合格）：';
+  const body = detail.slice(1);
+  // 极端情况下质量行自身加头部、注记都超上限：截取质量文本头部并保留注记，仍不静默丢弃。
+  if ([header, ...quality, note].join('\n').length > MEASURES_MAX_CHARS) {
+    const full = [header, ...quality].join('\n');
+    const room = Math.max(0, MEASURES_MAX_CHARS - note.length - 1);
+    return `${headUnits(full, room)}\n${note}`;
+  }
+  const withUsed = [header, ...quality, used, note].join('\n').length <= MEASURES_MAX_CHARS;
+  const tail = withUsed ? [used] : [];
+  const kept: string[] = [header];
+  let length = [header, ...quality, ...tail, note].join('\n').length;
+  for (const line of body) {
+    if (length + line.length + 1 > MEASURES_MAX_CHARS) break;
+    kept.push(line);
+    length += line.length + 1;
+  }
+  return [...kept, ...quality, ...tail, note].join('\n');
 }
 
 /**
  * 测量段文本，≤ MEASURES_MAX_CHARS。超出时依次把差一步、悬空组、夹层组减到 1 条；
  * 仍超出就按行截断，末行写"（已截断，共 N 项）"，N 是未截断时的行数。
+ * 带质量事实时先为全部质量行、头部与截断注记保留预算，只用剩余空间容纳其他明细，避免质量摘要被长列表挤掉。
  */
 export function formatMeasures(input: MeasureInput): string {
   const steps: Caps[] = [
@@ -319,25 +455,19 @@ export function formatMeasures(input: MeasureInput): string {
     { blockers: 1, floatingGroups: 1, seamGroups: LIMITS.seamGroups, symmetryGroups: 1 },
     { blockers: 1, floatingGroups: 1, seamGroups: 1, symmetryGroups: 1 },
   ];
+  const quality = qualityLines(input.quality);
+  const used = usedLine(input.calls);
+  let detail: string[] = [];
   let lines: string[] = [];
   for (const caps of steps) {
-    lines = measureLines(input, caps);
+    detail = measureDetailLines(input, caps);
+    lines = [...detail, ...quality, used];
     const text = lines.join('\n');
     if (text.length <= MEASURES_MAX_CHARS) return text;
   }
   const note = `（已截断，共 ${String(lines.length)} 项）`;
-  const kept: string[] = [];
-  let used = note.length;
-  for (const line of lines) {
-    if (used + line.length + 1 > MEASURES_MAX_CHARS) {
-      // 一行本身就放不下时截这一行的头部，保证至少有内容。
-      if (kept.length === 0) kept.push(headUnits(line, MEASURES_MAX_CHARS - note.length - 1));
-      break;
-    }
-    kept.push(line);
-    used += line.length + 1;
-  }
-  return [...kept, note].join('\n');
+  if (quality.length === 0) return truncateLines(lines, note);
+  return truncateWithQuality(detail, quality, used, note);
 }
 
 /** 直接复用报告类型；两参数旧调用不要求提供无关的 cells。 */
@@ -441,7 +571,8 @@ export function formatOverlaps(
 
 // ───────────── 事实行 ─────────────
 
-export type CheckOutcome = 'ok' | 'precheck-failed' | 'build-error' | 'not-finished';
+export type CheckOutcome =
+  'ok' | 'precheck-failed' | 'build-error' | 'not-finished' | 'measurement-error' | 'gates-error';
 
 export interface FactsInput {
   readonly accounting?: 'unmetered';
@@ -462,8 +593,15 @@ export interface FactsInput {
    * 空串 / 空白稿可能已有版本号（例如窗口内先写了空稿），此时仍应提示 write_code。
    */
   readonly hasDraftCode?: boolean;
-  readonly lastCheck: { readonly version: number; readonly outcome: CheckOutcome; readonly hash?: string } | null;
+  readonly lastCheck: {
+    readonly version: number;
+    readonly outcome: CheckOutcome;
+    readonly hash?: string;
+    readonly gates?: GateOutcome;
+  } | null;
   readonly lastViewVersion: number | null;
+  /** 草模 host 是否接线；false 时窗口通知不列 read_massing（缺省 true，保持旧调用行为）。 */
+  readonly massingEnabled?: boolean;
   /**
    * 提交窗口状态；不在窗口内为 null。`entering` 只在窗口内第一次请求之前为 true。
    * `remaining` 为 null 表示轮数不限（决策 #87），窗口只由费用或墙钟触发。
@@ -475,6 +613,10 @@ export interface FactsInput {
   readonly warnings?: readonly string[];
   /** 施工计划；存在时追加一行摘要（Phase 3E）。缺省时输出与 Phase 3E 之前逐字节相同。 */
   readonly plan?: PlanState;
+  /** 进度软提示行（由 target 按确定性进度状态生成；缺省时输出与旧格式逐字节相同）。 */
+  readonly progress?: string;
+  /** 当前已成功检查版本尚未看过图时给出软提醒；缺省时不输出（保持旧调用逐字节不变）。 */
+  readonly viewFreshness?: { readonly version: number; readonly lastViewVersion: number | null };
 }
 
 const minutes = (ms: number): string => String(Math.floor(ms / 60_000));
@@ -482,20 +624,31 @@ const yuan = (cny: number): string => `¥${cny.toFixed(2)}`;
 
 function checkText(c: NonNullable<FactsInput['lastCheck']>): string {
   switch (c.outcome) {
-    case 'ok':
-      return `执行成功${c.hash === undefined ? '' : `（hash ${c.hash.slice(0, 4)}…）`}`;
+    case 'ok': {
+      const hash = c.hash === undefined ? '' : `（hash ${c.hash.slice(0, 4)}…）`;
+      const gates = c.gates?.passed === false ? `，骨架门槛未过 ${String(c.gates.failed.length)} 项` : '';
+      return `执行成功${hash}${gates}`;
+    }
     case 'precheck-failed':
       return '类型预检未通过';
     case 'build-error':
       return '执行出错';
     case 'not-finished':
       return '执行未完成';
+    case 'measurement-error':
+      return '执行成功但测量不可用';
+    case 'gates-error':
+      return '执行成功但门槛不可用';
   }
 }
 
 /** 窗口通知（C15）：轮数不限时写"费用或墙钟即将用完"，否则写剩余轮数。 */
-export function windowNotice(window: NonNullable<FactsInput['window']>, hasDraft = true): string {
-  const tools = `只能使用 ${WINDOW_TOOLS.join('、')}`;
+export function windowNotice(
+  window: NonNullable<FactsInput['window']>,
+  hasDraft = true,
+  massingEnabled = true,
+): string {
+  const tools = `只能使用 ${filterWindowTools(WINDOW_TOOLS, massingEnabled).join('、')}`;
   if (!hasDraft) {
     // 窗口可能先于首稿进入（fc7468 的费用窗口）：此时只能靠 write_code 把 v0 推进到 v1，
     // 必须把这条唯一出路写进事实行，否则模型会按“只能用 read/edit/check/submit”停在空稿上。
@@ -523,7 +676,14 @@ export function windowNotice(window: NonNullable<FactsInput['window']>, hasDraft
  */
 export function formatFacts(f: FactsInput): string {
   const lines: string[] = [];
-  if (f.event === 'no-tool') lines.push(NO_TOOL_NOTICE);
+  const current = f.lastCheck?.version === f.draftVersion ? f.lastCheck : null;
+  const hasDraft = f.hasDraftCode ?? f.draftVersion !== null;
+  const checked = current?.outcome === 'ok' && current.gates?.passed !== false;
+  if (f.event === 'no-tool') {
+    if (!hasDraft) lines.push('本轮没有调用工具，先用 write_code 建立初稿。');
+    else if (!checked) lines.push('本轮没有调用工具，请核对当前稿并调用 check_code。');
+    else lines.push(NO_TOOL_NOTICE);
+  }
   if (f.event === 'degenerate') lines.push(DEGENERATE_NOTICE);
   const turnHead =
     f.maxTurns === null
@@ -538,19 +698,44 @@ export function formatFacts(f: FactsInput): string {
     f.lastCheck === null ? '还没有检查' : `最近检查第 v${String(f.lastCheck.version)} 版：${checkText(f.lastCheck)}`;
   const view = f.lastViewVersion === null ? '还没有看图' : `最近看图：第 v${String(f.lastViewVersion)} 版`;
   lines.push(`${draft}；${check}。${view}。`);
-  if (f.window !== null) lines.push(windowNotice(f.window, f.hasDraftCode ?? f.draftVersion !== null));
+  if (f.window !== null) lines.push(windowNotice(f.window, hasDraft, f.massingEnabled ?? true));
+  const warnings = f.warnings ?? [];
+  // 若警告全部放不下会落成“另有 N 条提醒未显示”，预留这段尾部，避免长提示把事实行顶过上限。
+  const droppedTailReserve = warnings.length === 0 ? 0 : `\n（另有 ${String(warnings.length)} 条提醒未显示）`.length;
+  const budget = FACTS_MAX_CHARS - droppedTailReserve;
+  const hints: string[] = [];
+  // 门槛失败时 check_code 仍会产出可测量的存档，但 submit 会拒绝。此时优先保留可定位的首项，
+  // 不用旧版本的进度或看图提示引导模型提交。修订后也不把旧版的失败归到新稿。
+  if (current?.outcome === 'ok' && current.gates?.passed === false) {
+    const first = current.gates.failed[0]?.replace(/\s+/g, ' ').trim();
+    hints.push(`先修复后重新 check_code。${first ? `首项为${first}` : ''}`);
+  }
+  if (checked && f.progress !== undefined && f.progress.trim() !== '') hints.push(f.progress);
+  if (checked && f.viewFreshness !== undefined && f.viewFreshness.lastViewVersion !== f.viewFreshness.version) {
+    const viewed =
+      f.viewFreshness.lastViewVersion === null
+        ? '还没有看图'
+        : `最近看图第 v${String(f.viewFreshness.lastViewVersion)} 版`;
+    hints.push(
+      `看图提醒：当前稿第 v${String(f.viewFreshness.version)} 版尚未看过图（${viewed}）；提交前建议先 view_building 核对当前版本。`,
+    );
+  }
+  for (const hint of hints) {
+    const room = budget - (lines.join('\n').length + 1);
+    if (room < 16) break;
+    lines.push(hint.length <= room ? hint : `${headUnits(hint, room - 1)}…`);
+  }
   const withoutPlan = lines.join('\n');
   // 计划摘要只占一行；极端情况下按剩余空间截断，保证事实行不超上限。缺省 plan 时不动任何字节。
   let base = withoutPlan;
   const plan = f.plan;
   if (plan !== undefined) {
     const line = planDigest(plan);
-    const room = FACTS_MAX_CHARS - withoutPlan.length - 1;
+    const room = budget - withoutPlan.length - 1;
     if (room > 0) {
       base = `${withoutPlan}\n${line.length <= room ? line : `${headUnits(line, room - 1)}…`}`;
     }
   }
-  const warnings = f.warnings ?? [];
   const withWarnings = (k: number): string => {
     const dropped = warnings.length - k;
     const tail = dropped === 0 ? [] : [`（另有 ${String(dropped)} 条提醒未显示）`];

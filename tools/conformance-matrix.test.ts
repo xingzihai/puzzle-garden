@@ -645,11 +645,22 @@ test('参数解析与 CLI：--help / 未知参数 / --strict / --json / --out', 
   }
 });
 
-test('矩阵运行的临时目录在结束后清理', () => {
-  const prefix = 'pg-conformance-matrix-';
-  const before = new Set(readdirSync(tmpdir()).filter((name) => name.startsWith(prefix)));
-  const report = runConformanceMatrix();
+test('矩阵运行只清理本次创建的临时目录', (t) => {
+  const tempParent = mkdtempSync(join(tmpdir(), 'pg-matrix-test-'));
+  t.after(() => {
+    rmSync(tempParent, { recursive: true, force: true });
+  });
+  const sibling = mkdtempSync(join(tempParent, 'pg-conformance-matrix-'));
+  const report = runConformanceMatrix({
+    tempParent,
+    buildFixture: (house, variant) => {
+      assert.equal(readdirSync(tempParent).length, 2);
+      return buildFixture(house, variant);
+    },
+  });
   assert.equal(report.summary.unexpected, 0);
-  const leftovers = readdirSync(tmpdir()).filter((name) => name.startsWith(prefix) && !before.has(name));
-  assert.deepEqual(leftovers, []);
+  assert.deepEqual(
+    readdirSync(tempParent).map((name) => join(tempParent, name)),
+    [sibling],
+  );
 });

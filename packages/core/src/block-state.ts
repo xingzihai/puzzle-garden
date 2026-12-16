@@ -1,5 +1,5 @@
 /**
- * 方块状态：注入方块表、解析 / 校验 / 规范化 / 格式化方块状态字符串（docs/CORE-SPEC.md §1、§3）。
+ * 方块状态：注入方块表、解析 / 校验 / 规范化 / 格式化方块状态字符串（docs/GEOMETRY-RENDERING.md §1.3）。
  *
  * 负责：把 `oak_stairs[facing=east]` 这样的文本变成唯一的规范形式，非法输入给出能直接指导修改的报错。
  * 不负责：读方块数据文件（由调用方注入）、方块颜色与中文名（@pg/blocks）。
@@ -19,22 +19,22 @@ const propertySchema = z
     values: z.array(idString).min(1),
     default: idString,
   })
-  .refine((p) => p.values.includes(p.default), { message: 'default 不在 values 里' })
-  .refine((p) => new Set(p.values).size === p.values.length, { message: 'values 有重复' });
+  .refine((p) => p.values.includes(p.default), { error: 'default 不在 values 里' })
+  .refine((p) => new Set(p.values).size === p.values.length, { error: 'values 有重复' });
 
 const blockSchema = z
   .object({ name: idString, properties: z.array(propertySchema) })
   .refine((b) => new Set(b.properties.map((p) => p.name)).size === b.properties.length, {
-    message: '属性名重复',
+    error: '属性名重复',
   });
 
 const tableSchema = z.object({
   blocks: z
     .array(blockSchema)
     .min(1)
-    .refine((bs) => new Set(bs.map((b) => b.name)).size === bs.length, { message: '方块名重复' })
+    .refine((bs) => new Set(bs.map((b) => b.name)).size === bs.length, { error: '方块名重复' })
     .refine((bs) => bs.some((b) => b.name === 'air' && b.properties.length === 0), {
-      message: '缺少无属性的 air',
+      error: '缺少无属性的 air',
     }),
 });
 

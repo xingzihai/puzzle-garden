@@ -1,9 +1,12 @@
+/* 事实行、测量段与覆盖段的回归用例集中在一个文件，便于与规格逐条对照。 */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import type { FloatingReport } from '@pg/analysis/floating';
 import type { ReachReport } from '@pg/analysis/reach';
 import type { ReachTargets } from '@pg/analysis/reach-targets';
+import { formatQualityFacts } from '@pg/analysis/quality-facts';
+import type { QualityFacts } from '@pg/analysis/quality-facts';
 import type { RoofProfile } from '@pg/analysis/roof-profile';
 import { loadRegistry } from '@pg/blocks/load';
 import type { CallDef } from '@pg/core/grid';
@@ -25,12 +28,18 @@ import {
   MEASURES_MAX_CHARS,
   OVERLAPS_MAX_CHARS,
   NO_TOOL_NOTICE,
+  WINDOW_TOOLS,
+  checkRiskOf,
+  checkRiskText,
+  constructionHint,
   degenerateContent,
+  filterWindowTools,
   formatFacts,
   formatMeasures,
   formatOverlaps,
   usedLine,
   windowNotice,
+  windowToolsFor,
 } from './facts.ts';
 import type { FactsInput, MeasureInput } from './facts.ts';
 import { applyPlanAction, initialPlanState, planDigest } from './tools/plan.ts';
@@ -206,7 +215,23 @@ describe('formatMeasures', () => {
     assert.ok(!text.includes('roof#36'));
   });
 
-  it('y ≤ 0 格与围合墙无屋面各写一行；覆盖 ≥ 50%、无地下格不写', () => {
+  it('超过目标上限时优先报告排在正常楼板之后的不可达楼层和未定位目标', () => {
+    const base = example();
+    const targets = Array.from({ length: 13 }, (_, i) => ({
+      callId: i + 1,
+      api: 'floorPlate' as const,
+      cell: { x: 0, y: 4 * i + 1, z: 0 },
+    }));
+    const text = formatMeasures({
+      ...base,
+      reachTargets: { targets, missing: [{ callId: 14, api: 'roof', reason: 'no-standable' }], skipped: [] },
+      reach: { ...base.reach, targets: targets.map(({ callId, cell }) => ({ cell, reached: callId !== 13 })) },
+    });
+    assert.match(text, /目标：floorPlate#13 \(0,49,0\) 到不了；roof#14（平顶）上方没有站立点，没有目标；floorPlate#1 /);
+    assert.match(text, /；…另 2 个/);
+  });
+
+  it('y ≤ 0 格与围合墙无屋面各写一行；部分覆盖给列数，覆盖 ≥ 50%、无地下格不写', () => {
     const base = example();
     const text = formatMeasures({
       ...base,
@@ -214,11 +239,13 @@ describe('formatMeasures', () => {
       wallCoverage: [
         { callId: 1, line: 12, minX: -4, maxX: 4, minZ: -4, maxZ: 4, covered: 0, total: 81 },
         { callId: 2, line: 0, minX: 0, maxX: 4, minZ: 0, maxZ: 4, covered: 25, total: 25 },
+        { callId: 3, line: 0, minX: 0, maxX: 4, minZ: 0, maxZ: 4, covered: 12, total: 25 },
       ],
     });
     assert.ok(text.includes('y ≤ 0 有 3 格（地表以下），来源 set#30、box#31。'));
     assert.ok(text.includes('walls#1（第 12 行）围合的 x∈[-4, 4]、z∈[-4, 4] 上方没有屋面，覆盖 0%。'));
     assert.ok(!text.includes('walls#2'));
+    assert.match(text, /walls#3.*上方屋面或楼板覆盖 12\/25 列。/);
     assert.ok(!formatMeasures(base).includes('y ≤ 0'));
     assert.ok(!formatMeasures(base).includes('上方没有屋面'));
   });
@@ -305,6 +332,174 @@ describe('formatMeasures', () => {
   });
 });
 
+const qualityFacts: QualityFacts = {
+  totalCells: 4,
+  luminance: {
+    totalCells: 4,
+    bands: [
+      { band: 'dark', cells: 1, ratio: 0.25 },
+      { band: 'mid', cells: 2, ratio: 0.5 },
+      { band: 'light', cells: 1, ratio: 0.25 },
+      { band: 'bright', cells: 0, ratio: 0 },
+    ],
+    unclassifiedCells: 0,
+  },
+  walls: {
+    top: [
+      {
+        axis: 'x',
+        plane: 0,
+        uMin: 0,
+        uMax: 1,
+        yMin: 1,
+        yMax: 2,
+        material: 'stone_bricks',
+        cells: 4,
+        widthCells: 2,
+        heightCells: 2,
+        bounds: { min: [0, 1, 0], max: [1, 2, 0] },
+      },
+    ],
+  },
+  openings: {
+    count: 1,
+    windowCount: 1,
+    doorCount: 0,
+    otherCount: 0,
+    widthCells: { min: 1, max: 1, distinct: [1] },
+    heightCells: { min: 1, max: 1 },
+    windows: {
+      count: 1,
+      sillAligned: false,
+      headAligned: false,
+      sillMin: 2,
+      sillMax: 2,
+      sillDistinct: [2],
+      headMin: 3,
+      headMax: 3,
+      headDistinct: [3],
+    },
+    spacings: [],
+    items: [],
+    omitted: 0,
+  },
+  roofs: {
+    items: [
+      {
+        callId: 20,
+        line: 0,
+        topCells: 1,
+        eaveY: 5,
+        ridgeY: 5,
+        riseCells: 0,
+        form: 'flat',
+        minX: 0,
+        maxX: 0,
+        minZ: 0,
+        maxZ: 0,
+      },
+    ],
+  },
+  massing: {
+    cells: 4,
+    minX: 0,
+    maxX: 1,
+    minZ: 0,
+    maxZ: 0,
+    spanX: 2,
+    spanZ: 1,
+    minY: 1,
+    maxY: 2,
+    heightCells: 2,
+    footprintColumns: 2,
+    connectedComponents: 1,
+    gridParts: 0,
+  },
+};
+
+describe('formatMeasures 可选质量事实', () => {
+  it('缺省 quality 时输出逐字节不变；提供时追加最多 5 行、位于用了之前且不判合格', () => {
+    const base = formatMeasures(example());
+    assert.ok(!base.includes('质量·'));
+    const withQuality = formatMeasures({ ...example(), quality: { facts: qualityFacts } });
+    assert.ok(withQuality.length <= MEASURES_MAX_CHARS);
+    assert.ok(withQuality.includes('质量·明度：总格 4'));
+    assert.ok(withQuality.includes('质量·平墙 Top3：stone_bricks 沿x z=0'));
+    assert.ok(withQuality.includes('质量·洞口：共 1 处（窗 1）；窗台 y=2，窗顶 y=3，宽 1 格。'));
+    assert.ok(withQuality.includes('质量·屋面：roof#20 平顶 y=5'));
+    assert.ok(withQuality.includes('质量·体量（口径：剔除 roof 调用格）'));
+    const lines = withQuality.split('\n');
+    const qualityLines = lines.filter((line) => line.startsWith('质量·'));
+    assert.equal(qualityLines.length, 5);
+    assert.ok(lines.includes('质量·明度：总格 4；暗 1（25.0%）、中 2（50.0%）、浅 1（25.0%）、亮 0（0.0%）。'));
+    assert.ok(withQuality.indexOf('质量·体量') < withQuality.indexOf('用了：'));
+    assert.doesNotMatch(withQuality, /通过|不合格|应当|必须修/);
+  });
+
+  it('quality 不可用时只降级为一行提示，换行压平；格式化抛错也降级而不抛出', () => {
+    const unavailable = formatMeasures({
+      ...example(),
+      quality: { unavailable: '方块表读取失败\n第二行' },
+    });
+    const lines = unavailable.split('\n');
+    const notice = lines.filter((line) => line.includes('质量事实不可用'));
+    assert.equal(notice.length, 1);
+    assert.equal(notice[0], '质量事实不可用：方块表读取失败 第二行');
+    assert.ok(unavailable.includes('用了：'));
+    assert.ok(unavailable.length <= MEASURES_MAX_CHARS);
+
+    const broken = formatMeasures({
+      ...example(),
+      quality: { facts: { totalCells: 1, luminance: undefined } as unknown as QualityFacts },
+    });
+    assert.match(broken, /质量事实不可用。/);
+    assert.ok(broken.includes('用了：'));
+  });
+
+  it('超长呼叫列表触发截断时，5 行质量摘要仍逐行完整保留且总长受限', () => {
+    const expectedQuality = formatQualityFacts(qualityFacts).split('\n');
+    assert.equal(expectedQuality.length, 5);
+    const calls = Array.from({ length: 500 }, (_, i) => call(i + 100, `api_${String(i)}_${'y'.repeat(12)}`));
+    const input: MeasureInput = { ...example(), calls, quality: { facts: qualityFacts } };
+    const text = formatMeasures(input);
+    assert.ok(text.length <= MEASURES_MAX_CHARS, String(text.length));
+    assert.match(text, /（已截断，共 \d+ 项）$/);
+    assert.ok(text.startsWith('测量（事实，不判合格）：\n'));
+    const lines = text.split('\n');
+    for (const line of expectedQuality) assert.ok(lines.includes(line), `缺少完整质量行：${line}`);
+    assert.ok(lines.filter((line) => line.startsWith('质量·')).length === 5);
+    assert.equal(formatMeasures(input), text, '截断结果应确定');
+  });
+
+  it('质量行之前的长行放不下时只截断其他明细，质量摘要不被挤掉', () => {
+    const expectedQuality = formatQualityFacts(qualityFacts).split('\n');
+    const long = 'x'.repeat(1200);
+    const text = formatMeasures({
+      ...example(),
+      belowGround: { cells: 3, sources: [long, long, long] },
+      quality: { facts: qualityFacts },
+    });
+    assert.ok(text.length <= MEASURES_MAX_CHARS, String(text.length));
+    assert.match(text, /（已截断，共 \d+ 项）$/);
+    const lines = text.split('\n');
+    for (const line of expectedQuality) assert.ok(lines.includes(line), `缺少完整质量行：${line}`);
+    assert.ok(!text.includes(long), '超长地表下来源行应被省略/截断，为质量摘要让出预算');
+    assert.ok(text.startsWith('测量（事实，不判合格）：\n'));
+  });
+
+  it('质量事实不可用提示在超长测量下也只保留一行并可见', () => {
+    const calls = Array.from({ length: 500 }, (_, i) => call(i + 100, `api_${String(i)}_${'y'.repeat(12)}`));
+    const text = formatMeasures({
+      ...example(),
+      calls,
+      quality: { unavailable: '方块表读取失败' },
+    });
+    assert.ok(text.length <= MEASURES_MAX_CHARS, String(text.length));
+    assert.equal(text.split('\n').filter((line) => line.includes('质量事实不可用')).length, 1);
+    assert.ok(text.includes('质量事实不可用：方块表读取失败'));
+  });
+});
+
 describe('formatMeasures 左右对称', () => {
   const axis = (
     over: Partial<MeasureInput['symmetry']['axes'][number]> = {},
@@ -387,6 +582,39 @@ describe('usedLine / formatOverlaps', () => {
       '用了：box 2、set 2、opening 1。',
     );
     assert.equal(usedLine([]), '用了：没有调用。');
+  });
+
+  it('构件提示：低层 set/box 占绝对多数且缺少 walls/roof/opening 才提示，不改变测量事实', () => {
+    const low = Array.from({ length: 10 }, (_, i) => call(i + 1, i % 3 === 0 ? 'box' : 'set'));
+    const hint = constructionHint(low);
+    assert.ok(hint !== null);
+    assert.match(hint, /本次 set 6 次、box 4 次（占调用 100%）/);
+    assert.match(hint, /walls\/roof\/opening 0 次/);
+    assert.match(hint, /质量事实（洞口\/屋面等）才能自动识别/);
+    assert.equal(constructionHint(low), hint, '纯函数、确定性');
+    // 数量不足、占比不够、已有任一高层构件都不提示。
+    assert.equal(constructionHint(low.slice(0, 9)), null);
+    assert.equal(constructionHint([...low, ...Array.from({ length: 4 }, (_, i) => call(20 + i, 'floorPlate'))]), null);
+    for (const high of ['walls', 'roof', 'opening']) {
+      assert.equal(constructionHint([...low, call(99, high)]), null, high);
+    }
+    const exampleCalls = example().calls;
+    assert.equal(constructionHint(exampleCalls), null);
+  });
+
+  it('最后检查风险摘要只报非零悬空/夹层，不改变 submit 条件', () => {
+    assert.equal(checkRiskOf(undefined), null);
+    assert.equal(checkRiskOf({ ...example(), seams: { cells: 0, groups: [] } }), null);
+    const risky: MeasureInput = {
+      ...example(),
+      floating: { cells: 3, edgeOnly: 0, groups: [] },
+      seams: { cells: 0, groups: [] },
+    };
+    const risk = checkRiskOf(risky);
+    assert.deepEqual(risk, { floating: 3, seams: 0 });
+    assert.equal(checkRiskText(risk), '悬空 3 格');
+    const both = { floating: 3, seams: 12 };
+    assert.equal(checkRiskText(both), '悬空 3 格、夹层 12 格');
   });
 
   it('覆盖计数', () => {
@@ -605,17 +833,61 @@ describe('formatFacts', () => {
   it('还没有代码、检查、看图；各种检查结果', () => {
     const first = formatFacts({ ...facts, draftVersion: null, lastCheck: null, lastViewVersion: null });
     assert.ok(first.endsWith('当前稿：还没有代码；还没有检查。还没有看图。'));
-    const outcome = (o: 'precheck-failed' | 'build-error' | 'not-finished' | 'ok') =>
-      formatFacts({ ...facts, lastCheck: { version: 8, outcome: o } });
+    const outcome = (
+      o: 'precheck-failed' | 'build-error' | 'not-finished' | 'measurement-error' | 'gates-error' | 'ok',
+    ) => formatFacts({ ...facts, lastCheck: { version: 8, outcome: o } });
     assert.ok(outcome('precheck-failed').includes('最近检查第 v8 版：类型预检未通过'));
     assert.ok(outcome('build-error').includes('最近检查第 v8 版：执行出错'));
     assert.ok(outcome('not-finished').includes('最近检查第 v8 版：执行未完成'));
+    assert.ok(outcome('measurement-error').includes('最近检查第 v8 版：执行成功但测量不可用'));
+    assert.ok(outcome('gates-error').includes('最近检查第 v8 版：执行成功但门槛不可用'));
     assert.ok(outcome('ok').includes('最近检查第 v8 版：执行成功。'));
+  });
+
+  it('执行成功但骨架门未过时指出首项，避免建议直接提交，过门后恢复正常', () => {
+    const gates = { passed: false, failed: ['结构跨度：x 12（要求 15–20）', '可达目标：1 处到不了'] };
+    const input: FactsInput = {
+      ...facts,
+      lastCheck: { version: 9, outcome: 'ok', gates },
+      progress: '核对当前版本后考虑提交。',
+      viewFreshness: { version: 9, lastViewVersion: 6 },
+      event: 'no-tool',
+    };
+    const text = formatFacts(input);
+    assert.match(text, /执行成功，骨架门槛未过 2 项/);
+    assert.match(text, /先修复后重新 check_code.*结构跨度：x 12/);
+    assert.doesNotMatch(text, /考虑提交|调用 submit|看图提醒/);
+    const fixed = formatFacts({
+      ...input,
+      lastCheck: { version: 9, outcome: 'ok', gates: { passed: true, failed: [] } },
+    });
+    assert.doesNotMatch(fixed, /门槛未过/);
+    assert.match(fixed, /看图提醒/);
+    const newer = formatFacts({ ...input, draftVersion: 10 });
+    assert.match(newer, /最近检查第 v9 版：执行成功，骨架门槛未过 2 项/);
+    assert.doesNotMatch(newer, /结构跨度|考虑提交|调用 submit|看图提醒/);
+    assert.match(newer, /check_code/);
+  });
+
+  it('门槛提示与窗口、警告并存时不突破事实行预算，失败项只占一行', () => {
+    const gates = { passed: false, failed: ['指定区域\n名称' + '😀'.repeat(500)] };
+    const text = formatFacts({
+      ...facts,
+      event: 'degenerate',
+      window: { remaining: 3, entering: true },
+      lastCheck: { version: 9, outcome: 'ok', gates },
+      warnings: ['检测到重复调用'.repeat(100)],
+    });
+    assert.ok(text.length <= FACTS_MAX_CHARS);
+    assert.match(text, /指定区域 名称/);
+    assert.match(text, /另有 1 条提醒未显示/);
+    assert.equal(text.isWellFormed(), true);
   });
 
   it('提交窗口（C15）：进入时列出可用工具，之后写剩余轮数', () => {
     const enter = formatFacts({ ...facts, window: { remaining: 3, entering: true } });
-    assert.ok(enter.endsWith('\n进入提交窗口：剩余 3 轮，只能使用 read_code、edit_code、check_code、submit。'));
+    assert.ok(enter.endsWith(`\n进入提交窗口：剩余 3 轮，只能使用 ${WINDOW_TOOLS.join('、')}。`));
+    assert.ok(WINDOW_TOOLS.includes('read_massing'));
     const later = formatFacts({ ...facts, window: { remaining: 2, entering: false } });
     assert.ok(later.endsWith('\n提交窗口：剩余 2 轮。'));
     assert.equal(windowNotice({ remaining: 1, entering: false }), '提交窗口：剩余 1 轮。');
@@ -631,13 +903,13 @@ describe('formatFacts', () => {
     });
     assert.ok(
       enter.endsWith(
-        '\n进入提交窗口：当前还没有代码，先 write_code 建立初稿；之后只能使用 read_code、edit_code、check_code、submit。',
+        `\n进入提交窗口：当前还没有代码，先 write_code 建立初稿；之后只能使用 ${WINDOW_TOOLS.join('、')}。`,
       ),
     );
     const later = formatFacts({ ...facts, draftVersion: null, window: { remaining: 2, entering: false } });
     assert.ok(
       later.endsWith(
-        '\n提交窗口：剩余 2 轮。当前还没有代码，先 write_code 建立初稿；之后只能使用 read_code、edit_code、check_code、submit。',
+        `\n提交窗口：剩余 2 轮。当前还没有代码，先 write_code 建立初稿；之后只能使用 ${WINDOW_TOOLS.join('、')}。`,
       ),
     );
     // 空串 / 空白稿即使已有版本号，也按“还没有可用代码”给窗口例外句。
@@ -652,13 +924,33 @@ describe('formatFacts', () => {
     assert.ok(!formatFacts({ ...facts, window: { remaining: 2, entering: false } }).includes('先 write_code 建立初稿'));
   });
 
+  it('host 未接线（massingEnabled=false）：窗口通知与提示词共用过滤，不列 massing / read_massing', () => {
+    const off = windowToolsFor(false);
+    assert.ok(!off.includes('massing'));
+    assert.ok(!off.includes('read_massing'));
+    assert.deepEqual(off, filterWindowTools(WINDOW_TOOLS, false));
+    assert.ok(!filterWindowTools(WINDOW_TOOLS, false).includes('read_massing'));
+    assert.ok(filterWindowTools(WINDOW_TOOLS, true).includes('read_massing'));
+    const enter = formatFacts({
+      ...facts,
+      massingEnabled: false,
+      window: { remaining: 3, entering: true },
+    });
+    assert.ok(enter.endsWith(`\n进入提交窗口：剩余 3 轮，只能使用 ${off.join('、')}。`));
+    assert.ok(!enter.includes('massing'));
+    assert.equal(
+      windowNotice({ remaining: 1, entering: true }, true, false),
+      `进入提交窗口：剩余 1 轮，只能使用 ${off.join('、')}。`,
+    );
+  });
+
   it('轮数不限（决策 #87）：状态行不写"共 M 轮"；窗口文案写费用或墙钟', () => {
     const free = formatFacts({ ...facts, maxTurns: null });
     assert.ok(free.startsWith('[第 12 轮｜已花 ¥0.41 / 上限 ¥3.50｜墙钟 6 分 / 40 分]'));
     assert.ok(!free.includes('共 60 轮'));
 
     const enter = formatFacts({ ...facts, maxTurns: null, window: { remaining: null, entering: true } });
-    assert.ok(enter.endsWith('\n进入提交窗口：只能使用 read_code、edit_code、check_code、submit。'));
+    assert.ok(enter.endsWith(`\n进入提交窗口：只能使用 ${WINDOW_TOOLS.join('、')}。`));
     const later = formatFacts({ ...facts, maxTurns: null, window: { remaining: null, entering: false } });
     assert.ok(later.endsWith('\n提交窗口：费用或墙钟即将用完。'));
     assert.equal(windowNotice({ remaining: null, entering: false }), '提交窗口：费用或墙钟即将用完。');
@@ -713,6 +1005,36 @@ describe('formatFacts', () => {
     assert.match(text, /（另有 \d+ 条提醒未显示）$/);
   });
 
+  it('进度提示与看图提醒：各自只在提供时追加；超过上限时截断或省略提醒，状态不丢失', () => {
+    const base = formatFacts(facts);
+    const withProgress = formatFacts({ ...facts, progress: '进度提示：已 12 轮无可测改善；建议聚焦最高杠杆修复。' });
+    assert.equal(withProgress, `${base}\n进度提示：已 12 轮无可测改善；建议聚焦最高杠杆修复。`);
+    const fresh = formatFacts({ ...facts, viewFreshness: { version: 9, lastViewVersion: 6 } });
+    assert.equal(
+      fresh,
+      `${base}\n看图提醒：当前稿第 v9 版尚未看过图（最近看图第 v6 版）；提交前建议先 view_building 核对当前版本。`,
+    );
+    const same = formatFacts({ ...facts, viewFreshness: { version: 9, lastViewVersion: 9 } });
+    assert.equal(same, base);
+    assert.ok(!same.includes('看图提醒'), '同版本已看图不提示');
+    const never = formatFacts({
+      ...facts,
+      lastViewVersion: null,
+      viewFreshness: { version: 9, lastViewVersion: null },
+    });
+    assert.match(never, /还没有看图/);
+    // 两者同时存在仍受 400 字符上限约束，状态行保持完整。
+    const long = `进度提示：${'很'.repeat(300)}`;
+    const crowded = formatFacts({
+      ...facts,
+      progress: long,
+      viewFreshness: { version: 9, lastViewVersion: 6 },
+      warnings: ['同一调用已连续 3 次'],
+    });
+    assert.ok(crowded.length <= FACTS_MAX_CHARS, String(crowded.length));
+    assert.ok(crowded.startsWith(base));
+  });
+
   it('状态部分四行全出现、数字取大时仍远小于上限', () => {
     const text = formatFacts({
       ...facts,
@@ -745,6 +1067,6 @@ describe('degenerateContent（§3.2 退化取消）', () => {
   });
 });
 
-it('FACTS_FORMAT_VERSION 当前为 10（窗口先于首稿时写 v0 例外）', () => {
-  assert.equal(FACTS_FORMAT_VERSION, 10);
+it('FACTS_FORMAT_VERSION 当前为 17（分组核对窗高、保留骨架门槛结果）', () => {
+  assert.equal(FACTS_FORMAT_VERSION, 17);
 });

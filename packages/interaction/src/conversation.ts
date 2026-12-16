@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 主循环串起澄清、冲突菜单、检查与确认；拆开会让恢复分支的上下文传递更绕。 */
+/* 主循环串起澄清、冲突菜单、检查与确认；拆开会让恢复分支的上下文传递更绕。 */
 /**
  * 用户交互 agent 的最小闭环：需求 → 澄清 → 方案 → 确认 / 定向修订 → 编译 → 落盘。
  *
@@ -34,7 +34,7 @@ import {
   showScheme,
 } from './conversation-support.ts';
 import { proposeScheme } from './generate.ts';
-import type { ProposeSchemeOptions, SubmissionOutputMode } from './generate.ts';
+import type { GenerateOptions, ProposeSchemeOptions, SubmissionOutputMode, ThinkingPreference } from './generate.ts';
 import type { InteractionProgressCallback } from './generate-intent.ts';
 import type { BriefIssue } from './lint.ts';
 import type { ClarificationExchange } from './prompts.ts';
@@ -73,6 +73,8 @@ export interface DesignConversationOptions {
   readonly maxClarificationRounds?: number;
   /** 生成协议：网页 live 默认 content-json；mock 可保持 tool。 */
   readonly outputMode?: SubmissionOutputMode;
+  /** 需求抽取 / 澄清重抽取的思考档位；默认 disabled，显式 max / enabled 可覆盖（不影响方案生成阶段）。 */
+  readonly thinking?: ThinkingPreference;
   /** 流式进度；只用于展示与诊断，不进入 SessionState / artifacts。 */
   readonly onProgress?: InteractionProgressCallback;
 }
@@ -133,6 +135,7 @@ async function clarify(
   storage: ConversationStorage | undefined,
   maxRounds: number,
   onProgress: InteractionProgressCallback | undefined,
+  requirementsOptions: GenerateOptions,
 ): Promise<{
   readonly state: SessionState;
   readonly questions: readonly ClarificationQuestion[];
@@ -179,6 +182,7 @@ async function clarify(
         answers: exchanges,
       },
       onProgress,
+      requirementsOptions,
     );
     graph = extracted.value;
     round += 1;
@@ -211,6 +215,7 @@ async function answerPendingQuestions(
   io: ConversationIO,
   storage: ConversationStorage | undefined,
   onProgress: InteractionProgressCallback | undefined,
+  requirementsOptions: GenerateOptions,
 ): Promise<{
   readonly state: SessionState;
   readonly questions: readonly ClarificationQuestion[];
@@ -234,6 +239,7 @@ async function answerPendingQuestions(
       answers: exchanges,
     },
     onProgress,
+    requirementsOptions,
   );
   const next = reduceSession(state, { kind: 'answerQuestions', answers, graph: extracted.value });
   await persist(storage, next);
@@ -336,9 +342,14 @@ async function finalize(
     next = reduceSession(next, { kind: 'confirmDesign', designRevision: scheme.meta.revision });
     await persist(storage, next);
   }
+  // confirmDesign 生成新的 confirmed 副本，预审时的 scheme 仍是草案。
+  const confirmed = currentScheme(next);
+  if (confirmed?.meta.status !== 'confirmed' || confirmed.meta.revision !== next.confirmedDesignRevision) {
+    throw new ConversationError('会话的当前方案与已确认版本不一致，无法编译。');
+  }
   if (next.stage === 'confirm') {
     const requirements = requireRequirements(next);
-    const brief = compileBuildBrief(scheme, requirements);
+    const brief = compileBuildBrief(confirmed, requirements);
     const issues = lintBrief(brief, requirements);
     if (issues.length > 0) {
       throw new ConversationError(
@@ -367,7 +378,7 @@ async function finalize(
   }
   return {
     state: next,
-    scheme,
+    scheme: confirmed,
     brief,
     artifacts,
     questions,
@@ -588,6 +599,7 @@ export async function runDesignConversation(
     throw new ConversationError(`maxClarificationRounds 必须是 1–2 的整数，实际是 ${String(maxClarificationRounds)}。`);
   }
 
+  const requirementsOptions: GenerateOptions = options.thinking === undefined ? {} : { thinking: options.thinking };
   let state = options.resumeState ?? input.resume ?? createSession(input.sessionId);
   if (state.sessionId !== input.sessionId) {
     throw new ConversationError(`恢复的会话 id=${state.sessionId} 与请求的 ${input.sessionId} 不一致。`);
@@ -604,7 +616,12 @@ export async function runDesignConversation(
     state = reduceSession(state, { kind: 'userMessage', text: input.task });
     await persist(options.storage, state);
 
-    const extracted = await extractWithProgress(client, { userText: input.task }, options.onProgress);
+    const extracted = await extractWithProgress(
+      client,
+      { userText: input.task },
+      options.onProgress,
+      requirementsOptions,
+    );
     state = reduceSession(state, { kind: 'recordRequirements', graph: extracted.value });
     await persist(options.storage, state);
 
@@ -616,6 +633,7 @@ export async function runDesignConversation(
       options.storage,
       maxClarificationRounds,
       options.onProgress,
+      requirementsOptions,
     );
     state = clarified.state;
     questions = clarified.questions;
@@ -630,6 +648,7 @@ export async function runDesignConversation(
       options.storage,
       maxClarificationRounds,
       options.onProgress,
+      requirementsOptions,
     );
     state = clarified.state;
     questions = clarified.questions;
@@ -643,6 +662,7 @@ export async function runDesignConversation(
       io,
       options.storage,
       options.onProgress,
+      requirementsOptions,
     );
     state = continued.state;
     questions = continued.questions;

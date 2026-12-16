@@ -114,7 +114,13 @@ function describeMismatch(original: string, actual: string): string {
   return `消息相同，参数不同：原 ${preview({ ...a.data, messages: [] })}；现 ${preview({ ...b.data, messages: [] })}`;
 }
 
-function replayPlan(source: ReplaySource, rec: RecordedAttempt, rng: () => number, divergeMs: number): Plan {
+function replayPlan(
+  source: ReplaySource,
+  rec: RecordedAttempt,
+  rng: () => number,
+  divergeMs: number,
+  onRecordedCancel: ReplayFetchDeps['onRecordedCancel'],
+): Plan {
   const { attempt } = rec;
   if (attempt.outcome === 'ok') {
     if (rec.response?.outcome !== 'ok')
@@ -150,8 +156,23 @@ function replayPlan(source: ReplaySource, rec: RecordedAttempt, rng: () => numbe
   switch (failure.class) {
     case 'http':
       return { kind: 'status', status: failure.status ?? 500 };
-    case 'transport':
     case 'cancelled': {
+      // 记录的调用方 / 墙钟取消：缺省保持旧行为（挂起等待真实取消）；调用方给出 onRecordedCancel 时，
+      // 在对应阶段触发同样的取消。charge='none' 在响应头前同步触发；其它在响应头返回后由微任务触发。
+      if (onRecordedCancel !== undefined) {
+        if (attempt.charge === 'none') {
+          onRecordedCancel({ requestSeq: rec.requestSeq, charge: attempt.charge });
+        } else {
+          queueMicrotask(() => {
+            onRecordedCancel({ requestSeq: rec.requestSeq, charge: attempt.charge });
+          });
+        }
+      }
+      if (attempt.charge === 'none') return { kind: 'hang-before-headers' };
+      const head = takeBytes(placeholderChunks(rng), 1);
+      return { kind: 'stream', chunks: head, end: { kind: 'hang' } };
+    }
+    case 'transport': {
       if (attempt.charge === 'none') {
         return failure.code === 'network' ? { kind: 'network-error' } : { kind: 'hang-before-headers' };
       }
@@ -186,6 +207,15 @@ export interface ReplayFetchDeps {
   readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
   /** 缺省 5000（§6.4）。 */
   readonly divergeMs?: number;
+  /**
+   * 可选：记录为取消（failure.class='cancelled'）的尝试回放时通知调用方触发同样的取消动作
+   * （例如中止注入的 runner signal）。不提供时保持旧行为：请求挂起，等待调用方真实取消。
+   * charge='none' 同步调用（响应头前）；charge 为 reserve/usage/unmetered 时在响应头返回后由微任务调用。
+   */
+  readonly onRecordedCancel?: (info: {
+    readonly requestSeq: number;
+    readonly charge: 'usage' | 'reserve' | 'none' | 'unmetered';
+  }) => void;
 }
 
 /**
@@ -206,7 +236,7 @@ export function createReplayFetch(source: ReplaySource, seed: number, deps: Repl
         `strict 回放第 ${String(index + 1)} 次尝试的请求体与原 run 第 ${String(rec.requestSeq)} 条 llm.request 不一致：${describeMismatch(original, body)}`,
       );
     }
-    const p = replayPlan(source, rec, rngFor(seed, index), divergeMs);
+    const p = replayPlan(source, rec, rngFor(seed, index), divergeMs, deps.onRecordedCancel);
     index += 1;
     return p;
   };

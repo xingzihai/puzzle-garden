@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- 逐 must 证据映射与旧客观测量判定同处一个纯生成器，拆分反而增加跨文件状态。 */
+/* 逐 must 证据映射与旧客观测量判定同处一个纯生成器，拆分反而增加跨文件状态。 */
 /**
  * 确定性评审生成器：把 BuildSpec 与一次构建 run 的事实拼成 ReviewReport。
  *
@@ -15,7 +15,8 @@
  * - ReviewReport 的 musts 上限是 300，与 BuildSpec 对齐；一旦截断，verdict.mustsTruncated=true，
  *   报告 note 标记 accept-blocking，nextAction 永不 accept。
  */
-import type { BuildSpec } from './build.ts';
+import { forbiddenCheckIdsForText, specForbiddenRules } from './build.ts';
+import type { BuildForbiddenRule, BuildSpec } from './build.ts';
 import { aggregateMustClauseStatus } from './must-clause.ts';
 import type { MustClauseEvidence, MustClauseEvaluationSummary } from './must-clause.ts';
 import { ReviewReport } from './review.ts';
@@ -136,20 +137,457 @@ function defect(params: {
   readonly description: string;
   readonly evidence: string;
   readonly suggestedAction: string;
+  readonly requirementIds?: readonly string[];
 }): ReviewDefect {
+  const requirementIds: string[] = [];
+  for (const raw of params.requirementIds ?? []) {
+    const cleaned = idOr(raw, '');
+    if (cleaned === '' || requirementIds.includes(cleaned) || requirementIds.length >= 50) continue;
+    requirementIds.push(cleaned);
+  }
   return {
     id: idOr(params.id, 'def-review'),
     category: params.category,
     severity: params.severity,
     description: textOr(params.description, '评审未通过'),
     evidence: textOr(params.evidence, '未提供证据'),
-    requirementIds: [],
+    requirementIds,
     suggestedAction: textOr(params.suggestedAction, '按评审结果修正后重跑'),
   };
 }
 
 function formatBounds(bounds: readonly [number, number, number, number, number, number]): string {
   return `[${bounds.join(', ')}]`;
+}
+
+interface AffectedResolution {
+  readonly spaceIds: readonly string[];
+  readonly elementIds: readonly string[];
+}
+
+const EMPTY_AFFECTED: AffectedResolution = { spaceIds: [], elementIds: [] };
+
+const REF_TOKEN_PATTERN =
+  /(?:check|wall|slab|roof|opening|furniture|material|site|detail|space|route):[A-Za-z0-9_.:-]+/gu;
+
+/** 从证据摘要 / 全局失败字符串中抽取带命名空间的对象引用。 */
+function extractRefTokens(text: string): string[] {
+  const refs: string[] = [];
+  for (const match of text.matchAll(REF_TOKEN_PATTERN)) {
+    const token = match[0].replace(/:+$/u, '');
+    if (token !== '' && token !== 'roof:') refs.push(token);
+  }
+  return refs;
+}
+
+function jsonSummary(value: unknown, max = 240): string {
+  if (value === null || value === undefined) return '未提供';
+  let text = '未知值';
+  try {
+    const serialized = JSON.stringify(value);
+    if (typeof serialized === 'string') text = serialized;
+  } catch {
+    text = '未知值';
+  }
+  return text.length <= max ? text : `${text.slice(0, max)}…`;
+}
+
+function shortHash(seed: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < seed.length; index += 1) {
+    hash ^= seed.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * 把 clause / evidence 中的对象引用反查到 BuildSpec 的真实空间与构件 id。
+ * 只返回 spec 中存在的 id，不凭猜测制造不存在的定位；结果按 spec 原始顺序排序。
+ */
+function createAffectedResolver(spec: BuildSpec): (refs: Iterable<string>) => AffectedResolution {
+  const spaces = spec.spaces;
+  const spaceIds = new Set(spaces.map((space) => space.id));
+  const spaceById = new Map(spaces.map((space) => [space.id, space]));
+  const elementById = new Map(spec.elements.map((element) => [element.id, element]));
+  const openingById = new Map(spec.openings.map((opening) => [opening.id, opening]));
+  const routeById = new Map(spec.routes.map((route) => [route.id, route]));
+  const detailById = new Map(spec.details.map((detail) => [detail.id, detail]));
+  const furniture = spec.interiors.flatMap((interior) =>
+    interior.furnitureSpecs.map((item) => ({ item, spaceId: interior.spaceId })),
+  );
+  const furnitureById = new Map(furniture.map((entry) => [entry.item.id, entry]));
+
+  const elementOrder: string[] = [];
+  const elementIndex = new Map<string, number>();
+  const rememberElement = (id: string): void => {
+    if (elementIndex.has(id)) return;
+    elementIndex.set(id, elementOrder.length);
+    elementOrder.push(id);
+  };
+  for (const element of spec.elements) rememberElement(element.id);
+  for (const opening of spec.openings) rememberElement(opening.id);
+  for (const entry of furniture) rememberElement(entry.item.id);
+  const spaceIndex = new Map(spaces.map((space, index) => [space.id, index]));
+
+  return (refs: Iterable<string>): AffectedResolution => {
+    const spaceFound = new Set<string>();
+    const elementFound = new Set<string>();
+    const addSpace = (id: string | null | undefined): void => {
+      if (id !== null && id !== undefined && spaceIds.has(id)) spaceFound.add(id);
+    };
+    const addElement = (id: string): void => {
+      if (elementIndex.has(id)) elementFound.add(id);
+    };
+    const addContext = (id: string): void => {
+      if (elementById.has(id)) {
+        addElement(id);
+        addSpace(elementById.get(id)?.spaceId);
+        return;
+      }
+      const opening = openingById.get(id);
+      if (opening !== undefined) {
+        addElement(id);
+        const host = elementById.get(opening.host);
+        if (host !== undefined) {
+          addElement(host.id);
+          addSpace(host.spaceId);
+        }
+        return;
+      }
+      const furnitureEntry = furnitureById.get(id);
+      if (furnitureEntry !== undefined) {
+        addElement(id);
+        addSpace(furnitureEntry.spaceId);
+        return;
+      }
+      const space = spaceById.get(id);
+      if (space !== undefined) {
+        addSpace(id);
+        return;
+      }
+      const route = routeById.get(id);
+      if (route !== undefined) {
+        addSpace(route.fromSpaceId);
+        addSpace(route.toSpaceId);
+      }
+    };
+    const addElementsWhere = (predicate: (element: BuildSpec['elements'][number]) => boolean): void => {
+      for (const element of spec.elements) {
+        if (!predicate(element)) continue;
+        addElement(element.id);
+        addSpace(element.spaceId);
+      }
+    };
+    const addOpeningsWhere = (predicate: (opening: BuildSpec['openings'][number]) => boolean): void => {
+      for (const opening of spec.openings) {
+        if (!predicate(opening)) continue;
+        addElement(opening.id);
+        const host = elementById.get(opening.host);
+        if (host !== undefined) {
+          addElement(host.id);
+          addSpace(host.spaceId);
+        }
+      }
+    };
+    const addFurnitureWhere = (
+      predicate: (item: BuildSpec['interiors'][number]['furnitureSpecs'][number]) => boolean,
+    ): void => {
+      for (const entry of furniture) {
+        if (!predicate(entry.item)) continue;
+        addElement(entry.item.id);
+        addSpace(entry.spaceId);
+      }
+    };
+    const addLevelContext = (levelId: string, includeSpaces: boolean, kinds?: readonly string[]): void => {
+      if (includeSpaces) for (const space of spaces) if (space.level === levelId) addSpace(space.id);
+      addElementsWhere((element) => element.level === levelId && (kinds === undefined || kinds.includes(element.kind)));
+    };
+
+    const resolveOne = (raw: string): void => {
+      const ref = raw.trim().replace(/:+$/u, '');
+      if (ref === '') return;
+      if (ref.startsWith('check:')) {
+        if (ref === 'check:material:wall') {
+          addElementsWhere((element) => element.kind === 'wall');
+          return;
+        }
+        if (ref === 'check:material:structure') {
+          addElementsWhere((element) => element.kind === 'wall' || element.kind === 'column');
+          return;
+        }
+        if (ref === 'check:material:roof') {
+          addElementsWhere((element) => element.kind === 'roof');
+          return;
+        }
+        if (ref === 'check:material:base') {
+          addElementsWhere((element) => element.kind === 'slab');
+          return;
+        }
+        if (ref.startsWith('check:schedule:')) {
+          const side = ref.slice('check:schedule:'.length);
+          addOpeningsWhere((opening) => opening.side === side);
+          return;
+        }
+        for (const prefix of ['check:door-position:', 'check:door-clear:', 'check:flush:']) {
+          if (ref.startsWith(prefix)) {
+            const target = ref.slice(prefix.length);
+            if (openingById.has(target)) {
+              addContext(target);
+            } else if (elementById.has(target)) {
+              addContext(target);
+            }
+            return;
+          }
+        }
+        if (ref.startsWith('check:seats:')) {
+          addFurnitureWhere((item) => item.kind === 'bench' || item.kind === 'chair');
+          return;
+        }
+        if (ref.startsWith('check:clear:') || ref.startsWith('check:thickness:') || ref.startsWith('check:storey:')) {
+          const isThickness = ref.startsWith('check:thickness:');
+          const levelId = ref.slice(ref.indexOf(':', 'check:'.length) + 1);
+          if (isThickness) addLevelContext(levelId, false, ['wall']);
+          else if (ref.startsWith('check:clear:')) addLevelContext(levelId, true, ['wall', 'slab']);
+          else addLevelContext(levelId, true, ['wall', 'slab', 'stair']);
+          return;
+        }
+        if (ref === 'check:absence:partition') {
+          for (const space of spaces) if (space.kind === 'room') addSpace(space.id);
+          return;
+        }
+        if (ref === 'check:absence:mezzanine') {
+          for (const space of spaces) if (space.kind === 'room') addSpace(space.id);
+          addElementsWhere((element) => element.kind === 'slab');
+          return;
+        }
+        if (ref === 'check:absence:stairs-basement') {
+          addElementsWhere((element) => element.kind === 'stair');
+          return;
+        }
+        if (ref === 'check:absence:glass-door') {
+          addOpeningsWhere((opening) => opening.kind !== 'window');
+          return;
+        }
+        if (ref === 'check:absence:counter-service') {
+          addFurnitureWhere((item) => item.kind === 'counter' || /counter|柜台/iu.test(item.id));
+          addElementsWhere((element) => element.kind === 'furniture');
+          return;
+        }
+        if (ref === 'check:absence:eave-platform') {
+          addElementsWhere((element) => element.kind === 'roof' || element.kind === 'canopy');
+          for (const space of spaces) if (space.kind === 'outdoor') addSpace(space.id);
+          return;
+        }
+        if (ref === 'check:absence:base-platform') {
+          addElementsWhere((element) => element.kind === 'slab');
+          for (const space of spaces) if (space.kind === 'outdoor') addSpace(space.id);
+          return;
+        }
+        // 未知 check id：只从分段中尝试已知对象 id，不根据名字猜语义。
+        for (const token of ref.split(':')) {
+          if (token === '' || token === 'check') continue;
+          addContext(token);
+        }
+        return;
+      }
+      if (ref.startsWith('wall:')) {
+        const suffix = ref.slice('wall:'.length);
+        if (elementById.has(suffix)) {
+          addContext(suffix);
+          return;
+        }
+        addElementsWhere((element) => element.kind === 'wall' && element.level === suffix);
+        return;
+      }
+      if (ref.startsWith('slab:')) {
+        const suffix = ref.slice('slab:'.length);
+        if (elementById.has(suffix)) {
+          addContext(suffix);
+          return;
+        }
+        addElementsWhere((element) => element.kind === 'slab' && element.level === suffix);
+        return;
+      }
+      if (ref === 'roof' || ref.startsWith('roof:')) {
+        addElementsWhere((element) => element.kind === 'roof');
+        return;
+      }
+      if (ref.startsWith('opening:')) {
+        addContext(ref.slice('opening:'.length));
+        return;
+      }
+      if (ref.startsWith('furniture:')) {
+        addContext(ref.slice('furniture:'.length));
+        return;
+      }
+      if (ref.startsWith('material:')) {
+        const materialId = ref.slice('material:'.length);
+        addElementsWhere((element) => element.material === materialId);
+        return;
+      }
+      if (ref.startsWith('site:')) {
+        addContext(ref.slice('site:'.length));
+        return;
+      }
+      if (ref.startsWith('detail:')) {
+        const detail = detailById.get(ref.slice('detail:'.length));
+        if (detail !== undefined) for (const elementId of detail.elementIds) addContext(elementId);
+        return;
+      }
+      if (ref.startsWith('route:')) {
+        addContext(ref.slice('route:'.length));
+        return;
+      }
+      if (ref.startsWith('space:')) {
+        addSpace(ref.slice('space:'.length));
+        return;
+      }
+      if (ref.startsWith('report:')) {
+        const inner = ref.slice('report:'.length);
+        if (inner !== '') resolveOne(inner);
+        return;
+      }
+      // 直接对象 / 空间 id。
+      addContext(ref);
+      // 段落里若含 `expected:wall:f1` 之类包装，再尝试去掉包装前缀。
+      if (ref.includes(':')) {
+        const tail = ref.slice(ref.lastIndexOf(':') + 1);
+        if (tail !== ref) addContext(tail);
+      }
+    };
+
+    for (const ref of refs) resolveOne(ref);
+    const orderSpace = (id: string): number => spaceIndex.get(id) ?? Number.MAX_SAFE_INTEGER;
+    const orderElement = (id: string): number => elementIndex.get(id) ?? Number.MAX_SAFE_INTEGER;
+    return {
+      spaceIds: [...spaceFound].sort((a, b) => orderSpace(a) - orderSpace(b)).slice(0, 50),
+      elementIds: [...elementFound].sort((a, b) => orderElement(a) - orderElement(b)).slice(0, 50),
+    };
+  };
+}
+
+function clauseRefTokens(clause: MustClauseEvidence): string[] {
+  const refs: string[] = [...clause.check.objectRefs];
+  if (clause.check.id !== '') refs.push(clause.check.id);
+  for (const key of ['expectedId', 'checkId', 'referenceId'] as const) {
+    const raw = clause.check.params[key];
+    if (typeof raw !== 'string' || raw.trim() === '') continue;
+    for (const token of raw.split(/[,\s]+/u)) {
+      if (token !== '') refs.push(token);
+    }
+  }
+  for (const evidence of clause.evidence) {
+    refs.push(...extractRefTokens(evidence.ref), ...extractRefTokens(evidence.summary));
+  }
+  return refs;
+}
+
+function mustRefTokens(must: MustVerdict): string[] {
+  const refs: string[] = [];
+  for (const object of must.objects) refs.push(object.expectedId);
+  for (const clause of must.clauses) refs.push(...clauseRefTokens(clause));
+  for (const evidence of must.evidence) {
+    refs.push(...extractRefTokens(evidence.ref), ...extractRefTokens(evidence.summary));
+  }
+  if (must.reason !== null) refs.push(...extractRefTokens(must.reason));
+  return refs;
+}
+
+function affectedLocationText(resolution: AffectedResolution): string {
+  const parts: string[] = [];
+  if (resolution.spaceIds.length > 0) parts.push(`空间 ${shortList(resolution.spaceIds, 8)}`);
+  if (resolution.elementIds.length > 0) parts.push(`构件 ${shortList(resolution.elementIds, 8)}`);
+  return parts.length > 0 ? parts.join('；') : '未关联具体空间 / 构件';
+}
+
+function clauseTargetText(clause: MustClauseEvidence): string {
+  const target = clause.target;
+  if (target === null) return '无显式目标值';
+  const relation = target.relation ?? '=';
+  const unit = target.unit === null ? '' : ` ${target.unit}`;
+  return `${target.metric} ${relation} ${jsonSummary(target.value, 120)}${unit}`;
+}
+
+function clauseEvidenceText(clause: MustClauseEvidence): string {
+  const parts: string[] = [
+    `clause=${clause.clauseId}`,
+    `reason=${clause.reason === null ? '未说明' : (cleanText(clause.reason, 300) ?? '未说明')}`,
+  ];
+  const refs = clause.evidence
+    .slice(0, 5)
+    .map((entry) => `${entry.kind}:${entry.ref}（${cleanText(entry.summary, 160) ?? '未说明'}）`);
+  if (refs.length > 0) parts.push(`evidence=${refs.join(' | ')}`);
+  if (clause.conflict !== null) {
+    parts.push(
+      `conflict=${cleanText(clause.conflict.message, 300) ?? '目标与 spec 冲突'}（must=${jsonSummary(
+        clause.conflict.mustTarget,
+        80,
+      )}，spec=${jsonSummary(clause.conflict.specTarget, 80)}）`,
+    );
+  }
+  return parts.join('；');
+}
+
+function buildClauseDefects(spec: BuildSpec, musts: readonly MustVerdict[]): ReviewDefect[] {
+  const resolveAffected = createAffectedResolver(spec);
+  const out: ReviewDefect[] = [];
+  for (const must of musts) {
+    if (must.status !== 'not-met') continue;
+    const notMetClauses = must.clauses.filter((clause) => clause.status === 'not-met');
+    if (notMetClauses.length === 0) {
+      const location = affectedLocationText(resolveAffected(mustRefTokens(must)));
+      const objectText = must.objects
+        .slice(0, 6)
+        .map((object) => `${object.expectedId}(${object.status}/${object.severity})`)
+        .join('、');
+      const evidenceText =
+        must.evidence
+          .slice(0, 4)
+          .map((entry) => `${entry.kind}:${entry.ref}（${cleanText(entry.summary, 160) ?? '未说明'}）`)
+          .join(' | ') || '未提供';
+      out.push(
+        defect({
+          id: `def-must-${shortHash(must.requirementId)}`,
+          category: 'design',
+          severity: 'major',
+          description: `必须项 ${must.requirementId} 未满足${must.text === null ? '' : `：${must.text}`}。`,
+          evidence: `must=${must.requirementId}；reason=${must.reason ?? '未说明'}；位置：${location}；objects=${
+            objectText === '' ? '无' : objectText
+          }；evidence=${evidenceText}`,
+          requirementIds: [must.requirementId],
+          suggestedAction: `按必须项 ${must.requirementId} 定位${location === '未关联具体空间 / 构件' ? '相关对象' : location}并修正后重新构建；不要接受当前结果。`,
+        }),
+      );
+      continue;
+    }
+    for (const clause of notMetClauses) {
+      const locationResolution = resolveAffected(clauseRefTokens(clause));
+      const location = affectedLocationText(locationResolution);
+      const expected = clause.target === null ? '满足必须项原文（无显式数值目标）' : clauseTargetText(clause);
+      const actual = clause.actual === null ? '未记录实测（见证据摘要）' : jsonSummary(clause.actual);
+      const requirementIds = [must.requirementId];
+      const targetText = location === '未关联具体空间 / 构件' ? '相关对象' : location;
+      const fix =
+        clause.target !== null && clause.actual !== null
+          ? `把 ${clause.target.metric} 从 ${jsonSummary(clause.actual, 120)} 调整到 ${clauseTargetText(clause)}`
+          : `按 ${clause.clauseId} 的 reason 与证据摘要定位并修正`;
+      out.push(
+        defect({
+          id: `def-clause-${shortHash(`${must.requirementId}/${clause.clauseId}`)}`,
+          category: 'design',
+          severity: 'major',
+          description: `必须项 ${must.requirementId} / clause ${clause.clauseId} 未满足：期望 ${expected}，实测 ${actual}${
+            must.text === null ? '' : `；原文：${must.text}`
+          }。`,
+          evidence: `${clauseEvidenceText(clause)}；位置：${location}`,
+          requirementIds,
+          suggestedAction: `按 ${clause.clauseId} 定位${targetText}，${fix} 后重新构建；不要接受当前结果。`,
+        }),
+      );
+    }
+  }
+  return out;
 }
 
 function buildBlocked(run: ReviewRunFacts): boolean {
@@ -489,9 +927,12 @@ function visualEvidence(visual: VisualReview): string {
 }
 
 function buildDefects(
+  spec: BuildSpec,
   findings: readonly MeasurementFinding[],
   visual: VisualReview,
   visualRequired: boolean,
+  musts: readonly MustVerdict[],
+  forbiddenTracking: ForbiddenTracking,
 ): readonly ReviewDefect[] {
   const defects = findings.flatMap((finding) => (finding.defect === null ? [] : [finding.defect]));
   // 只有明确要求视觉证据的必须项才把 visual=fail 升级成缺陷；否则只作建议记录。
@@ -507,7 +948,141 @@ function buildDefects(
       }),
     );
   }
+  defects.push(...buildForbiddenDefects(spec, forbiddenTracking));
+  defects.push(...buildClauseDefects(spec, musts));
   return defects.slice(0, 200);
+}
+
+interface ForbiddenViolation {
+  readonly rule: BuildForbiddenRule;
+  readonly checks: readonly string[];
+  readonly reason: string;
+  readonly summary: string;
+}
+
+interface ForbiddenTracking {
+  readonly rules: readonly BuildForbiddenRule[];
+  readonly violations: readonly ForbiddenViolation[];
+}
+
+function truncateText(value: string, max: number): string {
+  const oneLine = value.replace(/\s+/gu, ' ').trim();
+  if (oneLine.length <= max) return oneLine;
+  return `${oneLine.slice(0, Math.max(0, max - 1))}…`;
+}
+
+function normalizeCheckId(value: string): string {
+  let out = value.trim().replace(/:+$/u, '');
+  while (out.startsWith('check:check:')) out = out.slice('check:'.length);
+  return out;
+}
+
+function collectCheckIdTokens(value: string): string[] {
+  const out: string[] = [];
+  for (const match of value.matchAll(/check:(?:[A-Za-z0-9_.:-]+)/gu)) {
+    const normalized = normalizeCheckId(match[0]);
+    if (normalized.startsWith('check:')) out.push(normalized);
+  }
+  return out;
+}
+
+function collectFailedCheckIds(evidence: ReviewEvidenceFile): Set<string> {
+  const failed = new Set<string>();
+  const add = (raw: string | null | undefined): void => {
+    if (raw === null || raw === undefined) return;
+    const normalized = normalizeCheckId(raw);
+    if (normalized.startsWith('check:')) failed.add(normalized);
+  };
+  for (const clause of evidence.clauses ?? []) {
+    if (clause.status !== 'not-met') continue;
+    add(clause.check.id);
+    for (const ref of clause.evidence) {
+      add(ref.ref);
+      for (const token of collectCheckIdTokens(`${ref.ref} ${ref.summary}`)) failed.add(token);
+    }
+    for (const key of ['checkId', 'expectedId'] as const) {
+      const raw = clause.check.params[key];
+      if (typeof raw === 'string') {
+        for (const token of collectCheckIdTokens(raw)) failed.add(token);
+      }
+    }
+  }
+  for (const must of evidence.musts) {
+    if (must.status !== 'not-met') continue;
+    // 只看明确 fail / missing 的对象；同一条 must 里的 pass / unverified 检查不能当失败证据。
+    for (const object of must.objects) {
+      if (object.status !== 'fail' && object.status !== 'missing') continue;
+      if (object.expectedId.startsWith('check:')) add(object.expectedId);
+    }
+  }
+  for (const item of evidence.clauseSummary?.attributedHardFails ?? []) add(item.checkId);
+  for (const raw of [
+    ...(evidence.clauseSummary?.unattributedHardFails ?? []),
+    ...(evidence.clauseSummary?.globalBlockers ?? []),
+  ]) {
+    for (const token of collectCheckIdTokens(raw)) failed.add(token);
+  }
+  return failed;
+}
+
+/**
+ * 禁项追踪：证据可用时，用 spec 禁项文本 → 已有覆盖检查 id 的保守映射反查违反证据；
+ * 旧证据没有显式 forbidden 字段也能从 clauses / hard fail 得到同样结论。
+ * 未命中任何失败检查时保持 tracked（不写 met、也不要求豁免）。
+ */
+function evaluateForbiddenTracking(
+  spec: BuildSpec,
+  evidence: ReviewEvidenceFile | null,
+  evidenceUsable: boolean,
+): ForbiddenTracking {
+  const rules = specForbiddenRules(spec);
+  if (rules.length === 0 || evidence === null || !evidenceUsable) return { rules, violations: [] };
+  const failed = collectFailedCheckIds(evidence);
+  const explicitViolated = new Map<string, string>();
+  for (const entry of evidence.forbidden ?? []) {
+    if (entry.status !== 'violated' || explicitViolated.has(entry.ruleId)) continue;
+    explicitViolated.set(entry.ruleId, entry.reason ?? '证据标记 violated');
+  }
+  for (const entry of evidence.clauseSummary?.forbidden ?? []) {
+    if (entry.status !== 'violated' || explicitViolated.has(entry.id)) continue;
+    explicitViolated.set(entry.id, entry.reason);
+  }
+  const violations: ForbiddenViolation[] = [];
+  for (const rule of rules) {
+    const checkIds = forbiddenCheckIdsForText(spec, rule.text);
+    const matched = checkIds.filter((checkId) => failed.has(normalizeCheckId(checkId)));
+    const explicitReason = explicitViolated.get(rule.id);
+    if (matched.length === 0 && explicitReason === undefined) continue;
+    const checks = matched.length > 0 ? matched : checkIds;
+    const reason =
+      matched.length > 0
+        ? `对应检查未通过：${matched.join('、')}${
+            explicitReason === undefined || matched.some((checkId) => explicitReason.includes(checkId))
+              ? ''
+              : `；${truncateText(explicitReason, 160)}`
+          }`
+        : `证据标记禁项违反：${truncateText(explicitReason ?? '', 160)}`;
+    const summary = truncateText(`${rule.id}: ${rule.text}（${reason}）`, 400);
+    violations.push({ rule, checks, reason, summary });
+  }
+  return { rules, violations };
+}
+
+function buildForbiddenDefects(spec: BuildSpec, tracking: ForbiddenTracking): ReviewDefect[] {
+  if (tracking.violations.length === 0) return [];
+  const resolveAffected = createAffectedResolver(spec);
+  return tracking.violations.map((violation) => {
+    const location = affectedLocationText(resolveAffected(violation.checks));
+    const target = location === '未关联具体空间 / 构件' ? '相关对象' : location;
+    return defect({
+      id: `def-forbidden-${shortHash(violation.rule.id)}`,
+      category: 'design',
+      severity: 'blocker',
+      description: `禁项 ${violation.rule.id} 被违反：${violation.rule.text}。`,
+      evidence: `forbidden=${violation.rule.id}；${violation.reason}；位置：${location}`,
+      suggestedAction: `按禁项 ${violation.rule.id} 定位${target}并移除 / 修正违反禁项的构件后重新构建；不能接受当前结果。`,
+    });
+  });
 }
 
 function buildVerdict(
@@ -519,6 +1094,7 @@ function buildVerdict(
   unattributedHardFails: readonly string[],
   staleEvidence = false,
   globalBlockers: readonly string[] = [],
+  forbiddenViolations: readonly string[] = [],
 ): ReviewVerdict {
   const objectiveFailed = findings.some((finding) => finding.measurement.status === 'fail');
   const objectiveUnchecked = findings.some((finding) => finding.measurement.status === 'not-checked');
@@ -531,7 +1107,8 @@ function buildVerdict(
     objectiveFailed ||
     failedMusts ||
     unattributedHardFails.length > 0 ||
-    globalBlockers.length > 0
+    globalBlockers.length > 0 ||
+    forbiddenViolations.length > 0
   ) {
     status = 'not-satisfied';
   } else if (objectiveUnchecked || unverifiedMusts || truncated || staleEvidence) {
@@ -548,7 +1125,65 @@ function shortList(values: readonly string[], maxItems = 8): string {
   return values.length > maxItems ? `${shown} 等 ${String(values.length)} 项` : shown;
 }
 
+function unverifiedAdvice(musts: readonly MustVerdict[]): string {
+  const unverified = musts.filter((must) => must.status === 'unverified');
+  const leaves = unverified.flatMap((must) => must.clauses.filter((clause) => clause.status === 'unverified'));
+  const advice: string[] = [];
+  const visualMusts = unverified.filter((must) => mustRequiresVisual(must.text ?? ''));
+  if (visualMusts.length > 0) {
+    advice.push(
+      `先给视觉必须项补看图评审 / 渲染图确认（${shortList(
+        visualMusts.map((must) => must.requirementId),
+        8,
+      )}）`,
+    );
+  }
+  const qualitative = leaves.filter(
+    (leaf) => leaf.check.kind === 'qualitative' || leaf.kind === 'qualitative' || leaf.kind === 'visual',
+  );
+  if (qualitative.length > 0) {
+    const reasons = [
+      ...new Set(
+        qualitative
+          .map((leaf) => cleanText(leaf.reason ?? leaf.check.id, 120))
+          .filter((value): value is string => value !== null),
+      ),
+    ].slice(0, 4);
+    advice.push(
+      `对定性 / 无专用检查器的 clause（${shortList(
+        qualitative.map((leaf) => leaf.clauseId),
+        6,
+      )}）按 reason 补 probe、看图或人工确认${reasons.length > 0 ? `（如 ${reasons.join('；')}）` : ''}，不要批量豁免`,
+    );
+  }
+  const measurable = leaves.filter(
+    (leaf) => leaf.check.kind !== 'qualitative' && leaf.kind !== 'qualitative' && leaf.kind !== 'visual',
+  );
+  if (measurable.length > 0) {
+    advice.push(
+      `对可测 clause（${shortList(
+        measurable.map((leaf) => leaf.clauseId),
+        6,
+      )}）补采对应 run / 几何 / 覆盖证据后重跑`,
+    );
+  }
+  if (unverified.some((must) => must.clauses.length === 0)) {
+    advice.push('对没有 clause 证据的必须项，请补 conformance 证据或人工确认（涉事对象见 nextAction 定位）');
+  }
+  return advice.length > 0
+    ? `建议：${advice.join('；')}。`
+    : '请补看图 / 人工确认后再决定接受或定向修改，不要在不了解原因时批量豁免。';
+}
+
+function mergeAffected(a: AffectedResolution, b: AffectedResolution): AffectedResolution {
+  return {
+    spaceIds: [...new Set([...a.spaceIds, ...b.spaceIds])].slice(0, 50),
+    elementIds: [...new Set([...a.elementIds, ...b.elementIds])].slice(0, 50),
+  };
+}
+
 function buildNextAction(
+  spec: BuildSpec,
   run: ReviewRunFacts,
   findings: readonly MeasurementFinding[],
   allMusts: readonly MustVerdict[],
@@ -557,12 +1192,25 @@ function buildNextAction(
   unattributedHardFails: readonly string[],
   staleEvidence = false,
   globalBlockers: readonly string[] = [],
+  forbiddenViolations: readonly string[] = [],
 ): ReviewNextAction {
-  const next = (kind: ReviewNextAction['kind'], instructions: string): ReviewNextAction => ({
+  const resolveAffected = createAffectedResolver(spec);
+  const affectedForMusts = (musts: readonly MustVerdict[]): AffectedResolution => {
+    const refs: string[] = [];
+    for (const must of musts) refs.push(...mustRefTokens(must));
+    return resolveAffected(refs);
+  };
+  const affectedForTexts = (texts: readonly string[]): AffectedResolution =>
+    resolveAffected(texts.flatMap(extractRefTokens));
+  const next = (
+    kind: ReviewNextAction['kind'],
+    instructions: string,
+    affected: AffectedResolution = EMPTY_AFFECTED,
+  ): ReviewNextAction => ({
     kind,
     instructions: textOr(instructions, '按评审结果处理'),
-    affectedSpaceIds: [],
-    affectedElementIds: [],
+    affectedSpaceIds: affected.spaceIds.slice(0, 50),
+    affectedElementIds: affected.elementIds.slice(0, 50),
   });
 
   const failedNames = findings
@@ -571,8 +1219,10 @@ function buildNextAction(
   const uncheckedNames = findings
     .filter((finding) => finding.measurement.status === 'not-checked')
     .map((finding) => finding.measurement.name);
-  const notMetIds = allMusts.filter((must) => must.status === 'not-met').map((must) => must.requirementId);
-  const unverifiedIds = allMusts.filter((must) => must.status === 'unverified').map((must) => must.requirementId);
+  const notMetMusts = allMusts.filter((must) => must.status === 'not-met');
+  const unverifiedMusts = allMusts.filter((must) => must.status === 'unverified');
+  const notMetIds = notMetMusts.map((must) => must.requirementId);
+  const unverifiedIds = unverifiedMusts.map((must) => must.requirementId);
   const hiddenMusts = allMusts.slice(MUSTS_MAX);
 
   if (buildBlocked(run)) {
@@ -596,6 +1246,7 @@ function buildNextAction(
     return next(
       'targeted-revision',
       `只针对以下客观失败项做定向修改：${shortList(failedNames)}。${visualPart}保持已确认布局、层数、外部尺寸、屋面形式与主要材质不变。`,
+      affectedForMusts(notMetMusts),
     );
   }
 
@@ -604,28 +1255,65 @@ function buildNextAction(
       globalBlockers.length > 0
         ? `另有无必须项覆盖的全局阻断：${shortList(globalBlockers, 12)}；请按 BuildSheet 补齐或在方案中明确豁免。`
         : '';
+    const forbiddenPart =
+      forbiddenViolations.length > 0
+        ? `另有禁项违反证据：${shortList(
+            forbiddenViolations.map((violation) => truncateText(violation, 160)),
+            8,
+          )}；请一并按 BuildSheet 禁止项表移除违反项。`
+        : '';
+    const affected = mergeAffected(affectedForMusts(notMetMusts), affectedForTexts(forbiddenViolations));
     return next(
       'targeted-revision',
-      `以下必须项有 conformance 硬失败证据：${shortList(notMetIds, 12)}。请只针对这些必须项做定向修改并重新构建；不要接受当前结果。${blockerPart}`,
+      `以下必须项有 conformance 硬失败证据：${shortList(notMetIds, 12)}。请只针对这些必须项做定向修改并重新构建；不要接受当前结果。${blockerPart}${forbiddenPart}`,
+      affected,
     );
   }
 
   if (globalBlockers.length > 0) {
+    const forbiddenPart =
+      forbiddenViolations.length > 0
+        ? `另有禁项违反证据：${shortList(
+            forbiddenViolations.map((violation) => truncateText(violation, 160)),
+            8,
+          )}；请按 BuildSheet 禁止项表一并处理。`
+        : '';
     return next(
       'targeted-revision',
-      `存在无必须项覆盖的全局阻断：${shortList(globalBlockers, 12)}。请按 BuildSheet 补齐这些对象，或先在方案中明确豁免；不能接受当前结果。`,
+      `存在无必须项覆盖的全局阻断：${shortList(globalBlockers, 12)}。请按 BuildSheet 补齐这些对象，或先在方案中明确豁免；不能接受当前结果。${forbiddenPart}`,
+      mergeAffected(affectedForTexts(globalBlockers), affectedForTexts(forbiddenViolations)),
     );
   }
 
   if (unattributedHardFails.length > 0) {
+    const forbiddenPart =
+      forbiddenViolations.length > 0
+        ? `另有禁项违反证据：${shortList(
+            forbiddenViolations.map((violation) => truncateText(violation, 160)),
+            8,
+          )}；请按 BuildSheet 禁止项表一并处理。`
+        : '';
     return next(
       'targeted-revision',
-      `存在未归因到任何必须项的全局 hard fail：${shortList(unattributedHardFails, 12)}。请先定位并修正这些硬失败后重新构建；不能接受当前结果。`,
+      `存在未归因到任何必须项的全局 hard fail：${shortList(unattributedHardFails, 12)}。请先定位并修正这些硬失败后重新构建；不能接受当前结果。${forbiddenPart}`,
+      mergeAffected(affectedForTexts(unattributedHardFails), affectedForTexts(forbiddenViolations)),
+    );
+  }
+
+  if (forbiddenViolations.length > 0) {
+    return next(
+      'targeted-revision',
+      `存在禁项违反证据：${shortList(
+        forbiddenViolations.map((violation) => truncateText(violation, 160)),
+        8,
+      )}。请按 BuildSheet 的禁止项表定位并移除 / 修正违反禁项的构件后重新构建；不能接受当前结果。`,
+      affectedForTexts(forbiddenViolations),
     );
   }
 
   if (truncated) {
     const hidden = summarizeReviewMusts(hiddenMusts);
+    const hiddenIssues = hiddenMusts.filter((must) => must.status === 'not-met' || must.status === 'unverified');
     return next(
       'ask-user',
       `必须项截断（mustsTruncated=true）：BuildSpec 含 ${String(allMusts.length)} 条，ReviewReport 最多 ${String(
@@ -633,6 +1321,7 @@ function buildNextAction(
       )} 条；第 ${String(MUSTS_MAX + 1)} 条起共 ${String(hiddenMusts.length)} 条未进入列表（not-met ${String(
         hidden.notMet,
       )} / unverified ${String(hidden.unverified)}）。不能接受本次构建；请拆分必须项或人工核对隐藏项后重试。`,
+      affectedForMusts(hiddenIssues),
     );
   }
 
@@ -657,12 +1346,17 @@ function buildNextAction(
   if (unverifiedIds.length > 0) {
     return next(
       'ask-user',
-      `客观测量已通过，但必须项仍需看图 / 人工确认：${shortList(unverifiedIds, 12)}。请确认后再决定接受或定向修改。`,
+      `客观测量已通过，但必须项仍需看图 / 人工确认：${shortList(unverifiedIds, 12)}。${unverifiedAdvice(allMusts)}`,
+      affectedForMusts(unverifiedMusts),
     );
   }
 
   if (!reviewMustsAcceptEligible(allMusts)) {
-    return next('ask-user', '仍有必须项未满足或未验证；只有全部必须项 met 或由用户显式 waived 后才能接受本次构建。');
+    return next(
+      'ask-user',
+      '仍有必须项未满足或未验证；只有全部必须项 met 或由用户显式 waived 后才能接受本次构建。',
+      affectedForMusts(allMusts.filter((must) => must.status !== 'met' && must.status !== 'waived')),
+    );
   }
 
   if (staleEvidence) {
@@ -684,6 +1378,7 @@ function clauseSummaryNote(summary: MustClauseEvaluationSummary): string {
 
 const UNATTRIBUTED_HARD_FAIL_NOTE_PREFIX = '全局 hard failure 未归因到任何必须项：';
 const GLOBAL_BLOCKER_NOTE_PREFIX = '无必须项覆盖的全局阻断：';
+const FORBIDDEN_VIOLATION_NOTE_PREFIX = '禁项违反证据：';
 
 function reportHasUnattributedHardFails(report: ReviewReport): boolean {
   if ((report.provenance?.unattributedHardFails ?? []).length > 0) return true;
@@ -692,6 +1387,13 @@ function reportHasUnattributedHardFails(report: ReviewReport): boolean {
   return report.objective.notes.some(
     (note) => note.startsWith(UNATTRIBUTED_HARD_FAIL_NOTE_PREFIX) || note.startsWith(GLOBAL_BLOCKER_NOTE_PREFIX),
   );
+}
+
+function reportForbiddenViolations(report: ReviewReport): readonly string[] {
+  const fromProvenance = report.provenance?.forbiddenViolations ?? [];
+  if (fromProvenance.length > 0) return fromProvenance;
+  const note = report.objective.notes.find((entry) => entry.startsWith(FORBIDDEN_VIOLATION_NOTE_PREFIX));
+  return note === undefined ? [] : [note];
 }
 
 function clauseLeafBlockNote(evidence: ReviewEvidenceFile): string | null {
@@ -713,12 +1415,26 @@ function buildNotes(
   evidenceBinding: ReviewEvidenceArtifacts | undefined,
   revision: number,
   truncated: boolean,
+  forbiddenTracking: ForbiddenTracking,
 ): readonly string[] {
   const notes: string[] = [
     evidence === null
       ? '客观测量只对比 BuildSpec 与运行事实；没有逐条证据的 musts 保持 unverified。'
       : '客观测量只对比 BuildSpec 与运行事实；musts 逐条引用 conformance-evidence.json。',
   ];
+  if (forbiddenTracking.rules.length > 0) {
+    notes.push(
+      `禁项追踪：BuildSpec 含 ${String(forbiddenTracking.rules.length)} 条禁项（spec.forbiddenRules 与 MustLedger.forbidden 同源）；未发现对应检查 hard fail 时保持 unverified，不写成 satisfied。`,
+    );
+  }
+  if (forbiddenTracking.violations.length > 0) {
+    notes.push(
+      `${FORBIDDEN_VIOLATION_NOTE_PREFIX}${shortList(
+        forbiddenTracking.violations.map((violation) => truncateText(violation.summary, 200)),
+        8,
+      )}；接受被阻断。`,
+    );
+  }
   const visualRequiredMusts = allMusts.filter(
     (must) => mustRequiresVisual(must.text ?? '') && must.status !== 'waived',
   );
@@ -822,8 +1538,11 @@ export function buildReviewReport(input: BuildReviewInput): ReviewReport {
     reviewEvidenceMatchesArtifacts(evidence, binding);
   const unattributedHardFails = evidenceUsable ? (evidence.clauseSummary?.unattributedHardFails ?? []) : [];
   const globalBlockers = evidenceUsable ? (evidence.clauseSummary?.globalBlockers ?? []) : [];
+  const forbiddenTracking = evaluateForbiddenTracking(spec, evidence, evidenceUsable);
+  const forbiddenViolations = forbiddenTracking.violations.map((violation) => violation.summary);
+  const forbiddenRuleIds = forbiddenTracking.rules.map((rule) => rule.id);
   const visualRequired = allMusts.some((must) => mustRequiresVisual(must.text ?? '') && must.status !== 'waived');
-  const defects = buildDefects(findings, visual, visualRequired);
+  const defects = buildDefects(spec, findings, visual, visualRequired, musts, forbiddenTracking);
   const verdict = buildVerdict(
     run,
     findings,
@@ -833,8 +1552,10 @@ export function buildReviewReport(input: BuildReviewInput): ReviewReport {
     unattributedHardFails,
     evidence !== null && !evidenceUsable,
     globalBlockers,
+    forbiddenViolations,
   );
   const nextAction = buildNextAction(
+    spec,
     run,
     findings,
     allMusts,
@@ -843,6 +1564,7 @@ export function buildReviewReport(input: BuildReviewInput): ReviewReport {
     unattributedHardFails,
     evidence !== null && !evidenceUsable,
     globalBlockers,
+    forbiddenViolations,
   );
   const notes = buildNotes(
     spec,
@@ -853,6 +1575,7 @@ export function buildReviewReport(input: BuildReviewInput): ReviewReport {
     input.evidenceBinding,
     revision,
     truncated,
+    forbiddenTracking,
   );
   const provenance =
     evidence !== null && evidenceUsable && input.verifiedMustIds !== undefined
@@ -864,6 +1587,8 @@ export function buildReviewReport(input: BuildReviewInput): ReviewReport {
           verifiedMustIds: [...input.verifiedMustIds],
           unattributedHardFails: [...unattributedHardFails],
           globalBlockers: [...globalBlockers],
+          forbiddenRuleIds: [...forbiddenRuleIds],
+          forbiddenViolations: [...forbiddenViolations],
         }
       : {
           version: 1 as const,
@@ -873,6 +1598,8 @@ export function buildReviewReport(input: BuildReviewInput): ReviewReport {
           verifiedMustIds: [] as string[],
           unattributedHardFails: [] as string[],
           globalBlockers: [] as string[],
+          forbiddenRuleIds: [...forbiddenRuleIds],
+          forbiddenViolations: [] as string[],
         };
   return ReviewReport.parse({
     designVersion: {
@@ -923,12 +1650,13 @@ function applyWaiverNextAction(
   musts: readonly MustVerdict[],
   truncated: boolean,
   unattributedHardFail: boolean,
+  forbiddenViolations: readonly string[] = [],
 ): ReviewNextAction {
   const next = (kind: ReviewNextAction['kind'], instructions: string): ReviewNextAction => ({
     kind,
     instructions: textOr(instructions, '按评审结果处理'),
-    affectedSpaceIds: report.nextAction.affectedSpaceIds,
-    affectedElementIds: report.nextAction.affectedElementIds,
+    affectedSpaceIds: kind === 'accept' ? [] : report.nextAction.affectedSpaceIds,
+    affectedElementIds: kind === 'accept' ? [] : report.nextAction.affectedElementIds,
   });
   const measurements = report.objective.measurements;
   const failedNames = measurements.filter((entry) => entry.status === 'fail').map((entry) => entry.name);
@@ -944,18 +1672,41 @@ function applyWaiverNextAction(
     );
   }
   if (unattributedHardFail) {
+    const forbiddenPart =
+      forbiddenViolations.length === 0
+        ? ''
+        : ` 另有禁项违反证据：${shortList(
+            forbiddenViolations.map((violation) => truncateText(violation, 160)),
+            8,
+          )}；豁免同样不能覆盖禁项违反。`;
     return next(
       'targeted-revision',
-      '存在未归因到任何必须项的全局 hard fail；用户豁免只能覆盖逐条必须项，不能修复这些硬失败。请先定位并修正后重新构建；不能接受当前结果。',
+      `存在未归因到任何必须项的全局 hard fail；用户豁免只能覆盖逐条必须项，不能修复这些硬失败。请先定位并修正后重新构建；不能接受当前结果。${forbiddenPart}`,
     );
   }
   if (notMetIds.length > 0 || notMetClauses.length > 0) {
     const parents = [...new Set([...notMetIds, ...clauseParentIds(notMetClauses)])];
     const clausePart =
       notMetClauses.length === 0 ? '' : ` clause 硬失败：${shortList(notMetClauses, 12)}；豁免不能改写 not-met leaf。`;
+    const forbiddenPart =
+      forbiddenViolations.length === 0
+        ? ''
+        : ` 另有禁项违反证据：${shortList(
+            forbiddenViolations.map((violation) => truncateText(violation, 160)),
+            8,
+          )}；豁免不能覆盖禁项违反。`;
     return next(
       'targeted-revision',
-      `以下必须项仍未满足：${shortList(parents, 12)}。请只针对这些必须项做定向修改并重新构建；不要接受当前结果。${clausePart}`,
+      `以下必须项仍未满足：${shortList(parents, 12)}。请只针对这些必须项做定向修改并重新构建；不要接受当前结果。${clausePart}${forbiddenPart}`,
+    );
+  }
+  if (forbiddenViolations.length > 0) {
+    return next(
+      'targeted-revision',
+      `存在禁项违反证据：${shortList(
+        forbiddenViolations.map((violation) => truncateText(violation, 160)),
+        8,
+      )}；用户豁免只能覆盖逐条必须项，不能覆盖禁项违反。请先按 BuildSheet 禁止项表移除 / 修正违反项后重新构建；不能接受当前结果。`,
     );
   }
   if (truncated) {
@@ -972,7 +1723,7 @@ function applyWaiverNextAction(
   if (unverifiedIds.length > 0) {
     return next(
       'ask-user',
-      `客观测量已通过，但必须项仍需看图 / 人工确认：${shortList(unverifiedIds, 12)}。请确认后再决定接受或定向修改。`,
+      `客观测量已通过，但必须项仍需看图 / 人工确认：${shortList(unverifiedIds, 12)}。${unverifiedAdvice(musts)}`,
     );
   }
   return next('accept', '客观测量与必须项均已通过（含用户显式豁免），可以接受本次构建。');
@@ -1095,6 +1846,7 @@ export function applyReviewWaivers(report: ReviewReport, waivers: readonly Revie
   const mustUnverified = musts.some((must) => must.status === 'unverified');
   const truncated = report.verdict.mustsTruncated;
   const unattributedHardFail = reportHasUnattributedHardFails(report);
+  const forbiddenViolations = reportForbiddenViolations(report);
   const provenance = report.provenance;
   const evidenceMissing =
     provenance === undefined ||
@@ -1103,7 +1855,7 @@ export function applyReviewWaivers(report: ReviewReport, waivers: readonly Revie
     provenance.archiveSha256 === null;
 
   let status: ReviewVerdict['status'];
-  if (measurementFailed || mustNotMet || unattributedHardFail) {
+  if (measurementFailed || mustNotMet || unattributedHardFail || forbiddenViolations.length > 0) {
     status = 'not-satisfied';
   } else if (measurementUnchecked || mustUnverified || truncated || evidenceMissing) {
     status = 'partial';
@@ -1116,7 +1868,8 @@ export function applyReviewWaivers(report: ReviewReport, waivers: readonly Revie
     !mustNotMet &&
     !mustUnverified &&
     !truncated &&
-    !unattributedHardFail;
+    !unattributedHardFail &&
+    forbiddenViolations.length === 0;
   const nextAction =
     evidenceMissing && wouldOtherwiseAccept
       ? {
@@ -1126,7 +1879,7 @@ export function applyReviewWaivers(report: ReviewReport, waivers: readonly Revie
           affectedSpaceIds: [],
           affectedElementIds: [],
         }
-      : applyWaiverNextAction(report, musts, truncated, unattributedHardFail);
+      : applyWaiverNextAction(report, musts, truncated, unattributedHardFail, forbiddenViolations);
 
   // 视觉必须项全部被用户豁免后，旧的 def-visual 与“按未验证处理”说明不再成立。
   const visualStillRequired = musts.some((must) => mustRequiresVisual(must.text ?? '') && must.status !== 'waived');

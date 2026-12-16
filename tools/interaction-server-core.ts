@@ -1,13 +1,14 @@
 /**
- * 网页 demo 的 HTTP 服务：只监听 127.0.0.1，提供静态页面、JSON API、SVG 预览与请求体上限。
+ * 内部 JSON API HTTP 服务（仅供工具单测直接驱动 SessionManager；不对外提供网页工作台）。
  *
- * 负责：路由、方法校验、1 MiB 请求体上限、路径穿越拒绝、静态资源与 JSON 响应头。
- * 不负责：会话状态 / 模型调用 / 预览渲染（interaction-server-session.ts）、参数与 live 配置。
+ * 交互设计台网页前端、静态页面与 CLI 入口已移除；本模块没有 npm script、没有页面路由，
+ * `/` 等非 `/api/` 路径一律 404。保留它只为复用既有 HTTP 层会话 / 评审 / 构建集成测试。
+ *
+ * 负责：`/api/` 路由、方法校验、1 MiB 请求体上限、路径穿越拒绝与 JSON / SSE 响应头。
+ * 不负责：会话状态 / 模型调用 / 预览渲染（interaction-server-session.ts）、静态页面。
  */
-import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import { join } from 'node:path';
 
 import { HttpError, isRecord, messageOf, SessionManager } from './interaction-server-session.ts';
 import type { SessionManagerOptions, WebProgressEvent } from './interaction-server-session.ts';
@@ -35,17 +36,7 @@ export interface RunningInteractionServer {
 }
 
 const DEFAULT_BODY_LIMIT = 1024 * 1024;
-const STATIC_FILES = new Map<string, string>([
-  ['/', 'index.html'],
-  ['/app.js', 'app.js'],
-  ['/style.css', 'style.css'],
-]);
-const CONTENT_TYPES: Readonly<Record<string, string>> = {
-  html: 'text/html; charset=utf-8',
-  js: 'text/javascript; charset=utf-8',
-  css: 'text/css; charset=utf-8',
-  svg: 'image/svg+xml; charset=utf-8',
-};
+const SVG_CONTENT_TYPE = 'image/svg+xml; charset=utf-8';
 
 function requiredText(body: Record<string, unknown>, key: string, label: string, max: number): string {
   const value = body[key];
@@ -146,15 +137,11 @@ function sseFrame(event: string, data: unknown, id?: number): string {
 
 class InteractionHttpServer {
   private readonly manager: SessionManager;
-  private readonly mode: SessionManagerOptions['mode'];
   private readonly bodyLimit: number;
-  private readonly staticRoot: string;
 
   constructor(options: InteractionServerOptions) {
     this.manager = new SessionManager(options);
-    this.mode = options.mode;
     this.bodyLimit = options.bodyLimitBytes ?? DEFAULT_BODY_LIMIT;
-    this.staticRoot = join(import.meta.dirname, 'interaction-web');
   }
 
   async ready(): Promise<void> {
@@ -186,34 +173,7 @@ class InteractionHttpServer {
       throw new HttpError(400, '请求路径不合法。');
     }
 
-    const staticFile = STATIC_FILES.get(pathname);
-    if (staticFile !== undefined) {
-      if (method !== 'GET') throw new HttpError(405, '静态资源只允许 GET。', 'GET');
-      const raw = await readFile(join(this.staticRoot, staticFile), 'utf8');
-      const body =
-        staticFile === 'index.html'
-          ? raw.replace('{{MODE_LABEL}}', this.mode === 'mock' ? 'mock · 离线' : 'live · 真实模型')
-          : raw;
-      const extension = staticFile.slice(staticFile.lastIndexOf('.') + 1);
-      res.writeHead(200, {
-        'Content-Type': CONTENT_TYPES[extension] ?? 'application/octet-stream',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'X-Frame-Options': 'DENY',
-        'Referrer-Policy': 'no-referrer',
-        'Content-Security-Policy':
-          "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-      });
-      res.end(body);
-      return;
-    }
-
-    if (pathname === '/favicon.ico') {
-      res.writeHead(204, { 'Cache-Control': 'no-store' });
-      res.end();
-      return;
-    }
-
+    // 网页工作台已移除：没有任何静态页面或根路由；非 /api/ 路径一律 404。
     if (!pathname.startsWith('/api/')) throw new HttpError(404, '没有这个页面。');
     await this.api(req, res, method, pathname);
   }
@@ -322,7 +282,7 @@ class InteractionHttpServer {
       if (method !== 'GET') throw new HttpError(405, '预览只允许 GET。', 'GET');
       const svg = await this.manager.preview(id, parts[4]);
       res.writeHead(200, {
-        'Content-Type': CONTENT_TYPES['svg'] ?? 'image/svg+xml',
+        'Content-Type': SVG_CONTENT_TYPE,
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",

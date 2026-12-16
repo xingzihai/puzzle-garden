@@ -27,7 +27,7 @@ function gridOf(cells: readonly [number, number, number, string][]): Grid {
   return grid;
 }
 
-test('y ≤ 0 不进表且计入 belowGround；skip 计入 skipped', () => {
+test('地下和封闭基础不进表且计入 belowGround；skip 计入 skipped', () => {
   const built = buildScene(
     gridOf([
       [0, 5, 0, 'stone'],
@@ -57,6 +57,45 @@ test('全部 y ≤ 0 时返回 empty 且 belowGround 正确', () => {
     1_000_000,
   );
   assert.deepEqual(built, { kind: 'empty', belowGround: 2 });
+});
+
+test('focus 先裁剪，再统计和分配格表，半开边界外的巨构不占局部预算', () => {
+  const grid = gridOf([
+    [-3, 410, 7, 'stone'],
+    [-1, 411, 8, 'glass'],
+    [-4, 410, 7, 'light'],
+    [0, 410, 7, 'stone'],
+    [-1, 412, 7, 'stone'],
+    [-1, 411, 9, 'stone'],
+    [111111, 410, 7, 'stone'],
+  ]);
+  const box = { min: [-3, 410, 7], max: [0, 412, 9] } as const;
+  const full = buildScene(grid, registry, 100);
+  assert.equal(full.kind, 'too-large');
+  assert.equal(full.what, 'span');
+  const local = buildScene(grid, registry, 2, undefined, true, box);
+  assert.equal(local.kind, 'ok');
+  assert.equal(local.stats.cells, 2);
+  assert.equal(local.stats.skipped, 0);
+  assert.deepEqual(local.bbox, { min: [-3, 410, 7], max: [-1, 411, 8] });
+  assert.deepEqual(buildScene(grid, registry, 1, undefined, true, box), {
+    kind: 'too-large',
+    what: 'cells',
+    value: 2,
+    limit: 1,
+  });
+  assert.deepEqual(buildScene(grid, registry, 100), full);
+});
+
+test('focus 单独查看 y=0 时不因盒外 y=1 覆盖而隐藏铺装', () => {
+  const grid = gridOf([
+    [0, 0, 0, 'stone'],
+    [0, 1, 0, 'stone'],
+  ]);
+  const local = buildScene(grid, registry, 1, undefined, true, { min: [0, 0, 0], max: [1, 1, 1] });
+  assert.equal(local.kind, 'ok');
+  assert.deepEqual(local.bbox, { min: [0, 0, 0], max: [0, 0, 0] });
+  assert.equal(local.stats.belowGround, 0);
 });
 
 test('字节布局与排序：origin/size、格按 (dy,dz,dx) 升序、调色板按首次出现', () => {
@@ -205,21 +244,18 @@ test('上限：volume 越界（> 6400 万）', () => {
 });
 
 test('注入官方目录时写模型 id、统计 officialCells，并按邻居连接掩码查表', () => {
-  const built = buildScene(
-    gridOf([
-      [0, 2, 0, 'stone'],
-      [1, 2, 0, 'oak_fence'],
-    ]),
-    registry,
-    1_000_000,
-    {
-      mcVersion: '1.20.1',
-      states: { stone: 20 },
-      connections: { oak_fence: Array.from({ length: 16 }, (_v, i) => 100 + i) },
-      defaults: { stone: 20, oak_fence: 100 },
-      coverage: { blocks: 2, states: 1, models: 116, textures: 1 },
-    },
-  );
+  const grid = gridOf([
+    [0, 2, 0, 'stone'],
+    [1, 2, 0, 'oak_fence'],
+  ]);
+  const catalog = {
+    mcVersion: '1.20.1',
+    states: { stone: 20 },
+    connections: { oak_fence: Array.from({ length: 16 }, (_v, i) => 100 + i) },
+    defaults: { stone: 20, oak_fence: 100 },
+    coverage: { blocks: 2, states: 1, models: 116, textures: 1 },
+  } as const;
+  const built = buildScene(grid, registry, 1_000_000, catalog);
   assert.equal(built.kind, 'ok');
   assert.equal(built.stats.officialCells, 2);
   const parsed = parseScene(built.buffer);
@@ -227,4 +263,67 @@ test('注入官方目录时写模型 id、统计 officialCells，并按邻居连
   assert.ok(stone !== undefined);
   // 栅栏西侧是 stone → 掩码 8 → connections[8] = 108。
   assert.ok(parsed.palette.some((entry) => entry.model === 108));
+  // 局部只取栅栏时，裁掉的西侧石块不能让栅栏多长出一条悬空的连接臂。
+  const local = buildScene(grid, registry, 1, catalog, true, { min: [1, 2, 0], max: [2, 3, 1] });
+  assert.equal(local.kind, 'ok');
+  assert.equal(local.stats.officialCells, 1);
+  assert.equal(parseScene(local.buffer).palette[0]?.model, 100);
+});
+
+test('显示行走面铺装，隐藏封闭基础，可按原固定窗口排除 y=0', () => {
+  const grid = gridOf([
+    [1, 1, 0, 'stone'],
+    [1, 0, 0, 'stone'],
+    [2, 0, 0, 'oak_planks'],
+    [3, -1, 0, 'stone'],
+  ]);
+  const scene = buildScene(grid, registry, 12);
+  assert.equal(scene.kind, 'ok');
+  assert.equal(scene.stats.cells, 2);
+  assert.equal(scene.stats.belowGround, 2);
+  assert.deepEqual(scene.bbox.min, [1, 0, 0]);
+  const hidden = buildScene(grid, registry, 12, undefined, false);
+  assert.equal(hidden.kind, 'ok');
+  assert.equal(hidden.stats.cells, 1);
+  assert.equal(hidden.stats.belowGround, 3);
+});
+
+test('语义墙体包围盒独立于外挑景物，按首层最大完整墙组取景', () => {
+  const grid = gridOf([
+    [21, 1, 42, 'oak_log'],
+    [-5, 0, 0, 'grass_block'],
+  ]);
+  for (const [y, n] of [
+    [1, 6],
+    [1, 8],
+    [5, 10],
+  ] as const) {
+    const id = grid.defineCall('walls', 2, {});
+    grid.set(0, y, 0, parseState(table, 'stone'), 0, id);
+    grid.set(n, y + 3, n, parseState(table, 'stone'), 0, id);
+  }
+  const scene = buildScene(grid, registry, 12);
+  assert.equal(scene.kind, 'ok');
+  assert.deepEqual(scene.room, { min: [0, 1, 0], max: [8, 4, 8] });
+});
+
+test('负起点局部保留地下、被覆盖的基底和负坐标原点，不改变全景', () => {
+  const grid = gridOf([
+    [0, -5, 0, 'stone'],
+    [0, -1, 0, 'glass'],
+    [0, 0, 0, 'stone'],
+    [0, 1, 0, 'stone'],
+  ]);
+  const full = buildScene(grid, registry, 1);
+  assert.equal(full.kind, 'ok');
+  assert.equal(full.stats.belowGround, 3);
+  const cut = buildScene(grid, registry, 2, undefined, true, { min: [0, -5, 0], max: [1, 0, 1] });
+  assert.equal(cut.kind, 'ok');
+  assert.equal(cut.stats.cells, 2);
+  assert.deepEqual(cut.bbox, { min: [0, -5, 0], max: [0, -1, 0] });
+  const mixed = buildScene(grid, registry, 3, undefined, true, { min: [0, -1, 0], max: [1, 2, 1] });
+  assert.equal(mixed.kind, 'ok');
+  assert.equal(mixed.stats.cells, 3);
+  assert.equal(mixed.stats.belowGround, 0);
+  assert.deepEqual(buildScene(grid, registry, 1), full);
 });

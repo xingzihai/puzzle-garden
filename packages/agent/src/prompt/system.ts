@@ -14,11 +14,15 @@
  * 不写构件参数规则：参数由类型预检与构件报错纠正（DESIGN §7：靠提示词纠正参数误用已证伪）。
  */
 
+import { filterWindowTools } from '../facts.ts';
 import { BUILD_PLAYBOOK_SECTION } from './build-playbook.ts';
 import { CRAFT_SECTION } from './craft.ts';
 import { CRAFT_SMALL_SECTION } from './craft-small.ts';
 import { CRAFT2_SECTION } from './craft2.ts';
 import { BLUEPRINT_SECTION, DETAIL_SECTION, REFINE_SECTION, SKELETON_SECTION } from './staged.ts';
+import { SCREENED_CONCEPTS, STUDIO_CONCEPTS } from './concepts.ts';
+import { INSPECTION_PROMPT } from './inspection.ts';
+import { REFINEMENT_TOOLS, STUDIO_REFINEMENT, studioWorkflow, studioWorld } from './studio.ts';
 import { V02HINT_SECTION } from './v02hint.ts';
 
 /**
@@ -31,7 +35,7 @@ import { V02HINT_SECTION } from './v02hint.ts';
  * （在 craft 内容之后叠加"先写自己的细化设计文档再细化"）。
  */
 export type PromptVariant =
-  'base' | 'craft' | 'v02hint' | 'craft2' | 'craft-small' | 'skeleton' | 'detail' | 'blueprint' | 'refine';
+  'base' | 'craft' | 'v02hint' | 'craft2' | 'craft-small' | 'skeleton' | 'detail' | 'blueprint' | 'refine' | 'studio';
 
 /**
  * 设计权威：`free`（缺省）沿用原有自由设计；`fixed` 用于设计报告 → 构建层的交接，
@@ -69,6 +73,17 @@ const SCOPE_DEFAULT =
   '默认完成外观、入口与可进入；题面或设计报告明确要求室内、家具、楼层时，室内也必须完成并达到与外观同等质量。';
 /** 旧实验变体的范围句：逐字节保留，craft 仍用于哥特 / 巨构回归。 */
 const SCOPE_EXTERIOR_ONLY = '本阶段只做外观与可进入，不做内饰。';
+/**
+ * 质量事实解读与自查指引：check_code 的"质量·"行只报事实不判合格，
+ * 这里告诉施工模型如何结合门槛、悬空/可达与多视角看图迭代（不是硬门）。
+ */
+export const QUALITY_FACTS_GUIDE =
+  '- 质量事实：测量段里的"质量·"行（最多 5 行）给明度 4 档占比、暴露同材质平墙 Top3、' +
+  '洞口对齐/宽度/同面净距、各屋面顶面 y 范围（可能含女儿墙/装饰，不直接等于檐口→屋脊）、' +
+  '以及剔除 roof 调用后的体量 footprint/高度/连通体与部件表项数。它们只是事实提示，不判合格；' +
+  '交付前结合门槛、悬空/可达与多视角看图自查：至少 3–4 档明度、避免大面积同材质平墙、' +
+  '门窗按开间对齐、屋面檐口/屋脊/挑檐有层次、体量与层数符合设计、部件/体量合理；' +
+  '发现问题的优先修改并重新 check_code / view_building。';
 
 export interface SystemPromptInput {
   /** `@pg/geometry/world.d.ts` 全文（生成文件，原样放入）。 */
@@ -81,6 +96,9 @@ export interface SystemPromptInput {
   readonly windowTools: readonly string[];
   /** 缺省 `base`：使用不排除室内的默认范围句。 */
   readonly variant?: PromptVariant;
+  /** Studio 自由创作已有单独的代码原稿时，先看原稿，只做局部修改。 */
+  readonly refineSeed?: boolean;
+  readonly selection?: boolean | 'screen';
   /**
    * 设计权威：缺省 `free`（旧行为）；`fixed` 时在"工作方式"之后追加"已确认方案"约定，
    * 要求按 design.md 施工、不得自行改方案。
@@ -101,10 +119,16 @@ function conventions(
   variant: PromptVariant,
   massingEnabled: boolean,
   designAuthority: DesignAuthority,
+  refineSeed: boolean,
+  selection: boolean | 'screen',
 ): string {
-  const windowTools = tools.join('、');
+  // host 未接线时草模工具不会暴露，窗口列表也不提它们（与 facts.windowNotice 共用同一过滤规则）。
+  const windowTools = filterWindowTools(tools, massingEnabled)
+    .filter((name) => !refineSeed || REFINEMENT_TOOLS.includes(name))
+    .join('、');
   // base 与 craft-small 使用不排除室内的新范围句；旧实验 variant 保留原句，保证逐字节不变。
-  const scope = variant === 'base' || variant === 'craft-small' ? SCOPE_DEFAULT : SCOPE_EXTERIOR_ONLY;
+  const scope =
+    variant === 'base' || variant === 'studio' || variant === 'craft-small' ? SCOPE_DEFAULT : SCOPE_EXTERIOR_ONLY;
   // massingEnabled 为 false 时删掉最后两条草模工具说明；为 true 时与开关引入前逐字节相同，
   // 只在 true 分支补 A 组路由句（决策 #112 修订：告诉模型何时用自由造型能力）。
   const massingLines = massingEnabled
@@ -143,15 +167,28 @@ function conventions(
 - 构件参数不合法时会执行出错并说明原因与合法范围。
 
 ## 工具
-- write_code：整份写入当前稿（第一版，或推倒重来）。
-- edit_code：局部修改当前稿。每条 find 必须在当前稿里恰好出现 1 次，按原文逐字匹配（空格、换行都算）；任一条失败则全部不生效。没把握时先 read_code。edit_code 与 check_code 可以在同一轮一起调用：先改再检，省一轮。
+${
+  refineSeed
+    ? `- read_code 带行号读取原稿。check_code 运行类型预检、执行和测量。
+- view_building 每轮只取最后一次调用，最多 4 张图，在本轮末尾返回最近执行成功的版本。probe 查看该版本的方块和路径。
+- edit_code 是唯一改稿工具。每条 find 须逐字唯一匹配，任一条失败均不生效，编辑成功后自动检查。
+- submit 只交付改动后已经核验的当前稿。不得直接提交原稿。
+`
+    : `- write_code：整份写入当前稿（第一版，或推倒重来）。
+- edit_code：局部修改当前稿。每条 find 必须在当前稿里恰好出现 1 次，按原文逐字匹配（空格、换行都算）；任一条失败则全部不生效。没把握时先 read_code。edit_code 成功后会自动 check_code，不需要再手动 check_code；推荐连招：write_code → check_code → view_building，edit_code → view_building / probe。
 - read_code：带行号读当前稿。
-- check_code：对当前稿做类型预检 → 执行 → 测量。
-- view_building：渲染最近一次执行成功的版本，图附在本轮末尾。一次可要多张视图（最多 4 张），如 views: ['iso-se', 'top']。
-- submit：提交。只有当前稿已经 check_code 且执行成功时才会被接受；要求先写设计文档的阶段，还没 write_design 时也会被拒绝。接受后本轮排在它后面的工具不再执行，交付的就是这一版。
-- write_design：写入/整体替换本阶段的设计文档，建议包含任务目标、验收标准、必须实现的重点、美术设计（重复规律尽量写成公式放进注释）。
-- read_design：读当前设计文档；还没有时提示先 write_design。
-${massingLines}${shapeHint}
+- check_code：对当前稿做类型预检 → 执行 → 测量（edit_code 已自动检查；write_code 后仍需手动调用）。
+- view_building：渲染最近一次执行成功的版本，图附在本轮末尾。一次可要多张视图（最多 4 张），如 views: ['iso-se', 'top']；通常在 check_code 或 edit_code 之后调用。
+${
+  designAuthority === 'fixed'
+    ? `- submit：当前稿执行成功、核对完整并看过最终版后提交待评审的成品。提交说明如实列出证据和待核实项。
+- read_design：只读的已确认方案，施工计划用 plan 记录。`
+    : `- submit：提交。只有当前稿已经 check_code 且执行成功时才会被接受；edit_code 会自动检查，write_code 后需先 check_code；要求先写设计文档的阶段，还没 write_design 时也会被拒绝。接受后本轮排在它后面的工具不再执行，交付的就是这一版。
+- write_design：${selection ? '依次登记竞案、决选、看图复核。施工后决选文档锁定，复核单独留痕。' : '写入/整体替换本阶段的设计文档，建议包含任务目标、验收标准、必须实现的重点、美术设计（重复规律尽量写成公式放进注释）。'}
+- read_design：读当前设计文档；还没有时提示先 write_design。`
+}
+${massingLines}${shapeHint}`
+}
 ## 轮次
 - 每轮你回复一次，可以在一次回复里调用多个工具，按顺序执行。
 - 每轮末尾有一条事实行：轮次、已花费用、墙钟，当前稿与最近检查、看图的版本号。
@@ -164,9 +201,10 @@ check_code 执行成功后附带测量。测量只给数字与位置，不判合
 - 可达：从场地外的地面出发能走到的站立点。站立点 = 脚下是实心方块、本格和头顶一格都不挡人。每步可平走，上 1 格（脚下是楼梯或台阶直接上，否则要跳，起点头顶再上一格也要空），或下落不超过 3 格。栅栏与围墙挡人、不能站；门、草、地毯可穿过。每块楼板与每个平屋面各给一个目标点，报告能不能到；"差一步"列出走不过去的位置与挡路方块。
 - 屋面：每个 roof 调用的格数与列厚。
 - 来源写作 api#编号，例如 floorPlate#12 指代码里写出那块楼板的那次调用。
+${refineSeed ? '- 质量事实只提示复查位置。优先核实局部问题，不为消除指标改变原稿风格。' : QUALITY_FACTS_GUIDE}
 
 ## 工作方式
-先搭出整体形体并 check_code，再逐步细化；修改优先用 edit_code。需要看外观时调用 view_building。执行成功并满足题面后调用 submit。
+${refineSeed ? STUDIO_REFINEMENT : designAuthority === 'fixed' ? '先 read_code 检查现有初稿。初稿存在时先 check_code，再逐项完成缺失部分。已通过的骨架、分区和家具不要重写或重排，不要为了重构切换到 write_code。用 edit_code 在“追加建筑细节与场地”注释处追加，分批每次约 15 行。不要在墙内叠加 structure 石基或柱，不把地坪改成整圈台阶。若新改动引起阻断，撤销对应改动再精修。只有空稿才从头 write_code。重视可见的层次和使用体验：点亮入口，以成组立柱和半砖挑檐刻画轮廓，用连续铺地将入口接到平台。按设计落实带树冠的树、花草和小径，避开窗景，杜绝裸露地缝或纯色空地。确认构件、门窗净空和行走路线后，最终稿用 view_building 一次看 iso-se、iso-nw、cutaway、interior 四张图，重点看入口是否清晰、家具是否齐全，最后为 submit 留一轮。' : variant === 'studio' ? studioWorkflow(selection ? { concepts: selection === 'screen' ? SCREENED_CONCEPTS : STUDIO_CONCEPTS, inspection: INSPECTION_PROMPT } : undefined) : '先 write_code 搭出整体形体并 check_code，再看图（write_code → check_code → view_building），再逐步细化；修改优先用 edit_code（自动检查），改完直接看 view_building 或用 probe 核对，必要时再 check_code。执行成功并满足题面后调用 submit。'}
 
 ${authority}${extraSection(variant)}## World API 声明（world.d.ts）
 `;
@@ -179,7 +217,11 @@ export function systemPrompt(input: SystemPromptInput): string {
   }
   if (input.windowTools.length === 0) throw new RangeError('windowTools 为空：提交窗口内至少要能 submit');
   if (input.worldDts.trim() === '') throw new RangeError('worldDts 为空：应传入 @pg/geometry/world.d.ts 全文');
-  const dts = input.worldDts.endsWith('\n') ? input.worldDts : `${input.worldDts}\n`;
+  const world =
+    input.variant === 'studio' && input.designAuthority !== 'fixed' && input.massingEnabled === false
+      ? studioWorld(input.worldDts)
+      : input.worldDts;
+  const dts = world.endsWith('\n') ? world : `${world}\n`;
   return `${conventions(
     input.maxTurns,
     input.submitWindow,
@@ -187,5 +229,7 @@ export function systemPrompt(input: SystemPromptInput): string {
     input.variant ?? 'base',
     input.massingEnabled ?? true,
     input.designAuthority ?? 'free',
+    input.variant === 'studio' && input.designAuthority !== 'fixed' && input.refineSeed === true,
+    input.selection ?? false,
   )}\`\`\`ts\n${dts}\`\`\`\n`;
 }

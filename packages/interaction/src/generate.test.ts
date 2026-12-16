@@ -35,6 +35,8 @@ function response(
   toolCalls: readonly ToolCall[],
   finishReason: ChatResponse['finishReason'] = 'tool_calls',
   content: string | null = null,
+  usage: Usage = USAGE,
+  rawArguments: readonly { readonly index: number; readonly text: string }[] = [],
 ): ChatResponse {
   return {
     id: 'resp-1',
@@ -45,9 +47,9 @@ function response(
       content,
       ...(toolCalls.length === 0 ? {} : { tool_calls: [...toolCalls] }),
     },
-    rawArguments: [],
+    rawArguments: rawArguments.map((item) => ({ ...item })),
     finishReason,
-    usage: USAGE,
+    usage,
     usageMismatch: false,
     timing: { firstByteMs: 1, firstTokenMs: 2, totalMs: 3 },
   };
@@ -70,7 +72,7 @@ function responseClient(result: ChatResponse): ChatClient {
   };
 }
 
-test('需求抽取：interaction 默认最高思考 enabled，提交工具只有一个；显式 disabled 保留旧路径', async () => {
+test('需求抽取：默认关闭 thinking，显式 max / enabled 覆盖仍生效；提交工具只有一个', async () => {
   const requests: ChatRequest[] = [];
   const client = okClient(exampleRequirements(), 'submit_requirements', requests);
   const result = await extractRequirements(client, { userText: '想在村口做一间小茶室。' });
@@ -81,24 +83,146 @@ test('需求抽取：interaction 默认最高思考 enabled，提交工具只有
   const request = requests[0];
   assert.ok(request);
   assert.equal(request.model, 'deepseek-flash');
-  assert.deepEqual(request.thinking, { type: 'enabled' });
+  assert.deepEqual(request.thinking, { type: 'disabled' });
   assert.equal(request.max_tokens, 32_768);
   assert.equal(request.tools.length, 1);
   assert.equal(request.tools[0]?.function.name, 'submit_requirements');
   assert.equal(Object.hasOwn(request.tools[0].function.parameters, '$schema'), false);
   const body = serializeRequest(request);
-  assert.match(body, /"thinking":\{"type":"enabled"\}/);
+  assert.match(body, /"thinking":\{"type":"disabled"\}/);
   assert.equal(body.includes('$schema'), false);
   assert.equal(request.messages[0]?.role, 'system');
   assert.equal(request.messages[1]?.role, 'user');
 
+  for (const thinking of ['max', 'enabled'] as const) {
+    const overrideRequests: ChatRequest[] = [];
+    await extractRequirements(
+      okClient(exampleRequirements(), 'submit_requirements', overrideRequests),
+      { userText: `测试显式 ${thinking} 覆盖。` },
+      { thinking },
+    );
+    assert.deepEqual(overrideRequests[0]?.thinking, { type: 'enabled' });
+  }
+
   const disabledRequests: ChatRequest[] = [];
   await extractRequirements(
     okClient(exampleRequirements(), 'submit_requirements', disabledRequests),
-    { userText: '测试关闭思考的既有路径。' },
+    { userText: '测试显式关闭思考。' },
     { thinking: 'disabled' },
   );
   assert.deepEqual(disabledRequests[0]?.thinking, { type: 'disabled' });
+});
+
+test('需求抽取：显式开启 thinking 仍 length 截断时只降级重试一次 disabled，并汇总 usage', async () => {
+  const base = exampleRequirements();
+  const requests: ChatRequest[] = [];
+  let calls = 0;
+  const client: ChatClient = {
+    complete(request) {
+      requests.push(request);
+      calls += 1;
+      if (calls === 1) {
+        return Promise.resolve({
+          kind: 'ok',
+          response: response([call('submit_requirements', '{}')], 'length', null, USAGE, [
+            { index: 0, text: '{"id":"req-tea"' },
+          ]),
+        });
+      }
+      return Promise.resolve({
+        kind: 'ok',
+        response: response([call('submit_requirements', JSON.stringify(base))]),
+      });
+    },
+  };
+
+  const result = await extractRequirements(
+    client,
+    { userText: '开启思考后截断，降级成功。' },
+    {
+      thinking: 'max',
+    },
+  );
+  assert.equal(result.value.id, 'req-tea');
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0]?.thinking, { type: 'enabled' });
+  assert.deepEqual(requests[1]?.thinking, { type: 'disabled' });
+  assert.equal(result.usage.total_tokens, USAGE.total_tokens * 2);
+});
+
+test('需求抽取：显式开启 thinking 降级重试仍截断时不再继续重试', async () => {
+  let calls = 0;
+  const raw = '{"id":';
+  const client: ChatClient = {
+    complete() {
+      calls += 1;
+      return Promise.resolve({
+        kind: 'ok',
+        response: response([call('submit_requirements', '{}')], 'length', null, USAGE, [{ index: 0, text: raw }]),
+      });
+    },
+  };
+
+  await assert.rejects(
+    () => extractRequirements(client, { userText: '持续截断。' }, { thinking: 'enabled' }),
+    (error: unknown) => {
+      assert.ok(error instanceof GenerationError);
+      assert.equal(error.code, 'truncated');
+      const diagnostics = error.diagnostics;
+      assert.ok(diagnostics !== null);
+      assert.equal(diagnostics.finishReason, 'length');
+      const previous = diagnostics.previous;
+      assert.ok(previous !== undefined);
+      assert.equal(previous.finishReason, 'length');
+      assert.equal(previous.argumentChars, raw.length);
+      return true;
+    },
+  );
+  assert.equal(calls, 2);
+});
+
+test('需求抽取截断：诊断报告 raw arguments 长度与 reasoning 耗尽，默认 disabled 不重试', async () => {
+  const raw = '{"id":"req-tea","summary":"被截断';
+  const usage: Usage = {
+    ...USAGE,
+    completion_tokens: 32_768,
+    total_tokens: 32_868,
+    completion_tokens_details: { reasoning_tokens: 23_823 },
+  };
+  const requests: ChatRequest[] = [];
+  let calls = 0;
+  const client: ChatClient = {
+    complete(request) {
+      requests.push(request);
+      calls += 1;
+      return Promise.resolve({
+        kind: 'ok',
+        response: response([call('submit_requirements', '{}')], 'length', null, usage, [{ index: 0, text: raw }]),
+      });
+    },
+  };
+
+  await assert.rejects(
+    () => extractRequirements(client, { userText: '真实截断场景。' }),
+    (error: unknown) => {
+      assert.ok(error instanceof GenerationError);
+      assert.equal(error.code, 'truncated');
+      assert.match(error.message, /finish_reason=length/);
+      assert.match(error.message, /reasoning_tokens=23823/);
+      assert.match(error.message, /思考/);
+      const diagnostics = error.diagnostics;
+      assert.ok(diagnostics !== null);
+      assert.equal(diagnostics.thinking, 'thinking:disabled');
+      assert.equal(diagnostics.finishReason, 'length');
+      assert.equal(diagnostics.argumentTruncated, true);
+      assert.equal(diagnostics.argumentChars, raw.length);
+      assert.equal(diagnostics.reasoningTokens, 23_823);
+      assert.equal(diagnostics.rawArguments?.[0]?.text, raw);
+      return true;
+    },
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(requests[0]?.thinking, { type: 'disabled' });
 });
 
 test('需求 id / revision 由宿主归一化，session 仍严格递增', async () => {

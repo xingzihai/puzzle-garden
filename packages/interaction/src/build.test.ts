@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { compileBuildSpec } from './brief.ts';
-import { BuildSpec, selectEntranceOpening } from './build.ts';
+import { BuildSpec, forbiddenCheckIdsForText, selectEntranceOpening, specForbiddenRules } from './build.ts';
 import { exampleRequirements, exampleScheme } from './example.ts';
 import { DesignScheme } from './scheme.ts';
 
@@ -101,6 +101,56 @@ test('selectEntranceOpening：同侧多门按 scheme 顺序，不按 id 排序�
   const noNorth = spec.openings.filter((opening) => opening.side !== 'north');
   assert.equal(selectEntranceOpening({ openings: noNorth, entranceSide: 'south' })?.id, 'op-door-east-b');
   assert.equal(selectEntranceOpening({ openings: [], entranceSide: 'north' }), undefined);
+});
+
+test('specForbiddenRules / forbiddenCheckIdsForText：旧 spec 回退稳定，禁项映射保守', () => {
+  assert.deepEqual(
+    specForbiddenRules({
+      forbidden: ['禁止任何隔间与隔墙。', '禁止招牌、售票窗口。'],
+    }).map((rule) => [rule.id, rule.source, rule.text]),
+    [
+      ['forbidden-legacy-1', 'legacy', '禁止任何隔间与隔墙。'],
+      ['forbidden-legacy-2', 'legacy', '禁止招牌、售票窗口。'],
+    ],
+  );
+  // forbidden 文本是权威：缺失结构条目补 legacy，孤立 forbiddenRules 不虚增。
+  assert.deepEqual(
+    specForbiddenRules({
+      forbidden: [],
+      forbiddenRules: [{ id: 'rule-orphan', text: '禁止任何隔间。', source: 'scheme' }],
+    }),
+    [],
+  );
+  assert.deepEqual(
+    specForbiddenRules({
+      forbidden: ['禁止任何隔间。', '禁止招牌。'],
+      forbiddenRules: [
+        { id: 'rule-partition', text: '禁止任何隔间。', source: 'constraint' },
+        { id: 'rule-orphan', text: '禁止厨房。', source: 'scheme' },
+      ],
+    }).map((rule) => [rule.id, rule.source, rule.text]),
+    [
+      ['rule-partition', 'constraint', '禁止任何隔间。'],
+      ['forbidden-legacy-2', 'legacy', '禁止招牌。'],
+    ],
+  );
+  const spec = compileBuildSpec(exampleScheme(), exampleRequirements());
+  const orphanSpec = BuildSpec.parse({
+    ...spec,
+    forbidden: [],
+    forbiddenRules: [{ id: 'rule-orphan', text: '禁止任何隔间。', source: 'scheme' }],
+  });
+  assert.deepEqual(specForbiddenRules(orphanSpec), []);
+
+  assert.deepEqual(forbiddenCheckIdsForText(spec, '禁止任何隔间、隔墙。'), ['check:absence:partition']);
+  assert.deepEqual(forbiddenCheckIdsForText(spec, '禁止檐下平台、露台、台阶、坡道。'), [
+    'check:absence:base-platform',
+    'check:absence:eave-platform',
+  ]);
+  // 入口 flush / 夹层检查不能强证明“禁台阶 / 坡道 / 夹层”，不绑定，保持 unverified。
+  assert.deepEqual(forbiddenCheckIdsForText(spec, '禁止台阶、坡道、踏步、高差。'), []);
+  assert.deepEqual(forbiddenCheckIdsForText(spec, '禁止夹层。'), []);
+  assert.deepEqual(forbiddenCheckIdsForText(spec, '禁止招牌、售票窗口与装饰性构架。'), []);
 });
 
 test('entranceSide 回归：非北入口 + 多门时保留 scheme.site.entranceSide', () => {

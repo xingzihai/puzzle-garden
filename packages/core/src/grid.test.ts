@@ -18,6 +18,16 @@ const stone = S('stone');
 const planks = S('oak_planks');
 const air = S('air');
 
+it('挖空来源可跨负数区块单点查询，回填后不保留旧调用', () => {
+  const g = createGrid(table);
+  const id = g.defineCall('set', 12, {});
+  g.set(-17, 16, -1, air, 0, id);
+  assert.equal(g.carvedBy(-17, 16, -1)?.line, 12);
+  assert.equal(g.carvedBy(-1, 16, -1), undefined);
+  g.set(-17, 16, -1, stone, 0, id);
+  assert.equal(g.carvedBy(-17, 16, -1), undefined);
+});
+
 function codeOf(fn: () => unknown): string | undefined {
   try {
     fn();

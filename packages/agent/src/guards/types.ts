@@ -14,11 +14,13 @@ export type GuardStopReason =
 export type GuardAction =
   'continue' | { readonly warn: string } | { readonly window: true } | { readonly stop: GuardStopReason };
 
-/** 一次工具调用的摘要，用于卡死检测（同名同参数同结果）。 */
+/** 一次工具调用的摘要，用于卡死 / 同错重复检测。`status` 可选以兼容旧调用方。 */
 export interface ToolCallSummary {
   readonly name: string;
   readonly arguments: string;
   readonly result: string;
+  /** 工具的 status 分类（`ok` / `edit-not-found` / `build-error` 等）；缺省时从结果文本推断。 */
+  readonly status?: string;
 }
 
 /** 刚结束的一轮；calls 为空表示本轮没有调用工具。 */
@@ -48,7 +50,7 @@ export interface GuardState {
   readonly recentCostsCny: readonly number[];
   /** 上次请求的 prompt_tokens；首次请求前为 null。 */
   readonly lastPromptTokens: number | null;
-  /** 累计图片 base64 字节（不含 data URL 前缀）。 */
+  /** 当前请求上下文保留的图片 base64 字节（不含 data URL 前缀）。 */
   readonly imageBytes: number;
   readonly imageBytesSoft: number;
   readonly imageBytesHard: number;

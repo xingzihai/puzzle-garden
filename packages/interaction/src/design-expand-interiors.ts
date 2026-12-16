@@ -1,9 +1,10 @@
 /** 家具锚点展开与室内条目生成；由 design-expand.ts 调用，纯函数。 */
 import { boundsOverlap } from './primitives.ts';
-import { IntentValidationError } from './design-intent.ts';
+import type { Bounds } from './primitives.ts';
+import { IntentValidationError, rectsOverlap, stairRect } from './design-intent.ts';
 import type { DesignIntent, Rect2 } from './design-intent.ts';
 import type { Room, Wall } from './design-expand-types.ts';
-import type { SchemeFurniture, SchemeInterior, Side } from './scheme.ts';
+import type { SchemeFurniture, SchemeInterior, SchemeOpening, Side } from './scheme.ts';
 
 export interface InteriorResult {
   readonly furnitureBySpace: ReadonlyMap<string, readonly SchemeFurniture[]>;
@@ -36,11 +37,72 @@ function anchorKey(anchor: FurnitureAnchor): string {
   return `corner:${anchor.corner}`;
 }
 
+/** 按最终墙段和洞口留出门内一格，内门两侧都留。楼梯上下层预留梯段投影。 */
+function passageFootprints(
+  intent: DesignIntent,
+  rooms: readonly Room[],
+  walls: readonly Wall[],
+  openings: readonly SchemeOpening[],
+): Map<string, Bounds[]> {
+  const occupied = new Map<string, Bounds[]>();
+  const reserve = (id: string, bounds: Bounds): void => {
+    const list = occupied.get(id) ?? [];
+    list.push(bounds);
+    occupied.set(id, list);
+  };
+  const byId = new Map(walls.map((wall) => [wall.id, wall]));
+  for (const opening of openings) {
+    const host = byId.get(opening.host);
+    const { min, max } = opening.bounds;
+    if (opening.kind === 'window' || min[1] !== host?.bounds.min[1]) continue;
+    const dx = host.axis === 'x' ? 0 : 1;
+    const dz = host.axis === 'z' ? 0 : 1;
+    const band: Bounds = { min: [min[0] - dx, min[1], min[2] - dz], max: [max[0] + dx, max[1], max[2] + dz] };
+    for (const roomId of host.roomSides.keys()) reserve(roomId, band);
+    if (host.roomSides.size === 1) {
+      const rect: Rect2 = { x: [band.min[0], band.max[0]], z: [band.min[2], band.max[2]] };
+      for (const zone of intent.site.outdoorZones) {
+        if (rectsOverlap(zone.rect, rect)) reserve(zone.id, band);
+      }
+    }
+  }
+  for (const stair of intent.envelope.stairs) {
+    const rect = stairRect(stair.start, stair.direction, stair.width, stair.treads);
+    for (const room of rooms) {
+      if (room.level.id !== stair.fromLevel && room.level.id !== stair.toLevel) continue;
+      if (!rectsOverlap(rect, room.rect)) continue;
+      const y = room.level.elevation;
+      reserve(room.intent.id, { min: [rect.x[0], y, rect.z[0]], max: [rect.x[1], y + 1, rect.z[1]] });
+    }
+  }
+  return occupied;
+}
+
+/**
+ * 常用锚点均被占用时，先尝试保留原尺寸。任意可行位置都可向西滑到内墙或某个障碍的东缘；
+ * 固定 x 后按北缘顺序跳过阻挡区间即可，不需要枚举整片场地的体素。
+ */
+function findGap(inner: Rect2, width: number, depth: number, obstacles: readonly Bounds[]) {
+  if (depth > inner.z[1] - inner.z[0] || width > inner.x[1] - inner.x[0]) return null;
+  const xs = new Set([inner.x[0], ...obstacles.map((item) => item.max[0])]);
+  const ordered = [...obstacles].sort((a, b) => a.min[2] - b.min[2]);
+  for (const x0 of [...xs].sort((a, b) => a - b)) {
+    if (x0 < inner.x[0] || x0 + width > inner.x[1]) continue;
+    let z0 = inner.z[0];
+    for (const item of ordered) {
+      if (item.min[2] >= z0 + depth) break;
+      if (item.min[0] < x0 + width && item.max[0] > x0) z0 = Math.max(z0, item.max[2]);
+    }
+    if (z0 + depth <= inner.z[1]) return { x0, z0 };
+  }
+  return null;
+}
+
 /** 把家具 anchor + footprint 放进房间实际墙带内侧；室外分区不扣墙。 */
 export function buildInteriors(
   intent: DesignIntent,
   rooms: readonly Room[],
-  walls: readonly Wall[],
+  { walls, openings }: { readonly walls: readonly Wall[]; readonly openings: readonly SchemeOpening[] },
   outdoorY: number,
   defaultMaterialId: string | undefined,
   warn: (code: string, message: string, path?: string) => void,
@@ -78,8 +140,11 @@ export function buildInteriors(
     walls.some((wall) => wall.roomSides.get(room.intent.id) === side);
 
   const furnitureBySpace = new Map<string, SchemeFurniture[]>();
-  const hardBySpace = new Map<string, SchemeFurniture[]>();
-  for (const furniture of intent.furniture) {
+  const hardBySpace = passageFootprints(intent, rooms, walls, openings);
+  // 先排主要家具，再排灯，防止角落补光挤走整排书架。输出恢复来稿顺序。
+  const order = new Map(intent.furniture.map((item, index) => [item.id, index]));
+  const placementOrder = [...intent.furniture].sort((a, b) => Number(a.kind === 'light') - Number(b.kind === 'light'));
+  for (const furniture of placementOrder) {
     const room = rooms.find((entry) => entry.intent.id === furniture.roomId);
     const zone = intent.site.outdoorZones.find((entry) => entry.id === furniture.roomId);
     if (room === undefined && zone === undefined)
@@ -90,7 +155,7 @@ export function buildInteriors(
     const targetRect = room?.rect ?? zone?.rect;
     if (targetRect === undefined) continue;
     const inner = room === undefined ? targetRect : innerRect(room);
-    const elevation = room === undefined ? outdoorY : room.level.elevation;
+    const elevation = room === undefined ? outdoorY + 1 : room.level.elevation;
     const innerWidth = inner.x[1] - inner.x[0];
     const innerDepth = inner.z[1] - inner.z[0];
     if (innerWidth < 1 || innerDepth < 1) {
@@ -122,8 +187,7 @@ export function buildInteriors(
         z0 = inner.z[0] + Math.floor((innerDepth - depth) / 2);
       } else if (anchor.kind === 'wall') {
         if (room === undefined || !hasWall(room, anchor.side)) return null;
-        const sideLength = anchor.side === 'north' || anchor.side === 'south' ? innerWidth : innerDepth;
-        if (anchor.offset < 0 || anchor.offset > sideLength) return null;
+        // offset 从房间原点量起，是否落在墙内由下方的实际坐标判定。
         if (anchor.side === 'north' || anchor.side === 'south') {
           x0 = targetRect.x[0] + anchor.offset - Math.floor(width / 2);
           z0 = anchor.side === 'north' ? inner.z[0] : inner.z[1] - depth;
@@ -163,33 +227,57 @@ export function buildInteriors(
     let placed: {
       readonly x0: number;
       readonly z0: number;
-      readonly anchor: FurnitureAnchor;
+      readonly anchor: string;
       readonly width: number;
       readonly depth: number;
     } | null = null;
+    const hard = furniture.kind !== 'rug';
+    const occupied = hardBySpace.get(targetId) ?? [];
+    const obstacles = hard
+      ? occupied.filter((item) => item.min[1] < elevation + height && item.max[1] > elevation)
+      : [];
     for (const size of sizes) {
       for (const anchor of uniqueAnchors) {
         const position = place(anchor, size.x, size.z);
         if (position === null) continue;
-        const candidate = {
-          min: [position.x0, elevation, position.z0] as const,
-          max: [position.x0 + size.x, elevation + height, position.z0 + size.z] as const,
-        };
-        const overlaps =
-          furniture.kind !== 'rug' &&
-          furniture.kind !== 'light' &&
-          (hardBySpace.get(targetId) ?? []).some((existing) => boundsOverlap(existing.bounds, candidate));
-        if (overlaps) continue;
-        placed = { ...position, anchor, width: size.x, depth: size.z };
-        break;
+        // 角灯被书架占位时先试紧邻的一格，避免原本分散的灯全部挪到房间同一端。
+        const offsets: readonly (readonly [number, number])[] =
+          furniture.kind === 'light'
+            ? [
+                [0, 0],
+                [-1, 0],
+                [1, 0],
+                [0, -1],
+                [0, 1],
+              ]
+            : [[0, 0]];
+        for (const [dx, dz] of offsets) {
+          const x0 = position.x0 + dx;
+          const z0 = position.z0 + dz;
+          if (x0 < inner.x[0] || x0 + size.x > inner.x[1] || z0 < inner.z[0] || z0 + size.z > inner.z[1]) continue;
+          const candidate: Bounds = {
+            min: [x0, elevation, z0],
+            max: [x0 + size.x, elevation + height, z0 + size.z],
+          };
+          if (obstacles.some((existing) => boundsOverlap(existing, candidate))) continue;
+          const location = dx === 0 && dz === 0 ? anchorKey(anchor) : `x=${String(x0)},z=${String(z0)}`;
+          placed = { x0, z0, anchor: location, width: size.x, depth: size.z };
+          break;
+        }
+        if (placed !== null) break;
       }
       if (placed !== null) break;
+      const gap = findGap(inner, size.x, size.z, obstacles);
+      if (gap !== null) {
+        placed = { ...gap, anchor: `x=${String(gap.x0)},z=${String(gap.z0)}`, width: size.x, depth: size.z };
+        break;
+      }
     }
 
     if (placed === null) {
       warn(
         'furniture-dropped',
-        `家具 ${furniture.id} 无法放入空间 ${targetId}（净尺寸 ${String(innerWidth)}×${String(innerDepth)}，含既有家具占位），已丢弃`,
+        `家具 ${furniture.id} 无法放入空间 ${targetId}（净尺寸 ${String(innerWidth)}×${String(innerDepth)}，已避让门洞、楼梯和既有家具），已丢弃`,
         `furniture.${furniture.id}`,
       );
       continue;
@@ -199,14 +287,14 @@ export function buildInteriors(
         'furniture-shrunk',
         `家具 ${furniture.id} footprint ${String(furniture.footprint.x)}×${String(furniture.footprint.z)} → ${String(
           placed.width,
-        )}×${String(placed.depth)}（原因：房间净尺寸或既有家具占位）`,
+        )}×${String(placed.depth)}（原因：房间净尺寸、通行净空或既有家具占位）`,
         `furniture.${furniture.id}.footprint`,
       );
     }
-    if (anchorKey(placed.anchor) !== anchorKey(furniture.anchor)) {
+    if (placed.anchor !== anchorKey(furniture.anchor)) {
       warn(
         'furniture-relocated',
-        `家具 ${furniture.id} anchor ${anchorKey(furniture.anchor)} → ${anchorKey(placed.anchor)}`,
+        `家具 ${furniture.id} anchor ${anchorKey(furniture.anchor)} → ${placed.anchor}`,
         `furniture.${furniture.id}.anchor`,
       );
     }
@@ -223,8 +311,9 @@ export function buildInteriors(
       orientation: furniture.orientation,
       notes: furniture.notes,
     };
-    if (furniture.kind !== 'rug' && furniture.kind !== 'light') {
-      hardBySpace.set(targetId, [...(hardBySpace.get(targetId) ?? []), spec]);
+    if (hard) {
+      occupied.push(spec.bounds);
+      hardBySpace.set(targetId, occupied);
     }
     furnitureBySpace.set(targetId, [...(furnitureBySpace.get(targetId) ?? []), spec]);
   }
@@ -236,6 +325,7 @@ export function buildInteriors(
     if (ids.has(id)) return;
     ids.add(id);
     const specs = furnitureBySpace.get(spaceId) ?? [];
+    specs.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
     if (specs.length === 0) warn('interior-furniture-missing', `室内 ${spaceId} 没有结构化家具`, `interiors.${id}`);
     interiors.push({
       id,

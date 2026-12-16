@@ -363,11 +363,15 @@ async function executeRun(
   if (!modelInputOk(childInput)) {
     throw new SandboxError('protocol-error', 'runModelCode 的 seed 必须是 0..2^32-1 的整数（宿主缺陷）');
   }
+  if (resolved.signal?.aborted === true) return { kind: 'aborted', message: '建模执行被中止' };
   state.support ??= deps.detect();
   if (!state.support.ok) return { kind: 'unsupported', message: `没有 bwrap：${state.support.reason}` };
   // 语法 / 类型问题在启动 bwrap 之前挡住（MODELING-SPEC §4）。
   const prechecker = (state.prechecker ??= deps.precheck());
-  const checked = await raceWithSignal(prechecker.check(code), resolved.signal);
+  const checked = await raceWithSignal(
+    prechecker.check(code, resolved.signal === undefined ? undefined : { signal: resolved.signal }),
+    resolved.signal,
+  );
   if (checked === ABORTED) {
     // 中止要真的停掉预检线程（否则它会继续在后台跑）；丢掉引用让下次重建。
     state.prechecker = undefined;
@@ -473,6 +477,8 @@ export function createModelRunner(deps: Partial<ModelRunnerDeps> = {}): ModelRun
   let queue: Promise<unknown> = Promise.resolve();
 
   function runCode(code: string, options: ModelRunOptions = {}): Promise<ModelExecution> {
+    const signal = options.signal;
+    if (signal?.aborted === true) return Promise.resolve({ kind: 'aborted', message: '建模执行被中止' });
     const task = queue.then(
       () => executeRun(code, options, resolved, state),
       () => executeRun(code, options, resolved, state),
@@ -481,7 +487,35 @@ export function createModelRunner(deps: Partial<ModelRunnerDeps> = {}): ModelRun
       () => undefined,
       () => undefined,
     );
-    return task;
+    if (signal === undefined) return task;
+    // 排队期间取消立刻返回 aborted；轮到该任务时 executeRun 会再次检查 signal、不启动预检/子进程。
+    return new Promise<ModelExecution>((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => {
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ kind: 'aborted', message: '建模执行被中止' });
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      task.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
   }
 
   async function close(): Promise<void> {

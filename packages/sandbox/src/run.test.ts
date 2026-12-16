@@ -206,6 +206,56 @@ describe('run 单元：注入探测与 spawn', () => {
     assert.ok(result.wallMs >= 10);
   });
 
+  test('signal 中止进行中的子进程：击毙子进程、以 AbortError 拒绝，队列清理后可继续', async () => {
+    const { frame } = okFrame();
+    let spawned = 0;
+    let firstChild: FakeChild | undefined;
+    const fake = makeSpawn((child) => {
+      spawned += 1;
+      if (spawned === 1) firstChild = child;
+      else finish(child, 0, frame);
+    });
+    const r = runner(fake.spawn);
+    const controller = new AbortController();
+    const pending = r.runCode({ code: 'x', seed: 1 }, { signal: controller.signal });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(spawned, 1);
+    controller.abort();
+    await assert.rejects(pending, (error: unknown) => {
+      return error instanceof Error && error.name === 'AbortError';
+    });
+    assert.equal(firstChild?.killed, true);
+    const second = await r.runCode({ code: 'y', seed: 2 });
+    assert.equal(second.kind, 'ok');
+    assert.equal(fake.starts, 2);
+    assert.equal(fake.maxActive(), 1);
+  });
+
+  test('已中止 / 排队中中止的 runCode 立即拒绝，不启动多余子进程', async () => {
+    const { frame } = okFrame();
+    const fake = makeSpawn((child) => {
+      setTimeout(() => {
+        finish(child, 0, frame);
+      }, 20);
+    });
+    const r = runner(fake.spawn);
+    const pre = new AbortController();
+    pre.abort();
+    await assert.rejects(r.runCode({ code: 'a', seed: 1 }, { signal: pre.signal }), (error: unknown) => {
+      return error instanceof Error && error.name === 'AbortError';
+    });
+    assert.equal(fake.starts, 0);
+
+    const first = r.runCode({ code: 'b', seed: 1 });
+    const queued = new AbortController();
+    const second = r.runCode({ code: 'c', seed: 2 }, { signal: queued.signal });
+    queued.abort();
+    await assert.rejects(second, (error: unknown) => error instanceof Error && error.name === 'AbortError');
+    assert.equal((await first).kind, 'ok');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(fake.starts, 1, '排队期间已中止的任务轮到时必须跳过');
+  });
+
   test('out-of-memory：退出码 134 + stderr 关键字', async () => {
     const fake = makeSpawn((child) => {
       finish(

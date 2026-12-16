@@ -128,9 +128,13 @@ test('live replay：roof object diff 与 clause 一致，北门 threshold 保持
     roof.leaves.find((leaf) => leaf.clauseId === 'req-gable-tile-roof#roof-form'),
     'roof form',
   );
-  assert.equal(form.status, 'unverified');
+  // 偶数跨度的实物有两列居中窄脊，屋型可以确认，整个屋面需求仍待核验。
+  const profile = (roofItem.actual as { roof: { ridgeWidth: number; pitchDegrees: number } }).roof;
+  assert.equal(profile.ridgeWidth, 2);
+  assert.equal(profile.pitchDegrees, 26.6);
+  assert.equal(form.status, 'met');
   assert.equal(form.evidence[0]?.ref, 'conformance-diff.json#expected:roof');
-  assert.match(form.reason ?? '', /form classifier reports stepped/);
+  assert.equal(form.reason, null);
   assert.equal(
     roof.leaves.some((leaf) => leaf.status === 'not-met'),
     false,
@@ -211,7 +215,7 @@ test('交付注记：由证据生成，blockingCount=1 / 5 个 not-met，不转�
   assert.doesNotMatch(eventNote.note ?? '', /5\/5 PASS|blocking 0/);
 });
 
-test('run review：从 run 目录（events + evidence）重建与 fixture 相同的评审', async () => {
+test('run review：旧版屋型证据失效，临时目录重算后重建与 fixture 相同的评审', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pg-wave7-run-'));
   const runDir = join(root, '20261022-033507-build-task-48aba6');
   await mkdir(join(runDir, 'delivery'), { recursive: true });
@@ -225,14 +229,30 @@ test('run review：从 run 目录（events + evidence）重建与 fixture 相同
   };
   const verifiedMustObjects = mapping.schemes[spec.schemeId] ?? {};
   const verifiedMapping = loadVerifiedMapping(MAPPING);
-  const review = await buildRunReview({
+  const inputs = {
     spec,
     specPath: join(runDir, 'build-spec.json'),
     runDir,
     verifiedMustObjects,
     verifiedMustIds: Object.keys(verifiedMustObjects),
     verifiedMapping,
-  });
+  };
+  // 旧版把双列窄脊判作 stepped。保留冻结工件，并验证变化只涉及屋型叶。
+  const frozen = readJson(join(FIXTURE, 'conformance-evidence.json')) as ReturnType<typeof replay>['evidence'];
+  const stale = await buildRunReview(inputs);
+  assert.equal(stale.verdict.status, 'partial');
+  assert.notEqual(stale.nextAction.kind, 'accept');
+  const { evidence } = replay();
+  const leaves = evidence.clauseGroups.flatMap((group) => group.leaves);
+  const previous = frozen.clauseGroups.flatMap((group) => group.leaves);
+  const statuses = new Map(leaves.map((leaf) => [leaf.clauseId, leaf.status]));
+  assert.equal(statuses.size, previous.length);
+  assert.deepEqual(
+    previous.filter((leaf) => statuses.get(leaf.clauseId) !== leaf.status).map((leaf) => [leaf.clauseId, leaf.status]),
+    [['req-gable-tile-roof#roof-form', 'unverified']],
+  );
+  writeFileSync(join(runDir, 'conformance-evidence.json'), JSON.stringify(evidence));
+  const review = await buildRunReview(inputs);
   const fixture = ReviewReport.parse(readJson(join(FIXTURE, 'review.json')));
   assert.equal(review.buildRunId, fixture.buildRunId);
   assert.equal(review.verdict.status, 'not-satisfied');

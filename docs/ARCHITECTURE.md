@@ -1,394 +1,348 @@
-# 拼图花园架构说明
+# 架构
 
-> 适用版本：`0.3.0-beta.0`  
-> 整理日期：2026-10-19  
-> 2026-10-20 补充：新增 `@pg/interaction`（用户交互层）与 MC 官方资源管线；交互层当前主线见 `docs/INTERACTION-HANDOFF.md`、`docs/DESIGN-INTENT-SPEC.md`，本文的包清单与层级图尚未覆盖这些新增内容。
-> 知识图谱：4583 节点 / 12306 边 / 214 社区（Graphify 0.9.92，基于提交 `01c1994`）  
-> 本文是开发导航，不替代代码与测试；若与代码冲突，以代码和测试为准。
+本文说明当前代码的真实分层、包职责、主数据流与不变量。规格细节以各包源码和测试为准。
 
-## 1. 项目定位
+## 产品边界与重构授权
 
-拼图花园把一句自然语言需求（题面）变成可执行的体素建筑：
+2026-12-15，项目所有者明确了研发分工。平台的核心是自研 Agent 循环。API 接入的 DeepSeek 在循环中理解建筑需求、制定方案、编写建造代码、使用工具、检查结果、修正问题并提交。宿主负责提供可靠的工具、约束、反馈和记录。Codex 及其子代理只负责系统研发和验证，禁止代替模型创作具体建筑或修补交付稿。
 
-1. Agent 读取题面，写出建筑代码；
-2. 代码在隔离沙箱里执行，产出体素存档或参数化模型；
-3. 分析、渲染和检查结果回喂给 Agent；
-4. Agent 根据反馈迭代，最后提交交付。
+玩家提出新的建筑类型时，先把需求转成可重复的任务与验收条件。若运行失败，应复查原始事件和存档，修复可推广的机制，再用同一任务重新运行。模型自主创作、带用户输入或编译骨架的辅助创作、离线夹具和人工对照必须分别统计。此前松影书屋与稻田茶亭中手工精修的版本仅作对照，不属于 Agent 生成能力的证据。
 
-项目有两条并行的建模链路：
+项目所有者授权在现有设计限制质量时大胆删除和重构。重构前说明具体限制，重构后用回归测试、原始运行记录和跨题表现验证。保留已有用户数据、未经修改的模型交付物及可追溯证据。架构变更不改变真实 API 调用的费用授权和凭据边界。
 
-| 链路       | 输入                   | 中间产物                       | 主要包                              |
-| ---------- | ---------------------- | ------------------------------ | ----------------------------------- |
-| 体素建筑   | 建筑代码调用 World API | `PGAR` 存档 + `Grid`           | `geometry` / `core` / `analysis`    |
-| 参数化草模 | 建模代码调用 Model API | `ModelDocument`（部件 + 网格） | `modeling` / `sandbox` / `geometry` |
+## 1. 设计原则
 
-运行时要求：Node.js `>=24.19.0 <25`，ESM，npm workspaces。
+1. **纯函数优先**：坐标、schema、几何、测量、计费、提示词等核心逻辑不读环境、不碰文件、不用时间或随机数；I/O 集中在入口层。
+2. **依赖单向**：包只能依赖同层或更低层；禁止相对路径跨包；跨包必须走 `@pg/<包>/<入口>`。
+3. **一个事实源**：数字进 `BuildSpec`，事件进 `events.jsonl`，trace 由事件派生；报告不另造一套数字。
+4. **确定性**：随机数只从 `@pg/core/rng` 取；排序显式；hash 与写入顺序无关；归档只接受规范字节。
+5. **可回放**：mock / script / replay / live 共用同一个 runner；提示、工具、版本、seed 都进记录。
+6. **失败可分类**：schema、预检、执行、超时、渲染、预算、模型行为各有独立状态，不用布尔 `ok` 混淆。
+7. **边界严格**：所有外部输入先过 zod；坐标、上限、路径、密钥、事件行大小都有硬检查。
 
-## 2. 目录结构
+## 2. 分层与包
 
-```text
-.
-├── packages/                  # 13 个工作区包
-│   ├── agent/                 # Agent 主循环、护栏、提示词、工具
-│   ├── analysis/              # 可达、悬空、对称、接缝、屋顶轮廓
-│   ├── blocks/                # 方块注册表、调色板、材质族
-│   ├── config/                # 唯一读取环境变量的地方
-│   ├── core/                  # 纯函数核心：坐标、方块状态、网格、归档、哈希、RNG
-│   ├── design/                # Blueprint schema、检查、差分、示例方案
-│   ├── geometry/              # World API：世界、墙、屋顶、壳体、碰撞、Writer
-│   ├── llm/                   # LLM 客户端、SSE、请求 schema、计费、mock
-│   ├── modeling/              # Model API：参数化部件、网格、变换、体素化
-│   ├── render/                # Chrome + three 渲染、相机、场景缓冲
-│   ├── sandbox/               # bwrap 隔离、类型预检、体素/建模子进程
-│   ├── store/                 # run 目录、事件、Blob、请求编码、trace 派生
-│   └── web/                   # 只读查看器服务、页面、模型截图
-├── tools/                     # CLI、批跑、基准、资产/依赖检查
-├── benchmark/                 # M1 / 建模题面
-├── assets/                    # 方块数据、调色板、基准资产
-├── generated/                 # 生成的 World API 文档
-├── .opencode/                 # OpenCode Graphify 技能与插件
-└── graphify-out/              # 知识图谱、报告、可视化
-```
+层级由 `eslint.config.js` 的 `PACKAGES` 登记表强制：依赖只能指向同层或更低层；登记的纯函数包 / 文件禁止 Node 内置模块、I/O 与全局可变状态。
 
-## 3. 分层与依赖
+| 层  | 包                | 性质   | 职责                                                                                                    |
+| --- | ----------------- | ------ | ------------------------------------------------------------------------------------------------------- |
+| 0   | `@pg/core`        | 纯函数 | 整数坐标与范围、方块表 / 方块状态、稀疏体素网格、规范归档 PGAR、网格 hash、确定性随机数。               |
+| 0   | `@pg/config`      | I/O    | 全仓唯一读取 `PG_*` 环境变量的包；非法值一次列全，不回显密钥。                                          |
+| 1   | `@pg/blocks`      | 混合   | 方块注册表、中文名 / 形态 / 颜色 / 发光、能力目录与组合用法；`load` 读 `assets/`，其余为纯入口。        |
+| 1   | `@pg/analysis`    | 纯函数 | 悬空、夹层、可达、可达目标、对称、屋面剖面、对象图与 diff、方块接口诊断、质量事实。只报事实，不判合格。 |
+| 1   | `@pg/geometry`    | 纯函数 | `createWorld` 构件 API、分层写入、镜像、冲突索引、占地 / 轮廓、草模导入、曲面壳。                       |
+| 1   | `@pg/modeling`    | 纯函数 | 参数化建模 `box / revolve / extrude / surface`、贝塞尔、网格 schema、体素化内核。                       |
+| 2   | `@pg/llm`         | 混合   | 请求 / 响应 schema、SSE 拼装、价格与预留（纯）；流式客户端、超时、重试、mock（I/O）。                   |
+| 2   | `@pg/store`       | 混合   | 事件 schema、规范 JSON、请求编码、trace 派生（纯）；run 目录、blob、交付原子写入（I/O）。               |
+| 2   | `@pg/sandbox`     | I/O    | TypeScript 预检、bwrap 隔离执行、资源上限、分帧协议、结果分类。                                         |
+| 2   | `@pg/render`      | 混合   | 网格化、面数据、相机与视角（纯）；Chrome 生命周期、页面协议、资源包（I/O）。                            |
+| 3   | `@pg/design`      | 纯函数 | 概念蓝图 `Blueprint`、净空检查、版本 diff、路线站立面检查、示例。                                       |
+| 3   | `@pg/agent`       | 混合   | 单一 runner、目标适配、工具、护栏、提示词、共享质量卡、事实文本、计费编排。                             |
+| 4   | `@pg/interaction` | 混合   | 需求图、设计意图、方案、方案门、设计自检、报告、构建简报、会话状态机、预览、评审。                      |
+| 5   | `@pg/web`         | I/O    | 模型无头渲染（三视图 / contact sheet）、渲染期间临时回环服务与无头渲染页模块。                          |
 
-```mermaid
-flowchart TB
-  subgraph Entry[入口层]
-    CLI[agent CLI / tools]
-    WEB[web 查看器]
-  end
+`tools/` 位于所有包之上：CLI 装配、生成器、一致性检查、题库运行器与测试工具。入口层可以依赖任意包，但包不能反向依赖 `tools/`。
 
-  subgraph Runtime[编排与执行]
-    AGENT[agent]
-    SANDBOX[sandbox]
-  end
-
-  subgraph Domain[领域层]
-    GEOMETRY[geometry]
-    MODELING[modeling]
-    DESIGN[design]
-    ANALYSIS[analysis]
-  end
-
-  subgraph Foundation[基础层]
-    CORE[core]
-    BLOCKS[blocks]
-    LLM[llm]
-    STORE[store]
-    CONFIG[config]
-    RENDER[render]
-  end
-
-  CLI --> AGENT
-  CLI --> WEB
-  CLI --> SANDBOX
-
-  AGENT --> ANALYSIS
-  AGENT --> BLOCKS
-  AGENT --> CONFIG
-  AGENT --> CORE
-  AGENT --> GEOMETRY
-  AGENT --> LLM
-  AGENT --> MODELING
-  AGENT --> RENDER
-  AGENT --> SANDBOX
-  AGENT --> STORE
-
-  SANDBOX --> BLOCKS
-  SANDBOX --> CORE
-  SANDBOX --> GEOMETRY
-  SANDBOX --> MODELING
-
-  GEOMETRY --> BLOCKS
-  GEOMETRY --> CORE
-  GEOMETRY --> MODELING
-
-  ANALYSIS --> BLOCKS
-  ANALYSIS --> CORE
-
-  RENDER --> BLOCKS
-  RENDER --> CORE
-
-  BLOCKS --> CORE
-  LLM --> CORE
-  STORE --> LLM
-
-  WEB --> DESIGN
-  WEB --> MODELING
-```
-
-依赖方向的基本规则：
-
-- `core`、`modeling`、`design`、`config` 是低层包，不反向依赖业务编排。
-- `geometry` 依赖 `core` + `blocks` + `modeling`，不依赖 `agent` / `sandbox` / `web`。
-- `sandbox` 只负责隔离执行，不发起 LLM 请求。
-- `agent` 是唯一同时接触 LLM、存储、沙箱、几何、分析和渲染的编排层。
-- `web` 只依赖 `design` + `modeling`，保持查看器轻量。
-- `tools` 是组装层，可以把 `agent`、`web`、`sandbox` 等接在一起。
-
-图谱检测结果：**没有导入环**。
-
-## 4. 包职责
-
-| 包             | 职责                                                                                                     | 关键入口                                         |
-| -------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `@pg/core`     | 坐标、方块状态规范化、稀疏体素网格、`PGAR` 归档、哈希、确定性 RNG；零 I/O                                | `grid.ts` / `block-state.ts` / `archive.ts`      |
-| `@pg/blocks`   | 从 `assets/` 加载方块表，提供注册表、颜色和材质族                                                        | `load.ts` / `registry.ts` / `color.ts`           |
-| `@pg/modeling` | `createModel()` 记录参数化部件；box / revolve / extrude / surface / bezier；网格与变换                   | `model.ts` / `schema.ts`                         |
-| `@pg/geometry` | `createWorld()` 提供 World API：台基、墙、门窗、楼板、楼梯、屋顶、柱廊、栏杆、院墙、铺装、壳体、草模导入 | `world.ts` / `writer.ts` / `schema.ts`           |
-| `@pg/analysis` | 对 `Grid` 做可达、悬空、对称、接缝、屋顶轮廓等测量                                                       | `reach.ts` / `floating.ts` / `symmetry.ts`       |
-| `@pg/design`   | `Blueprint` schema、净空检查、版本差分、示例方案                                                         | `schema.ts` / `checks.ts` / `diff.ts`            |
-| `@pg/render`   | 解析 `PGAR`、网格化、相机取景、驱动 Chrome 渲染                                                          | `render.ts` / `browser.ts`                       |
-| `@pg/web`      | 只读本地查看器、页面模块、模型三视图截图                                                                 | `server.ts` / `page/main.ts` / `model-render.ts` |
-| `@pg/sandbox`  | 类型预检、bwrap 子进程、体素/建模执行、协议与逃逸防护                                                    | `precheck.ts` / `run.ts` / `modeling.ts`         |
-| `@pg/agent`    | 单次 run 的主循环、10 个工具、护栏、提示词、体素/建模 target                                             | `runner.ts` / `turn-tools.ts` / `guards/`        |
-| `@pg/llm`      | 流式 Chat Completions 客户端、SSE 拼装、重试、计费、mock                                                 | `client.ts` / `sse.ts` / `cost.ts`               |
-| `@pg/store`    | `.work/runs/<runId>/`、`events.jsonl`、Blob、请求编码、trace 派生                                        | `run-dir.ts` / `events.ts`                       |
-| `@pg/config`   | 读取并校验 `PG_*` 环境变量，非法值直接报错                                                               | `config.ts`                                      |
-
-## 5. 关键运行流程
-
-### 5.1 体素 Agent 的一次 run
-
-入口有两类：
-
-- `packages/agent/src/cli.ts`：包内组装，不能依赖 `@pg/web`，因此没有草模截图宿主；
-- `tools/agent-massing.ts`：tools 层组装，接入真实 `@pg/web/model-render` 与 massing host。
-
-主流程：
+### 关键依赖关系
 
 ```text
-解析参数 / 读题
-  → 创建 run 目录（.work/runs/<runId>/）
-  → run.start + prompt.system
-  → 每一轮：
-      请求前护栏（wall / cost / turns / cost-window / wall-window / context / image）
-      → client.complete 流式请求
-      → 记录 llm.request / llm.attempt / llm.response
-      → 工具分发（write_code / edit_code / read_code / check_code /
-                  view_building / submit / write_design / read_design /
-                  massing / read_massing）
-      → 沙箱执行、渲染、分析
-      → 轮末护栏（degenerate / stuck / no-tool）
-      → 事实行 + 本轮图片
-  → 交付或停止
-  → run.end + trace.json
+core ──────────────┬── geometry ── modeling
+  │                │       │          │
+  ├── blocks ──────┤       └── sandbox ──┘
+  │                │              │
+  ├── analysis ────┘              │
+  │                               │
+  ├── store ── llm ───────────────┤
+  │                               │
+  └── render ─────────────────────┘
+                                  │
+                                agent ── interaction ── web
+                                  │
+                                tools / CLI
 ```
 
-关键模块：
+更准确地说：`interaction` 依赖 `agent`（共用 gates schema 与构建入口）、`llm`、`blocks`、`core`；`agent` 不依赖 `design` / `interaction`；`design` 是独立的纯几何概念层，保留为早期概念草模与示例 / 测试（原 Web 查看器已移除）。
 
-| 模块               | 作用                                                                       |
-| ------------------ | -------------------------------------------------------------------------- |
-| `runner.ts`        | 唯一主循环；只做编排，依赖全部注入                                         |
-| `runner-guards.ts` | 护栏顺序与事件数值                                                         |
-| `guards/*.ts`      | 墙钟、金额、轮数、上下文、图片、退化、卡死、无工具调用                     |
-| `turn-tools.ts`    | 工具分发、版本保存、提交窗口、同轮视图去重                                 |
-| `tool-stage.ts`    | 工具阶段的墙钟与外部取消，防止后台工具在 `run.end` 后写事件                |
-| `budget.ts`        | 父预算与草模子运行的预留/结算                                              |
-| `store`            | 事件、Blob、交付文件；事件行上限 256 KiB，禁止 `data:image` 和疑似 API key |
-| `sandbox`          | 预检 + bwrap 执行；体素与建模两条子进程协议                                |
+## 3. 三条主数据流
 
-停止原因统一由 `@pg/store/events` 的 `StopReason` 定义，包括：`cost-budget`、`max-turns`、`wall`、`context-limit`、`image-budget`、`degenerate-loop`、`stuck`、`no-tool`、`llm-error`、`sandbox-unsupported`、`internal-error`、`cancelled`。
-
-### 5.2 参数化草模链路
+### 3.1 设计 → 施工
 
 ```text
-建模代码（隔离进程）
-  → createModel().box / revolve / extrude / surface / bezier
-  → finish() 返回 ModelDocument
-  → sandbox/modeling 校验 documentHash
-  → geometry/massing-import 或 voxelize-cells 转成体素/World
-  → web/model-render 截取整体/俯视/侧视三视图
-  → 作为图片与事实回喂 Agent
+用户原话
+  │
+  ▼
+RequirementGraph（需求图：原话 / 推断 / 默认 / 确认分开）
+  │
+  ▼
+DesignIntent（只写意图：矩形、房间、洞口、家具；宿主展开）
+  │
+  ▼
+DesignScheme（唯一方案源：场地 / 楼层 / 空间 / 元素 / 洞口 / 交通 / 结构 / 屋面 / 立面 / 材质 / 细部 / 室内）
+  │
+  ├── 设计报告 design.md（给人确认）
+  ├── SVG 预览（site / plan / axon / section / materials）
+  ├── 语义方案门 + Must 台账（可机械核对的必须项）
+  │
+  ▼ 用户确认
+BuildBrief
+  ├── design.md          方案全文
+  ├── build-task.md      四节施工题面
+  ├── build-spec.json    机器约束（数字唯一来源）
+  ├── gates.json         骨架门槛
+  ├── prompt-meta.json   提示与能力版本
+  └── design-intent.json 原始意图（intent 模式）
+  │
+  ▼
+BuildSheet（期望对象 / 基准面 / must 链接 / forbiddenRules / 冲突）
+  └── tools/build-seed.ts → 可选 initialDraft 施工骨架
+  │
+  ▼
+@pg/agent runner（designAuthority=fixed）
+  │  写代码 → check_code → 测量 / 质量事实 / 看图 → submit
+  ▼
+delivery/building.pgar + 渲染图 + events.jsonl + trace.json
+  │
+  ▼
+构建自证（BuildSheet / conformance-diff / conformance-evidence）
+  │
+  ▼
+ReviewReport（must 逐条证据 + 客观测量 + 看图；accept / targeted-revision / redesign）
 ```
 
-`ModelDocument` 的约束：
+要点：
 
-- 部件角色：`volume` / `roof` / `floor` / `connection`；
-- 最多 128 个部件、200k 顶点、400k 三角面；
-- 颜色统一小写 `#rrggbb`；
-- `finish()` 后返回独立快照，不能继续添加部件。
+- 设计层确认前可以反复修订；确认后构建层不得静默改方案，只能按 `design.md` / BuildSheet 施工。
+- `BuildSpec` 与 `build-task.md` 的数字由同一份 `DesignScheme` 派生；题面里每个数字都必须能在 spec 中找到。
+- 构建自证是 report-only：不改变构建 outcome / exit code，但评审会读取它。
 
-### 5.3 查看器链路
+### 3.2 体素 agent 单次 run
 
 ```text
-web/cli.ts
-  → startMassingServer({ port, model? })
-  → 仅监听 127.0.0.1
-  → 白名单静态资源 + /api/blueprints + /api/report
-  → page/main.ts 绑定 DOM、相机、楼层/剖切/高亮控件
-  → design/checks + design/diff 生成报告
+题面（markdown）
+  │ extractTaskBody（去掉引用块与来源节）
+  ▼
+system 提示 + 模型可见 world.d.ts + 工具表
+  │
+  ▼
+┌──────────── runner 循环 ────────────┐
+│ 请求前护栏 → LLM 流式请求            │
+│ → 工具调用 → 工具结果 / 图片          │
+│ → 轮末护栏 → 事实行                  │
+│ → 交付或停止                         │
+└──────────────────────────────────────┘
+  │ 工具内部
+  ├── check_code：预检 → bwrap 执行 → PGAR → 测量 → 事实文本
+  ├── edit_code：成功后自动 check_code（同稿缓存复用）
+  ├── view_building：PGAR → Chrome → PNG（预算按当前保留图片计算）
+  ├── massing：子 run 生成 ModelDocument → contact 图 → massing#N
+  └── submit：固定代码版本 / hash → delivery
+  │
+  ▼
+run 目录：events.jsonl + blobs/ + delivery/ + trace.json
 ```
 
-安全边界：
+### 3.3 参数化建模
 
-- 只读，不接受写请求或请求体；
-- 不做 CORS；
-- 不按请求拼接任意文件路径；
-- 页面只消费 schema 校验后的 Blueprint / ModelDocument；
-- 渲染进程只关闭自己启动的 Chrome，不按进程名全局清理。
-
-## 6. 数据与不变量
-
-| 对象            | 关键不变量                                                  |
-| --------------- | ----------------------------------------------------------- |
-| 坐标            | x 向东、y 向上、z 向南；坐标为整数                          |
-| `BlockState`    | 规范化字符串；三种空气统一为 `air`；属性按键排序            |
-| `Grid`          | 16³ 稀疏区块；后写覆盖；每格记录部件、调用和来源            |
-| `PGAR` 归档     | magic `PGAR`、版本 1；只接受规范字节形式                    |
-| `ModelDocument` | 严格 schema、部件 id 唯一、顶点/三角面上限、快照不可变      |
-| `Blueprint`     | 严格只读结构、id 唯一、跨集合引用完整                       |
-| `events.jsonl`  | `seq` 从 0 连续；单行 ≤ 256 KiB；大对象走 Blob 引用         |
-| 金额            | 以元 × 1e8 的整数记账；子运行先预留、后按实际结算           |
-| 沙箱            | 代码 ≤ 256 KiB；默认墙钟 30 s；bwrap 不可用时明确返回不支持 |
-| 配置            | 只认 `PG_` 前缀；非法值一次列全；报错不回显密钥             |
-
-## 7. 测试与质量门禁
-
-```bash
-npm run typecheck        # 三套 tsconfig
-npm run lint             # ESLint，零警告
-npm run test             # 单元测试（禁止真实网络）
-npm run test:coverage    # 覆盖率门槛：行 90 / 分支 85 / 函数 90
-npm run test:integration # 集成测试（沙箱 / 渲染 / 浏览器）
-npm run check            # 离线总门禁
-npm run bench            # 性能基准，写入 .work/bench/
+```text
+建模代码（export default function build(model: Model)）
+  │ 类型预检（MODEL_DECLARATION + world shim）
+  ▼
+bwrap 子进程执行（同步、无 import、受资源上限）
+  │
+  ▼
+ModelDocument { version: 2, parts[] }
+  │
+  ├── view_model：Chrome 渲染三视图 / contact
+  ├── submit_model：source.ts + model.json + manifest.json
+  └── massingImport / surfaceShell：体素化 → 放入建筑
 ```
 
-测试约定：
+建模子运行由体素 agent 的 `massing` 工具发起时，会复用同一个 runner、同一套护栏与计费；子运行失败不会杀掉父 run。
 
-- 单元测试通过 `tools/test-no-network.ts` 把 `globalThis.fetch` 替换为抛错函数；
-- HTTP 请求通过依赖注入 mock，不读全局 `fetch`；
-- 浏览器/沙箱相关用集成测试，不进入默认单测；
-- 性能断言只放 `bench.ts`，不写进单测；
-- `check-tests.ts` 检查源码与测试配对，浏览器入口等例外需登记。
+## 4. 核心不变量
 
-当前图谱统计：212 个测试文件 / 175 个源码文件（约 1.21），`agent`、`sandbox`、`geometry` 的测试最多。
+### 坐标与几何
 
-## 8. Graphify 工作流
+- `x` 向东、`y` 向上、`z` 向南；设计 / 交互 / 几何层的 `bounds` 是半开区间 `[min, max)`。
+- 设计 / 建模坐标必须是整数；建模层的浮点坐标只存在于网格与体素化内部，范围 `|v| ≤ 100000`。
+- 体素坐标范围：`x/z ∈ [−2²⁵, 2²⁵)`，`y ∈ [−2048, 2048)`；导出 Minecraft 时另裁。
+- 一个格只有一个方块状态；网格按“后写覆盖”记录来源（部件 / 调用），几何层在写入前决定优先级：**开洞 > 结构 > 装饰**。
+- `air` 只能写入 `opening` 层；跨层覆盖会进入冲突报告，装饰被盖会带 `lostDecor` 与样例。
 
-本仓库已把知识图谱接入 OpenCode 与 git hook。
+### 确定性
 
-### 查询
+- 禁止 `Math.random()`；需要随机时用 `mulberry32(seed)`。
+- 字符串排序用码点比较，不用 `localeCompare`（受 locale 影响）。
+- 网格 hash 与写入顺序无关；PGAR 只写规范形式，读取时只接受规范形式。
+- 渲染、体素化、测量都不得依赖当前时间或全局状态。
 
-```bash
-graphify query "agent 的预算和上下文护栏如何工作" --seed runRun --context call --budget 1500
-graphify explain "createWorld"
-graphify path "createWorld" "writeArchive" --undirected
-graphify affected "createModel" --depth 2
-graphify god-nodes --top 15
-```
+### 归档与记录
 
-优先用图谱定位，再读具体源码行：
+- PGAR 魔数 `PGAR`，格式版本 1；调色板 / 部件表 / 调用表 / 区块 / 挖空记录全部按固定顺序，未用项剔除。
+- 事件按 `seq` 连续追加；单行 ≤ 256 KiB；禁止 `data:image` 与疑似 API key；大对象只存 blob 引用。
+- `trace.json` 只由事件派生，不存第二份统计。
+- 交付物固定为 `delivery/building.pgar`；建模交付为 `source.ts / model.json / manifest.json`。
 
-- 架构问题：`graphify query`
-- 单点概念：`graphify explain`
-- 两个模块的关系：`graphify path`
-- 改动的反向影响：`graphify affected`
-- 全局枢纽：`graphify god-nodes`
+### 预算与版本
 
-### 更新
+- 金额一律按“元 × 1e8”的整数记账；每次请求前预留，满足 `spent + reserved + subrunReserved ≤ limit`。
+- 模型、价格表、LLM 客户端、事件 schema、工具、提示词、事实格式、沙箱、浏览器、Node、Git 等版本都进 `run.start`。
+- 回放要求提示变体、工具 hash、seed 与版本一致；不一致要显式报差异。
 
-```bash
-# 只改代码：纯 AST 增量更新，不花 API 费用
-graphify update .
+### 会话与评审
 
-# 改了文档/基准题：重新做语义抽取（有缓存，只处理变更文件）
-graphify extract . --backend deepseek --model deepseek-flash
-graphify cluster-only . --backend=deepseek --model=deepseek-flash
-```
+- 同一 `design id` 的 `revision` 逐次 +1，旧版本保留。
+- 确认后不能静默改方案；必须显式进入 `revise` 并产生新 revision。
+- `compile` / `startBuild` 只接受当前 revision 且等于 `confirmedRevision`。
+- 构建结果必须绑定启动时的 `runId`；评审必须同时匹配 design revision 与 runId。
+- 旧评审、伪造 waiver、无 provenance 的 satisfied / accept 一律不能作为接受依据。
 
-`graphify hook install` 已注册 post-commit / post-checkout / post-merge / post-rewrite 钩子：提交后会自动对代码做 AST 更新，并注册 `graphify-out/graph.json` 的 union merge driver。
+## 5. 包职责明细
 
-> 新克隆仓库后，需要先安装 Graphify，并在仓库根目录运行一次 `graphify hook install`，把合并驱动写入本机 `.git/config`；`.githooks/*` 已随仓库入库。
+### `@pg/core`
 
-### 产物
+- `coord.ts`：坐标校验、区块坐标、52 位安全整数区块键、`CoreError`。
+- `block-state.ts`：方块表注入、状态字符串解析 / 规范化 / 格式化 / 拼写建议。
+- `grid.ts`：稀疏区块网格、调色板、部件表、调用表、挖空记录、包围盒。
+- `archive.ts`：PGAR 读写与严格校验。
+- `hash.ts`：128 位网格 hash（写入顺序无关）。
+- `rng.ts`：`mulberry32` 与整数区间。
 
-| 文件                                       | 用途                                     |
-| ------------------------------------------ | ---------------------------------------- |
-| `graphify-out/graph.json`                  | 完整图谱，供 query / path / explain 使用 |
-| `graphify-out/GRAPH_REPORT.md`             | 架构报告、核心枢纽、知识缺口             |
-| `graphify-out/graph.html`                  | 可交互图谱                               |
-| `graphify-out/puzzle-garden-callflow.html` | 中文架构/调用流视图                      |
-| `graphify-out/sections.json`               | 调用流视图的包分组                       |
-| `graphify-out/manifest.json`               | 增量更新清单                             |
+### `@pg/blocks`
 
-## 9. 影响面速查
+- `registry.ts`：校验 `block-states.json` 与 `v02/registry/blocks.json` 一致，生成方块表与 BlockInfo。
+- `load.ts`：从 `assets/` 读数据（只读；Node 入口）。
+- `color.ts` / `capability-catalog.ts` / `block-usages.ts`：颜色候选、状态能力、组合用法。
 
-图谱中连接度最高的文件：
+### `@pg/modeling`
 
-| 文件                               | 说明                                        |
-| ---------------------------------- | ------------------------------------------- |
-| `packages/geometry/src/schema.ts`  | World API 全部构件的 zod schema 与 `rect()` |
-| `packages/modeling/src/schema.ts`  | `ModelDocument`、部件、变换、上限           |
-| `packages/core/src/grid.ts`        | 网格、区块、部件/调用表                     |
-| `packages/core/src/block-state.ts` | 方块状态解析与规范化                        |
-| `packages/web/src/page/main.ts`    | 查看器 DOM 与交互编排                       |
-| `packages/web/src/page/scene.ts`   | 场景构建与选择                              |
-| `packages/store/src/events.ts`     | 事件 schema、`RunLimits`、`StopReason`      |
-| `packages/sandbox/src/run.ts`      | 体素沙箱执行与结果分类                      |
-| `packages/geometry/src/writer.ts`  | 分层写入、冲突索引、覆盖报告                |
-| `packages/core/src/archive.ts`     | `PGAR` 读写                                 |
-| `packages/agent/src/runner.ts`     | Agent 主循环                                |
+- `schema.ts`：`ModelDocument` v1 / v2、Part、变换、轮廓、旋转母线、网格上限。
+- `model.ts`：`createModel()`，记录 `box / revolve / extrude / surface` 与 `bezier`。
+- `parametric.ts`：参数曲线 / 曲面采样；`mesh.ts`、`box.ts`、`revolve.ts`、`extrude.ts`、`surface.ts`。
+- `voxelize.ts`：逐三角求交、壳 / 实体模式、孤立格清理、`leaky` 标记。
 
-核心枢纽：
+### `@pg/geometry`
 
-| 枢纽             | 位置                               | 连接数 |
-| ---------------- | ---------------------------------- | ------ |
-| `createWorld()`  | `packages/geometry/src/world.ts`   | 85     |
-| `createModel()`  | `packages/modeling/src/model.ts`   | 83     |
-| `rect()`         | `packages/geometry/src/schema.ts`  | 75     |
-| `loadRegistry()` | `packages/blocks/src/load.ts`      | 64     |
-| `parseState()`   | `packages/core/src/block-state.ts` | 61     |
-| `start()`        | `packages/web/src/page/main.ts`    | 55     |
-| `ModelDocument`  | `packages/modeling/src/schema.ts`  | 51     |
-| `Grid`           | `packages/core/src/grid.ts`        | 49     |
-| `writeArchive()` | `packages/core/src/archive.ts`     | 48     |
-| `hashGrid()`     | `packages/core/src/hash.ts`        | 46     |
-| `runRun()`       | `packages/agent/src/runner.ts`     | 44     |
+- `world.ts`：`createWorld(table, options)` 返回 `WorldHost`；构件组合、锚点、句柄。
+- 构件：`plinth / walls / opening / floorPlate / stair / steps / roof / colonnade / rail / enclosure / paving / set / box / massingImport / surfaceShell`。
+- `writer.ts`：写入分层、冲突索引、调用 / 部件登记、覆盖报告。
+- `roof.ts` / `walls.ts` / `circulation.ts` / `site.ts` / `shell.ts` / `massing-import.ts` / `voxel-place.ts`。
 
-改动建议：
+### `@pg/analysis`
 
-1. 改 `geometry/schema.ts`、`modeling/schema.ts` 前先跑 `graphify affected`，确认影响面。
-2. 改 `core/grid.ts` 或 `core/block-state.ts` 后，至少跑 `npm run test` + `npm run test:integration`。
-3. `agent` 是最大包（约 17.9k LOC、100 个文件），新功能优先放到独立模块，避免继续扩大 `runner.ts`。
-4. 图谱社区命名是拓扑启发式；报告里的“拆分建议”只作线索，不作为重构结论。
-5. 81 个孤立节点主要是外部依赖（`zod`、`@pg/llm`、`eslint` 等）；47 个无符号文件基本是测试或数据文件，不代表代码缺失。
+- `floating.ts`：沿面邻接连不到地面的实体格；按 26 邻接分组，标记只靠棱角相连的组。
+- `seams.ts`：同一列上下两块有水平延展的实体之间 1–2 格空气缝。
+- `reach.ts` / `reach-targets.ts`：按 MC 1.20.1 近似行走规则，从场地外可达的站立点、目标与阻挡原因。
+- `symmetry.ts`：沿 x / z 水平镜面，实体与玻璃的匹配比例。
+- `roof-profile.ts`：屋面逐层轮廓、按列竖向厚度、叠层。
+- `as-built.ts`：从最终网格提取 wall / slab / roof / opening / site / furniture / unknown 对象图。
+- `object-diff.ts`：期望对象 vs as-built 对象图；家具单独比较。
+- `block-interface.ts`：指定相邻两格的半砖接口接触 / 缝隙 / 仅棱接触诊断。
+- `quality-facts.ts`：明度档、同材质平墙 Top3、洞口对齐 / 间距（截断 args 保守识别）、屋面顶面 y 范围、剔除 roof 调用格后的体量事实（最多 5 行，不判合格）。
 
-## 10. 常用命令
+### `@pg/design`
 
-```bash
-# 应用
-npm run massing                 # 启动草模查看器
-npm run model:build -- <code> <out>
-npm run model:agent -- --demo
-npm run agent -- --help
-npm run agent:massing -- --help
+独立的纯函数概念层：`Blueprint` schema、净空检查、版本 diff、示例体量、屋面旋转壳示例、路线站立面检查。保留为早期概念草模与示例 / 测试（原 `@pg/web` 查看器已移除）；与交互层的 `DesignScheme` 不是同一个类型。
 
-# 质量
-npm run check
-npm run test
-npm run test:integration
-npm run bench
+### `@pg/llm`
 
-# 图谱
-graphify query "..."
-graphify explain "..."
-graphify affected "..."
-graphify update .
-```
+- `schema.ts`：Message / ToolDef / ChatRequest / StreamChunk / Usage / ChatResponseSchema / LlmFailure。
+- `client.ts`：发送前 schema 与消息序校验、流式请求、总超时 / 空闲超时、最多 4 次尝试、退避重试、取消。
+- `sse.ts`：SSE 拼装、流式 tool_call 严格校验与 `ChatResponse` 最终 schema 闸门。
+- `cost.ts` / `pricing.ts` / `mock*.ts`：费用与预留、价格表、mock 传输。
 
-## 附录：图谱快照
+### `@pg/store`
 
-- 节点：4583
-- 边：12306
-- 社区：214（报告中展示 202 个，12 个薄社区省略）
-- 置信度：98% EXTRACTED / 2% INFERRED / 0% AMBIGUOUS（272 条 INFERRED 边，平均置信度 0.84）
-- 导入环：0
-- 悬空/重复边：0
-- 自环：24
-- Token 缩减基准：187.5x
-- 构建提交：`01c1994`
+- `events.ts`：事件信封、`RunLimits`、`StopReason`、`RunSummary`、`PrecheckSummary`、`Versions`。
+- `run-dir.ts`：`events.jsonl` 追加 / 读回、blob、交付白名单、单行安全扫描。
+- `atomic-write.ts`：同目录临时文件 + `rename` 原子写；blob 与交付文件共用（`trace.json` 收尾也使用同目录临时文件 + `rename`）。
+- `derive.ts`：由事件派生 trace。
+- `canonical-json.ts` / `request-codec.ts`：规范 JSON 与请求体去重存放。
 
-完整数据见 `graphify-out/GRAPH_REPORT.md` 与 `graphify-out/.graphify_analysis.json`。
+### `@pg/sandbox`
+
+- `precheck.ts`：TypeScript 类型检查 + 语法规则；有内存 / 超时 / 代码大小上限。
+- `run.ts`：检测 bwrap、按资源上限执行体素代码、分帧解析、hash 复算、串行队列。
+- `modeling.ts`：建模代码预检 + 隔离执行 + ModelDocument 校验。
+- `rules.ts` / `protocol.ts` / `frame.ts` / `classify.ts`：白名单、协议、分帧、结果分类。
+
+### `@pg/render`
+
+- `render.ts`：参数校验、读存档、网格化、面数上限、逐视角取景、浏览器调度、版本。
+- `mesh.ts` / `mesh-parts.ts` / `scene-buffer.ts`：面数据与场景缓冲。
+- `camera.ts`：9 个固定视角与像素框 / frameFill。
+- `browser.ts`：Chrome 启动 / 复用 / 请求拦截 / 超时 / 进程组清理。
+- `asset-pack.ts` / `mc-catalog.ts`：本机官方资源包检测；缺失时回退。
+
+### `@pg/agent`
+
+- `runner.ts`：单一主循环；请求、计费、护栏、消息历史、事件、trace；取消透传与幂等收尾。
+- `target.ts` / `voxel-target.ts` / `modeling-target.ts`：体素与建模两种目标。
+- `tool-calls.ts` / `abort.ts` / `runner-finish.ts`：工具调用结构修复与配对、取消信号辅助、`run.end` / trace 收尾。
+- `tools/`：12 个体素工具；`modeling-tools/`：6 个建模工具。
+- `guards/`：墙钟、费用、轮数、费用窗口、墙钟窗口、上下文、图片、退化重复、卡死、无工具。
+- `prompt/`：system 提示、施工手册、craft / craft-small / staged 等变体，以及设计与施工共享质量卡 `quality-card.ts`。
+- `massing/`：草模子运行宿主。
+- `gates.ts` / `facts.ts` / `task-body.ts` / `conformance-summary.ts`：门槛、事实文本（可选质量事实）、题面截取。
+
+### `@pg/interaction`
+
+- `requirements.ts` / `design-intent.ts` / `scheme.ts`：需求图、意图、方案。
+- `design-intent-normalize.ts` / `design-expand*.ts`：意图规范化与宿主展开。
+- `design-self-check.ts`：最多 4 行的设计自检事实摘要（只报事实，不设门槛）。
+- `scheme-gate.ts` / `must-ledger.ts` / `must-links.ts` / `must-clause.ts`：必须项台账（含 forbidden 子集）与语义门。
+- `report.ts` / `preview*.ts`：设计报告与纯 SVG 预览。
+- `brief.ts` / `lint.ts` / `build.ts`：BuildBrief / BuildSpec（含 forbiddenRules）/ gates / promptMeta 编译与 lint。
+- `session.ts` / `store.ts`：会话状态机与持久化。
+- `review*.ts`：评审结构、证据、禁项追踪与确定性生成。
+
+### `@pg/web`
+
+- `model-render.ts`：建模三视图 / contact sheet（供 `model:agent` / `agent:massing` 注入截图通道）。
+- `model-render-server.ts`：渲染期间临时启动的回环只读服务（随机端口；仅渲染页、四个页面模块、three 白名单与 `/api/model`，无 CLI / 无常驻端口）。
+- `model-render-shell.ts` 与 `page/`：函数草模无头渲染页所需的最小 DOM / three 场景、相机与 JSON 窄化；面向用户的草模查看器（原 `cli.ts` / `server.ts` / `shell.ts` / 蓝图查看页）已移除。
+
+## 6. 入口地图
+
+| 入口                          | 用途                                               |
+| ----------------------------- | -------------------------------------------------- |
+| `tools/design-agent.ts`       | 离线 example / mock 或真实设计的命令行会话。       |
+| `tools/design-build.ts`       | 读取设计会话 artifacts，跑一次构建。               |
+| `tools/design-preview.ts`     | 由 session 或 scheme JSON 生成 SVG 预览。          |
+| `packages/agent/src/cli.ts`   | 体素 agent 单 run（无草模 host）。                 |
+| `tools/agent-massing.ts`      | 体素 agent + 草模子运行 host。                     |
+| `tools/model-agent.ts`        | 建模 agent（demo / live）。                        |
+| `tools/model-build.ts`        | 单份建模代码原子交付。                             |
+| `tools/run-build.ts`          | 本地执行一份建造代码，走与 `check_code` 相同路径。 |
+| `tools/render-archive.ts`     | 任意 PGAR 出交付视角图。                           |
+| `tools/design-conformance.ts` | BuildSpec + PGAR → 一致性报告。                    |
+| `tools/conformance-matrix.ts` | 4 类房子 × 3 变体的离线矩阵。                      |
+| `tools/check.ts`              | 统一离线门禁。                                     |
+
+原交互设计台网页工作台与 `tools/interaction-server.ts` 入口已移除；`tools/interaction-server-session.ts` / `build.ts` 等内部模块仍被会话 / 评审测试引用，不对外暴露。`@pg/web/model-render` 是库接口，由建模 / 构建 agent 入口内部调用，无独立命令行。
+
+## 7. 运行模式
+
+| 模式              | 读环境 | 联网 | 执行模型代码 | 渲染       | 用途                                   |
+| ----------------- | ------ | ---- | ------------ | ---------- | -------------------------------------- |
+| `example`         | 否     | 否   | 否           | 否         | 交互层示例。                           |
+| `mock` / `script` | 否     | 否   | 真实沙箱     | 可真实渲染 | 离线演练、回归。                       |
+| `replay`          | 否     | 否   | 按记录回放   | 按记录     | 严格回放已有 run。                     |
+| `live`            | 是     | 是   | 真实沙箱     | 真实渲染   | 真实模型运行；需 `PG_LIVE_CONFIRM=1`。 |
+
+## 8. 错误模型
+
+- **边界解析错误**：zod 的 `safeParse` / `parse`，错误信息带路径与期望值，直接给模型或用户看。
+- **领域错误**：`CoreError`（coordinate / archive / block）、`ConfigError`、`SandboxError`、`MassingError`、`SessionStoreError`、`SessionTransitionError`、`DesignBuildError`、`CliArgError`。
+- **工具结果**：可辨识联合（`CheckStatus`、`RunResult`、`ModelExecution`、`RenderResult`），不用布尔 `ok` 掩盖失败类别。
+- **护栏停止**：`StopReason` 有限集合；trace 再归类为 `delivered / budget / model-behavior / provider / host / cancelled`。
+- **记录层兜底**：事件文本超长会截断并标记 `…（已截断）`；不会让一条超长诊断中断整个 run。
+
+## 9. 延伸阅读
+
+- 工作流与命令：[`WORKFLOWS.md`](WORKFLOWS.md)
+- 数据格式：[`DATA-FORMATS.md`](DATA-FORMATS.md)
+- Agent 运行时：[`AGENT-RUNTIME.md`](AGENT-RUNTIME.md)
+- 设计管线：[`DESIGN-PIPELINE.md`](DESIGN-PIPELINE.md)
+- 几何与渲染：[`GEOMETRY-RENDERING.md`](GEOMETRY-RENDERING.md)
+- 开发与门禁：[`DEVELOPMENT.md`](DEVELOPMENT.md)

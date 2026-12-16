@@ -46,6 +46,16 @@ export function wallsPlan(table: BlockTable, p: z.output<typeof wallsSchema>): r
   }
   const stateAt = (cy: number): typeof material =>
     bands.find((b) => cy - y >= b.from && cy - y <= b.to)?.state ?? material;
+  const width = r.maxX - r.minX + 1;
+  const depth = r.maxZ - r.minZ + 1;
+  if (width - 2 * p.thickness < 1 || depth - 2 * p.thickness < 1) {
+    const maxThickness = Math.max(0, Math.min(Math.floor((width - 1) / 2), Math.floor((depth - 1) / 2)));
+    throw new Error(
+      `walls.thickness=${String(p.thickness)} 过大：占地 x∈[${String(r.minX)}, ${String(r.maxX)}]（宽 ${String(width)}）、` +
+        `z∈[${String(r.minZ)}, ${String(r.maxZ)}]（深 ${String(depth)}），两方向各去掉两侧墙厚后至少留 1 格内部空间；` +
+        `thickness 最大为 ${String(maxThickness)}（或加大 footprint，例如 rect(${String(r.minX)}, ${String(r.minZ)}, ${String(r.maxX)}, ${String(r.maxZ)})）`,
+    );
+  }
   if (p.outline === 'rect')
     return wallWrites(r, y, height, p.thickness, material).map((w) => ({ ...w, state: stateAt(w.y) }));
   bounds(r, y, height);

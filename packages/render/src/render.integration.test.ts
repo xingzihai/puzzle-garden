@@ -199,6 +199,37 @@ guarded('确定性：同一 Renderer 两次、关闭后新建 Renderer 一次，
   assert.deepEqual(pgrep(process.pid), []);
 });
 
+guarded('interior 多图回执只标注对应机位，未定位时使用全景参考并保留显式固定窗口', async () => {
+  const renderer = createRenderer(registry, { assets: null });
+  const request = { views: ['iso-se', 'interior', 'south'], width: 512, height: 384 } as const;
+  const marker = archiveOf((w) => {
+    w.set(4, 24, -3, 'stone');
+  });
+  try {
+    const auto = await renderOrThrow(renderer, marker, request);
+    assert.deepEqual(
+      auto.images.map((image) => image.interiorSource),
+      [undefined, 'unavailable', undefined],
+    );
+    assert.equal(auto.images[1]?.sha256, auto.images[0]?.sha256);
+    assert.equal(auto.images[1]?.camera.fov, undefined);
+    const framingBounds = { min: [0, 1, -4], max: [6, 25, 1] } as const;
+    const fixed = await renderOrThrow(renderer, marker, { ...request, framingBounds });
+    assert.equal(fixed.images[1]?.interiorSource, 'unavailable');
+    assert.deepEqual(fixed.images[1].camera, viewFrame('interior', framingBounds, 512, 384).camera);
+    const tower = await renderOrThrow(renderer, archiveOf(buildF5B), request);
+    assert.deepEqual(
+      tower.images.map((image) => image.interiorSource),
+      [undefined, 'walls', undefined],
+    );
+    assert.equal(tower.images[1]?.camera.fov, 72);
+    assert.notEqual(tower.images[1].sha256, tower.images[0]?.sha256);
+    assert.equal(tower.scene.blockedRequests, 0);
+  } finally {
+    await renderer.close();
+  }
+});
+
 guarded('framingBounds 固定四视角相机/尺度；省略时保持原取景和元数据', async () => {
   const renderer = createRenderer(registry);
   const views = ['top', 'south', 'east', 'iso-se'] as const;
@@ -246,6 +277,72 @@ guarded('framingBounds 固定四视角相机/尺度；省略时保持原取景�
     await renderer.close();
   }
   assert.deepEqual(pgrep(process.pid), []);
+});
+
+guarded('地下局部实际画出方块，换材质会改变俯视与斜视像素，全景仍隐藏地下', async () => {
+  const renderer = createRenderer(registry, { assets: null });
+  const request = { views: ['iso-se', 'top'], width: 384, height: 288 } as const;
+  const focus = { min: [-1, -6, -1], max: [2, 0, 2] } as const;
+  const sample = (material: 'stone' | 'gold_block') =>
+    archiveOf((w) => {
+      w.set(0, -5, 0, material);
+      w.set(0, 2, 0, 'stone');
+    });
+  try {
+    const first = sample('stone');
+    const second = sample('gold_block');
+    const local = await renderOrThrow(renderer, first, { ...request, focus });
+    const other = await renderOrThrow(renderer, second, { ...request, focus });
+    assert.equal(local.scene.cells, 1);
+    for (const [i, image] of local.images.entries()) {
+      assert.deepEqual(image.focus, focus);
+      assert.notEqual(image.sha256, other.images[i]?.sha256);
+    }
+    const full = await renderOrThrow(renderer, second, request);
+    assert.equal(full.scene.belowGround, 1);
+    assert.equal(full.scene.cells, 1);
+  } finally {
+    await renderer.close();
+  }
+});
+
+guarded('focus 在高空按半开盒重新渲染，清除遮挡且不影响后续全景', async () => {
+  const renderer = createRenderer(registry, { assets: null });
+  const request = { views: ['south', 'iso-se', 'iso-sw', 'iso-ne', 'top'], width: 512, height: 384 } as const;
+  const focus = { min: [-7, 151, -3], max: [-3, 155, 1] } as const;
+  const target = (w: World): void => {
+    w.set(-5, 152, 0, 'glass');
+  };
+  const data = archiveOf((w) => {
+    target(w);
+    w.set(-5, 152, 1, 'stone');
+    w.set(-5, 155, 0, 'stone');
+    w.set(24, 2, 15, 'stone');
+  });
+  try {
+    const full = await renderOrThrow(renderer, data, request);
+    const local = await renderOrThrow(renderer, data, { ...request, focus });
+    const reference = await renderOrThrow(renderer, archiveOf(target), {
+      ...request,
+      framingBounds: { min: focus.min, max: [-4, 154, 0] },
+    });
+    const again = await renderOrThrow(renderer, data, request);
+    assert.equal(local.scene.cells, 1);
+    assert.equal(full.scene.cells, 4);
+    for (const [i, image] of local.images.entries()) {
+      const overview = full.images[i];
+      assert.ok(overview);
+      assert.ok(image.pixelsPerCell > overview.pixelsPerCell * 3);
+      assert.deepEqual(image.focus, focus);
+      assert.ok(!Object.hasOwn(image, 'framingBounds'));
+      assert.ok(!Object.hasOwn(overview, 'focus'));
+      assert.equal(image.sha256, reference.images[i]?.sha256);
+      assert.notEqual(image.sha256, overview.sha256);
+      assert.equal(overview.sha256, again.images[i]?.sha256);
+    }
+  } finally {
+    await renderer.close();
+  }
 });
 
 guarded('坏样本：empty / belowGround / cells / faces / invalid-archive / timeout / unsupported / closed', async () => {
@@ -366,4 +463,110 @@ guarded('pipe:true：子进程宿主被 SIGKILL 后 10 s 内无 Chrome 残留', 
     clean = pgrep(childPid).length === 0;
   }
   assert.equal(clean, true, `10 s 内仍有 Chrome 残留：${pgrep(childPid).join(',')}`);
+});
+
+guarded('相邻步补拍按真实方向与下半砖高度定位，不改变全景', async () => {
+  const renderer = createRenderer(registry, { assets: null });
+  try {
+    const bytes = archiveOf((w) => {
+      w.set(0, 1, 0, 'stone_slab');
+      w.set(-1, 1, 0, 'stone');
+    });
+    const req = { views: ['iso-se', 'interior'], width: 512, height: 384 } as const;
+    const before = await renderOrThrow(renderer, bytes, req);
+    const fromPath = await renderOrThrow(renderer, bytes, { ...req, walk: { at: [0, 2, 0], next: [-1, 2, 0] } });
+    assert.equal(fromPath.images[0]?.sha256, before.images[0]?.sha256);
+    const image = fromPath.images[1];
+    assert.equal(image?.interiorSource, 'route');
+    assert.deepEqual(image.camera.position, [0.5, 3.1, 0.5]);
+    assert.deepEqual(image.camera.target, [-1.5, 3.1, 0.5]);
+  } finally {
+    await renderer.close();
+  }
+});
+
+guarded('光照预览在单帧与批量间一致，关灯仅改变方块光，明确保留旧请求的像素', async () => {
+  const grid = createGrid(registry.table);
+  grid.set(0, 1, 0, parseState(registry.table, 'stone'), 0, 0);
+  const passive = writeArchive(grid, API_VERSION);
+  grid.set(0, 2, 0, parseState(registry.table, 'lantern'), 0, 0);
+  const lit = writeArchive(grid, API_VERSION);
+  const renderer = createRenderer(registry, { assets: null });
+  const single = { views: ['iso-se'], width: 384, height: 288 } as const;
+  const multi = {
+    ...single,
+    views: ['iso-se', 'iso-se', 'iso-se', 'iso-se'],
+    conditions: ['night', 'dusk', 'day', 'blackout'],
+  } as const;
+  try {
+    const legacy = await renderOrThrow(renderer, lit, single);
+    const a = await renderOrThrow(renderer, lit, multi);
+    assert.equal(a.scene.blockedRequests, 0);
+    assert.deepEqual(
+      a.images.map((i) => i.lighting),
+      multi.conditions,
+    );
+    assert.equal(new Set(a.images.map((i) => i.sha256)).size, 4);
+    for (const image of a.images) assert.deepEqual(image.camera, legacy.images[0]?.camera);
+    const b = await renderOrThrow(renderer, passive, multi);
+    assert.equal(b.images[0]?.sha256, b.images[3]?.sha256);
+    const noLamps = await renderOrThrow(renderer, lit, { ...multi, suppressEmission: true });
+    assert.equal(noLamps.images[0]?.sha256, a.images[3]?.sha256);
+    assert.equal(noLamps.images[3]?.sha256, a.images[3]?.sha256);
+    for (const index of [0, 1, 2]) {
+      assert.notEqual(noLamps.images[index]?.sha256, a.images[index]?.sha256);
+      assert.deepEqual(noLamps.images[index]?.camera, a.images[index]?.camera);
+      assert.equal(noLamps.images[index]?.suppressEmission, true);
+      assert.equal(a.images[index]?.suppressEmission, undefined);
+    }
+    const noSources = await renderOrThrow(renderer, passive, { ...multi, suppressEmission: true });
+    assert.deepEqual(
+      noSources.images.map((i) => i.sha256),
+      b.images.map((i) => i.sha256),
+    );
+    const c = await renderOrThrow(renderer, lit, { ...single, lighting: 'night' });
+    assert.equal(c.images[0]?.sha256, a.images[0]?.sha256);
+    const d = await renderOrThrow(renderer, lit, single);
+    assert.equal(d.images[0]?.sha256, legacy.images[0]?.sha256);
+    assert.equal(d.images[0]?.lighting, undefined);
+  } finally {
+    await renderer.close();
+  }
+});
+
+guarded('光照预览只拍受光格，画面外的光源仍有影响，封住光源后与关灯画面一致', async () => {
+  const grid = createGrid(registry.table);
+  const stone = parseState(registry.table, 'stone');
+  grid.set(3, 3, 0, stone, 0, 0);
+  grid.set(0, 3, 0, parseState(registry.table, 'glowstone'), 0, 0);
+  const active = writeArchive(grid, API_VERSION);
+  for (const [x, y, z] of [
+    [1, 3, 0],
+    [-1, 3, 0],
+    [0, 4, 0],
+    [0, 2, 0],
+    [0, 3, -1],
+    [0, 3, 1],
+  ] as const)
+    grid.set(x, y, z, stone, 0, 0);
+  const enclosed = writeArchive(grid, API_VERSION);
+  const request = {
+    width: 320,
+    height: 320,
+    views: ['west', 'west'],
+    conditions: ['night', 'blackout'],
+    focus: { min: [3, 3, 0], max: [4, 4, 1] },
+  } as const;
+  const renderer = createRenderer(registry);
+  try {
+    const direct = await renderOrThrow(renderer, active, request);
+    const sealed = await renderOrThrow(renderer, enclosed, request);
+    assert.equal(direct.scene.cells, 1);
+    assert.equal(sealed.scene.cells, 1);
+    assert.deepEqual(direct.images[0]?.camera, sealed.images[0]?.camera);
+    assert.notEqual(direct.images[0]?.sha256, direct.images[1]?.sha256);
+    assert.equal(sealed.images[0]?.sha256, sealed.images[1]?.sha256);
+  } finally {
+    await renderer.close();
+  }
 });

@@ -4,7 +4,7 @@
  * 消费 Build Lead 的 conformance-evidence.json（schemaVersion 2），但不 import tools。
  * 定义共享结构，并提供 JSON 归一、must 映射、waiver 合并与接受门槛等纯函数。
  */
-/* eslint-disable max-lines -- must 级与 clause 级证据解析、豁免归一共享同一份冻结契约，拆分会复制信任边界逻辑。 */
+/* must 级与 clause 级证据解析、豁免归一共享同一份冻结契约，拆分会复制信任边界逻辑。 */
 import { z } from 'zod';
 
 import {
@@ -68,6 +68,16 @@ export const ReviewMustEvidence = z
   .readonly();
 export type ReviewMustEvidence = z.infer<typeof ReviewMustEvidence>;
 
+/** 禁项的显式证据（旧生产者可缺省；review 同时支持从 clauses / hard fail 反查）。 */
+export const ReviewForbiddenEvidence = z
+  .strictObject({
+    ruleId: Identifier,
+    status: z.enum(['unverified', 'violated']),
+    reason: Text.nullable().default(null),
+  })
+  .readonly();
+export type ReviewForbiddenEvidence = z.infer<typeof ReviewForbiddenEvidence>;
+
 export const ReviewEvidenceFile = z
   .strictObject({
     schemaVersion: z.literal(2),
@@ -100,6 +110,8 @@ export const ReviewEvidenceFile = z
       })
       .readonly(),
     musts: z.array(ReviewMustEvidence).max(300).readonly(),
+    /** 禁项证据；旧生产者缺省，review 会从 clauses / hard fail 保守反查。 */
+    forbidden: z.array(ReviewForbiddenEvidence).max(100).readonly().optional(),
     /** must clause 证据；旧生产者缺省，resolver 保持原来的 must 级路径。 */
     clauses: z.array(MustClauseEvidence).max(2000).readonly().optional(),
     clauseGroups: z.array(MustClauseGroupEvidence).max(300).readonly().optional(),

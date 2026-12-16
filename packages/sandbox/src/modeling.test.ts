@@ -381,6 +381,26 @@ describe('modeling 单元：超时 / abort / 串行', () => {
     assert.equal(shared.starts, 3);
     assert.equal(shared.maxActive(), 1);
   });
+
+  test('排队期间 abort：立刻返回 aborted，轮到时不启动子进程', async () => {
+    const report = okReportText();
+    const shared = makeSpawn((child) => {
+      setTimeout(() => {
+        finish(child, 0, report.text);
+      }, 20);
+    });
+    const runner = createModelRunner(makeDeps({ spawn: shared.spawn }));
+    const first = runner.runCode('a');
+    const controller = new AbortController();
+    const second = runner.runCode('b', { signal: controller.signal });
+    controller.abort();
+    const secondResult = await second;
+    assert.equal(secondResult.kind, 'aborted');
+    assert.equal((await first).kind, 'ok');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(shared.starts, 1, '排队时已中止的任务不应启动子进程');
+    assert.equal(shared.maxActive(), 1);
+  });
 });
 
 describe('modeling 单元：close 与公开预检', () => {

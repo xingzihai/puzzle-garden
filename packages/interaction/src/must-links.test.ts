@@ -6,7 +6,7 @@ import { compileBuildSpec } from './brief.ts';
 import { expandDesignIntent } from './design-expand.ts';
 import type { DesignHostContext } from './design-intent.ts';
 import { exampleIntent } from './example-intent.ts';
-import { exampleScheme } from './example.ts';
+import { exampleRequirements, exampleScheme } from './example.ts';
 import { createIntentHost } from './generate-intent.ts';
 import { buildMustLedger, MustLedgerEntry } from './must-ledger.ts';
 import type { MustObjectLink } from './must-links.ts';
@@ -137,6 +137,156 @@ test('复合洞口 must 由洞口几何 + schedule / 位置检查共同验证', 
     assert.equal(link.reason, null, mustId);
     assert.equal(detailOf(mustId)?.linkScope, 'verified', mustId);
   }
+});
+
+test('detail-* must：planner 建立 verified 链接并进入 verified mapping，不重复生成 detail', () => {
+  const example = exampleScheme();
+  const requirements = exampleRequirements();
+  const exampleLedger = buildMustLedger(requirements, example);
+  const detailEntries = exampleLedger.entries.filter((entry) => entry.id.startsWith('detail-'));
+  assert.deepEqual(
+    detailEntries.map((entry) => entry.id),
+    ['detail-d-eave', 'detail-d-threshold'],
+  );
+  const detailPlan = planMustObjectLinks(exampleLedger.entries, example);
+  const detailLinks = detailPlan.coverage.entries.filter((link) => link.mustId.startsWith('detail-'));
+  assert.deepEqual(
+    detailLinks.map((link) => [link.mustId, link.scope, link.objectRefs]),
+    [
+      ['detail-d-eave', 'verified', ['el-roof']],
+      ['detail-d-threshold', 'verified', ['el-floor']],
+    ],
+  );
+  assert.equal(
+    detailPlan.details.some((detail) => detail.requirementIds.some((id) => id.startsWith('detail-'))),
+    false,
+    'detail-* must 不应再次派生重复 detail',
+  );
+  assert.deepEqual(planVerifiedObjectMap(exampleLedger.entries, example), {
+    'detail-d-eave': ['roof'],
+    'detail-d-threshold': ['slab:lv-ground'],
+  });
+  // 调用方只传 requirements ledger 时，planner 仍从 scheme.details 补齐 detail must 映射。
+  assert.deepEqual(planVerifiedObjectMap(buildMustLedger(requirements).entries, example), {
+    'detail-d-eave': ['roof'],
+    'detail-d-threshold': ['slab:lv-ground'],
+  });
+
+  const legacyDetails = example.details.map((detail) => {
+    const copy = { ...detail };
+    delete (copy as { linkScope?: 'verified' | 'declared' }).linkScope;
+    return copy;
+  });
+  const unscopedScheme = DesignScheme.parse({ ...example, details: legacyDetails });
+  const unscopedLedger = buildMustLedger(requirements, unscopedScheme);
+  const unscopedLinks = planMustObjectLinks(unscopedLedger.entries, unscopedScheme).coverage.entries.filter((link) =>
+    link.mustId.startsWith('detail-'),
+  );
+  assert.deepEqual(
+    unscopedLinks.map((link) => [link.mustId, link.scope, link.reason]),
+    [
+      ['detail-d-eave', 'declared', 'detail-declared'],
+      ['detail-d-threshold', 'declared', 'detail-declared'],
+    ],
+  );
+  assert.deepEqual(planVerifiedObjectMap(unscopedLedger.entries, unscopedScheme), {});
+});
+
+test('detail-* verified 只接受真实可验证对象：未知 / 声明引用降级 declared 且不进 mapping', () => {
+  const base = exampleScheme();
+  const requirements = exampleRequirements();
+  const template = base.details[0]!;
+  const withDetail = (id: string, elementIds: readonly string[], linkScope: 'verified' | 'declared'): DesignScheme =>
+    ({
+      ...base,
+      details: [...base.details, { ...template, id, elementIds, priority: 'must', requirementIds: [], linkScope }],
+    }) as unknown as DesignScheme;
+
+  const cases: readonly (readonly [string, readonly string[]])[] = [
+    ['d-ghost-furniture', ['furniture:ghost']],
+    ['d-ghost-element', ['el-missing']],
+    ['d-ghost-opening', ['opening:missing']],
+    ['d-declared-material', ['material:m-wood']],
+    ['d-declared-furniture', ['furniture:fu-table']],
+    ['d-mixed-real-ghost', ['el-roof', 'furniture:ghost']],
+  ];
+  for (const [detailId, elementIds] of cases) {
+    const scheme = withDetail(detailId, elementIds, 'verified');
+    const ledgerEntries = buildMustLedger(requirements, scheme).entries;
+    const link = planMustObjectLinks(ledgerEntries, scheme).coverage.entries.find(
+      (item) => item.mustId === `detail-${detailId}`,
+    );
+    assert.ok(link !== undefined, detailId);
+    assert.equal(link.scope, 'declared', detailId);
+    assert.deepEqual(link.verifiedRefs, [], detailId);
+    assert.equal(link.reason, 'detail-declared', detailId);
+    assert.deepEqual(link.objectRefs, elementIds, detailId);
+    const map = planVerifiedObjectMap(ledgerEntries, scheme);
+    assert.equal(Object.hasOwn(map, `detail-${detailId}`), false, detailId);
+    assert.equal(
+      Object.values(map).some((refs) => refs.includes('furniture:ghost') || refs.includes('el-missing')),
+      false,
+      detailId,
+    );
+  }
+
+  // 真实洞口引用仍可 verified；mapping 使用 opening: 投影 id。
+  const openingScheme = withDetail('d-window', ['op-south-window'], 'verified');
+  const openingEntries = buildMustLedger(requirements, openingScheme).entries;
+  const openingLink = planMustObjectLinks(openingEntries, openingScheme).coverage.entries.find(
+    (item) => item.mustId === 'detail-d-window',
+  );
+  assert.ok(openingLink !== undefined);
+  assert.equal(openingLink.scope, 'verified');
+  assert.deepEqual(openingLink.verifiedRefs, ['op-south-window']);
+  assert.deepEqual(planVerifiedObjectMap(openingEntries, openingScheme)['detail-d-window'], [
+    'opening:op-south-window',
+  ]);
+
+  // 即使 planner 收到带未知名空间引用的 forged verified 链接，mapping 也不收录未知 furniture。
+  const entries = buildMustLedger(requirements, exampleScheme()).entries;
+  const exampleMap = planVerifiedObjectMap(entries, exampleScheme());
+  assert.equal(JSON.stringify(exampleMap).includes('furniture:ghost'), false);
+});
+
+test('detail 字面量 roof：无真实 roof 元素不得 verified，有 roof 元素才可 verified', () => {
+  const base = exampleScheme();
+  const template = base.details[0]!;
+  const withDetail = (scheme: DesignScheme, id: string): DesignScheme =>
+    ({
+      ...scheme,
+      details: [
+        ...scheme.details,
+        { ...template, id, elementIds: ['roof'], priority: 'must', requirementIds: [], linkScope: 'verified' },
+      ],
+    }) as unknown as DesignScheme;
+
+  const noRoof = { ...base, elements: base.elements.filter((element) => element.kind !== 'roof') } as DesignScheme;
+  const noRoofScheme = withDetail(noRoof, 'd-roof-alias-missing');
+  const noRoofEntries = buildMustLedger(requirements, noRoofScheme).entries;
+  const noRoofLink = planMustObjectLinks(noRoofEntries, noRoofScheme).coverage.entries.find(
+    (item) => item.mustId === 'detail-d-roof-alias-missing',
+  );
+  assert.ok(noRoofLink !== undefined);
+  assert.equal(noRoofLink.subject, 'roof');
+  assert.equal(noRoofLink.scope, 'declared');
+  assert.equal(noRoofLink.reason, 'detail-declared');
+  assert.deepEqual(noRoofLink.objectRefs, ['roof']);
+  assert.deepEqual(noRoofLink.verifiedRefs, []);
+  assert.equal(Object.hasOwn(planVerifiedObjectMap(noRoofEntries, noRoofScheme), 'detail-d-roof-alias-missing'), false);
+
+  const withRoofScheme = withDetail(base, 'd-roof-alias-real');
+  const withRoofEntries = buildMustLedger(requirements, withRoofScheme).entries;
+  const withRoofLink = planMustObjectLinks(withRoofEntries, withRoofScheme).coverage.entries.find(
+    (item) => item.mustId === 'detail-d-roof-alias-real',
+  );
+  assert.ok(withRoofLink !== undefined);
+  assert.equal(withRoofLink.subject, 'roof');
+  assert.equal(withRoofLink.scope, 'verified');
+  assert.equal(withRoofLink.reason, null);
+  assert.deepEqual(withRoofLink.objectRefs, ['roof']);
+  assert.deepEqual(withRoofLink.verifiedRefs, ['roof']);
+  assert.deepEqual(planVerifiedObjectMap(withRoofEntries, withRoofScheme)['detail-d-roof-alias-real'], ['roof']);
 });
 
 test('run-7 rev2：无 allowlist 命中的 must 一律 none，不产生 details', () => {

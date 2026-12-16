@@ -109,7 +109,7 @@ function buildFurniture(base: Record<string, unknown>): {
   }));
   const envelope = buildEnvelope(intent, levels, rooms, 'mat-structure', () => undefined);
   const warnings: string[] = [];
-  const result = buildInteriors(intent, rooms, envelope.walls, 0, 'mat-structure', (code) => warnings.push(code));
+  const result = buildInteriors(intent, rooms, envelope, 0, 'mat-structure', (code) => warnings.push(code));
   return { specs: result.interiors[0]?.furnitureSpecs ?? [], warnings };
 }
 
@@ -136,11 +136,15 @@ test('家具被既有家具占满时普通家具可丢弃并记录 warning', () 
     kind: 'table',
     roomId: 'room',
     anchor: { kind: 'center' },
-    footprint: { x: 4, z: 4 },
+    footprint: { x: 4, z: 3 },
     orientation: null,
     materialId: 'mat-structure',
     notes: null,
   };
+  // 剩余一行的中间两格是门，两端分别放一件小家具。
+  for (const corner of ['sw', 'se']) {
+    furniture.push({ ...furniture[0], id: corner, anchor: { kind: 'corner', corner }, footprint: { x: 1, z: 1 } });
+  }
   furniture.push({
     id: 'f-extra',
     name: '备用架',
@@ -154,8 +158,22 @@ test('家具被既有家具占满时普通家具可丢弃并记录 warning', () 
     notes: null,
   });
   const { specs, warnings } = buildFurniture(base);
-  assert.equal(specs.length, 1);
+  assert.equal(specs.length, 3);
   assert.ok(warnings.includes('furniture-dropped'));
+});
+
+test('先提交的落地角灯避开后列的书架，优先留在原来的暗角，并保持原稿顺序', () => {
+  const base = intentWithFurniture();
+  const item = (base['furniture'] as Record<string, unknown>[])[0]!;
+  const nw = { kind: 'corner', corner: 'nw' };
+  base['furniture'] = [
+    { ...item, id: 'light', kind: 'light', anchor: nw, footprint: { x: 1, z: 1 } },
+    { ...item, id: 'shelf', kind: 'shelf', anchor: nw, footprint: { x: 1, z: 4 }, height: 2 },
+  ];
+  const { specs, warnings } = buildFurniture(base);
+  assert.deepEqual(specs[0]?.bounds, { min: [4, 1, 3], max: [5, 2, 4] });
+  assert.deepEqual(specs[1]?.bounds, { min: [3, 1, 3], max: [4, 3, 7] });
+  assert.deepEqual(warnings, ['furniture-relocated']);
 });
 
 test('房间净尺寸连 1×1 都放不下时明确失败', () => {
@@ -192,7 +210,7 @@ test('房间净尺寸连 1×1 都放不下时明确失败', () => {
     intrusions: new Map([['room', 1]]),
   };
   assert.throws(
-    () => buildInteriors(intent, [room], [west, east], 0, 'mat-structure', () => undefined),
+    () => buildInteriors(intent, [room], { walls: [west, east], openings: [] }, 0, 'mat-structure', () => undefined),
     /连 1×1 家具都放不下/,
   );
 });
@@ -219,7 +237,7 @@ test('中心锚点在家具可用内矩形内展开，缺失家具的室内记 w
   }));
   const envelope = buildEnvelope(intent, levels, rooms, 'mat-structure', () => undefined);
   const warnings: string[] = [];
-  const result = buildInteriors(intent, rooms, envelope.walls, 0, 'mat-structure', (code) => warnings.push(code));
+  const result = buildInteriors(intent, rooms, envelope, 0, 'mat-structure', (code) => warnings.push(code));
   assert.equal(result.interiors.length, 1);
   const interior = result.interiors[0]!;
   assert.equal(interior.furnitureSpecs.length, 1);

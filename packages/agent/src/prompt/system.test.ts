@@ -1,26 +1,36 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { loadRegistry } from '@pg/blocks/load';
+import { writeArchive } from '@pg/core/archive';
+import { hashGrid } from '@pg/core/hash';
+import { API_VERSION, createWorld } from '@pg/geometry';
+import { createRunDir } from '@pg/store/run-dir';
+
 import { WINDOW_TOOLS } from '../facts.ts';
+import type { RunnerDeps, RunnerInput } from '../runner.ts';
 import { TOOL_NAMES } from '../tools/schemas.ts';
+import { resolveTarget } from '../voxel-target.ts';
 import { BUILD_PLAYBOOK_SECTION } from './build-playbook.ts';
 import { CRAFT_EXAMPLES, CRAFT_HINTS, CRAFT_SECTION } from './craft.ts';
 import { CRAFT_SMALL_SECTION } from './craft-small.ts';
 import { CRAFT2_SECTION } from './craft2.ts';
 import { BLUEPRINT_SECTION, DETAIL_SECTION, REFINE_SECTION, SKELETON_SECTION } from './staged.ts';
-import { FIXED_DESIGN_SECTION, systemPrompt } from './system.ts';
+import { FIXED_DESIGN_SECTION, QUALITY_FACTS_GUIDE, systemPrompt } from './system.ts';
 import { V02HINT_SECTION } from './v02hint.ts';
 
 const WORLD_DTS = readFileSync(new URL(import.meta.resolve('@pg/geometry/world.d.ts')), 'utf8');
 /**
  * 用这段 stub 拼出的 base system 的 sha256；锁定 base 不受 variant 分支影响。
- * 2026-10-19 小体量转向：base 与 craft-small 改用不排除室内的范围句，base 快照已同步更新；
- * 旧实验 variant 保留原句，由 OLD_VARIANTS_SHA256 锁定逐字节不变。
+ * 2026-10-19 小体量转向：base 与 craft-small 改用不排除室内的范围句；
+ * 2026-12 共享约定段加入质量事实解读指引，base 与旧实验 variant 快照同步更新。
  */
 const STUB_WORLD_DTS = 'declare const x: 1;';
-const BASE_SYSTEM_SHA256 = 'be61a942474dc13c1cb75ee6c13db94689d2b189846bc69d38572b26d0ab4027';
+const BASE_SYSTEM_SHA256 = '0b3d6570f46526797e32a6df362a55a1e340c47dc83804fe6202ad151822de74';
 /** 新旧范围句：base / craft-small 用新句，旧实验 variant 保留旧句以维持逐字节不变。 */
 const NEW_SCOPE =
   '默认完成外观、入口与可进入；题面或设计报告明确要求室内、家具、楼层时，室内也必须完成并达到与外观同等质量。';
@@ -30,8 +40,8 @@ function legacyBase(base: string): string {
   assert.ok(base.includes(NEW_SCOPE), '当前 base 应含新范围句');
   return base.replace(NEW_SCOPE, OLD_SCOPE);
 }
-/** 2026-10-19 加入 craft-small 前旧 variant 输出的合并 sha256；锁定旧实验提示逐字节不变。 */
-const OLD_VARIANTS_SHA256 = 'ccf3cb6b6a473e317c795b555120518772991bcea2aa9b041d2d7054c37f0e56';
+/** 旧 variant 输出的合并 sha256；共享约定段（质量事实指引）改动后同步更新。 */
+const OLD_VARIANTS_SHA256 = '97a080cb2b41c46e5ef09b6c6b5057c182433bb2c4d4338c33ea5ae8febbba76';
 
 /**
  * 自由造型路由句（决策 #112 修订，两组对称、任务无关）：
@@ -86,8 +96,10 @@ describe('systemPrompt', () => {
     ]) {
       assert.ok(fixed.includes(text), `缺少：${text}`);
     }
-    // 去掉 fixed 段与施工手册后与 free / 缺省逐字节相同，证明 free 分支没有其它变化。
-    assert.equal(fixed.replace(`${FIXED_DESIGN_SECTION}\n${BUILD_PLAYBOOK_SECTION}\n`, ''), dflt);
+    assert.doesNotMatch(fixed, /- write_design：/);
+    assert.match(fixed, /只读的已确认方案/);
+    assert.match(fixed, /先 read_code 检查现有初稿/);
+    assert.match(dflt, /- write_design：/);
     assert.ok(fixed.includes(BUILD_PLAYBOOK_SECTION));
     assert.ok(section < fixed.indexOf('## 施工手册'));
 
@@ -119,7 +131,7 @@ describe('systemPrompt', () => {
       assert.ok(fixed.includes(phase), `缺少阶段：${phase}`);
     }
     assert.equal((fixed.match(/验证点：/g) ?? []).length, 6, '六阶段各应有一个验证点');
-    assert.equal((fixed.match(/assert returned bounds/g) ?? []).length >= 6, true);
+    assert.match(fixed, /用 edit_code 在“追加建筑细节与场地”注释处追加/);
 
     // datum、API 地图、pitch 口径与 probe。
     for (const text of [
@@ -145,12 +157,8 @@ describe('systemPrompt', () => {
     assert.ok(fixed.includes('assertCellBounds(roof.bounds, roofB'));
     assert.ok(fixed.includes('rect 的 max 是最后一格'));
 
-    // 固定字符增量：free → fixed 只多了"已确认方案"与施工手册两段（各带一个换行）。
-    assert.equal(
-      fixed.length - free.length,
-      FIXED_DESIGN_SECTION.length + BUILD_PLAYBOOK_SECTION.length + 2,
-      'fixed 的字符增量应只来自两段新增文本',
-    );
+    assert.ok(fixed.length > free.length);
+    assert.equal(fixed.split(BUILD_PLAYBOOK_SECTION).length, 2);
   });
 
   it('massingEnabled：false 时不写 massing / read_massing；缺省与显式 true 相同且都保留（决策 #112）', () => {
@@ -158,9 +166,11 @@ describe('systemPrompt', () => {
     const off = systemPrompt({ ...params, massingEnabled: false });
     assert.ok(!off.includes('massing'), '关闭时不应出现 massing');
     assert.ok(!off.includes('read_massing'), '关闭时不应出现 read_massing');
-    // probe 是 Phase 3C 新增工具；为保持 free / 缺省提示逐字节不变，它只在 fixed 施工手册里点名，
-    // 因此 base 约定段不要求出现（工具本身仍由 schemas 暴露，另见 probe.test.ts）。
-    for (const t of TOOL_NAMES.filter((n) => !n.includes('massing') && n !== 'probe' && n !== 'plan')) {
+    assert.ok(
+      off.includes(`最后 3 轮是提交窗口：只能用 ${WINDOW_TOOLS.filter((t) => !t.includes('massing')).join('、')}。`),
+    );
+    // probe 已在约定段连招中点名；plan 只在 fixed 施工手册里点名，因此 base 约定段不要求出现。
+    for (const t of TOOL_NAMES.filter((n) => !n.includes('massing') && n !== 'plan')) {
       assert.ok(off.includes(t), `关闭时仍应保留 ${t}`);
     }
     const dflt = systemPrompt(params);
@@ -386,14 +396,13 @@ describe('systemPrompt', () => {
     );
   });
 
-  it('约定段提到的 snake_case 名字，除方块 id 外都是工具名；base 工具都被提到（probe 见 fixed 手册）', () => {
+  it('约定段提到的 snake_case 名字，除方块 id 外都是工具名；base 工具都被提到（plan 见 fixed 手册）', () => {
     const blockIds = new Set([...WORLD_DTS.matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1]));
     const words = new Set([...conventions.matchAll(/\b[a-z]+(?:_[a-z]+)+\b/g)].map((m) => m[0]));
     const nonBlock = [...words].filter((w) => !blockIds.has(w)).sort();
-    // probe / plan 在 fixed 施工手册里点名；free 约定段为锁定逐字节不变而不写它们。
-    assert.deepEqual(nonBlock, TOOL_NAMES.filter((t) => t.includes('_') && t !== 'probe' && t !== 'plan').sort());
-    for (const t of TOOL_NAMES.filter((n) => n !== 'probe' && n !== 'plan'))
-      assert.ok(conventions.includes(t), `约定段没有提到 ${t}`);
+    // plan 只在 fixed 施工手册里点名；probe 已在推荐连招中出现。
+    assert.deepEqual(nonBlock, TOOL_NAMES.filter((t) => t.includes('_') && t !== 'plan').sort());
+    for (const t of TOOL_NAMES.filter((n) => n !== 'plan')) assert.ok(conventions.includes(t), `约定段没有提到 ${t}`);
     const fixed = systemPrompt({
       worldDts: STUB_WORLD_DTS,
       maxTurns: 60,
@@ -429,9 +438,37 @@ describe('systemPrompt', () => {
     assert.ok(!conventions.includes('不做内饰'), '默认范围表述不应再排除室内');
   });
 
-  it('写明 edit_code 与 check_code 可同轮、view_building 可多视图（首批运行 #3）', () => {
-    assert.ok(conventions.includes('edit_code 与 check_code 可以在同一轮一起调用'));
+  it('写明 edit_code 自动检查与推荐连招、view_building 可多视图（首批运行 #3）', () => {
+    assert.ok(conventions.includes('edit_code 成功后会自动 check_code'));
+    assert.ok(conventions.includes('write_code → check_code → view_building'));
+    assert.ok(conventions.includes('edit_code → view_building / probe'));
     assert.ok(conventions.includes('一次可要多张视图（最多 4 张）'));
+  });
+
+  it('质量事实指引：说明质量行含义、自查方向与非硬门，且保持简短', () => {
+    assert.ok(QUALITY_FACTS_GUIDE.length <= 320, `质量事实指引 ${String(QUALITY_FACTS_GUIDE.length)} 字符过长`);
+    for (const text of [
+      '质量·',
+      '明度 4 档占比',
+      '暴露同材质平墙 Top3',
+      '洞口对齐/宽度/同面净距',
+      '屋面顶面 y 范围',
+      '剔除 roof 调用后的体量',
+      '只是事实提示，不判合格',
+      '至少 3–4 档明度',
+      '避免大面积同材质平墙',
+      '门窗按开间对齐',
+      '屋面檐口/屋脊/挑檐有层次',
+      '体量与层数符合设计',
+      '部件/体量合理',
+      '重新 check_code / view_building',
+    ]) {
+      assert.ok(QUALITY_FACTS_GUIDE.includes(text), `质量事实指引缺少：${text}`);
+    }
+    assert.ok(conventions.includes(QUALITY_FACTS_GUIDE));
+    assert.ok(conventions.indexOf(QUALITY_FACTS_GUIDE) > conventions.indexOf('## 测量'));
+    assert.ok(conventions.indexOf(QUALITY_FACTS_GUIDE) < conventions.indexOf('## 工作方式'));
+    assert.ok(!QUALITY_FACTS_GUIDE.includes('必须'), '质量事实只是指引，不应写成硬性命令');
   });
 
   it('不出现 v0.2 的工具与闸门', () => {
@@ -484,4 +521,233 @@ describe('systemPrompt', () => {
       }).endsWith('declare const x: 1;\n```\n'),
     );
   });
+});
+
+it('Studio 逐格造型手册只投影真实接口，固定施工与草模任务保留原文', () => {
+  const params = {
+    worldDts: WORLD_DTS,
+    maxTurns: 60,
+    submitWindow: 3,
+    windowTools: WINDOW_TOOLS,
+    variant: 'studio',
+    massingEnabled: false,
+  } as const;
+  const studio = systemPrompt(params);
+  for (const token of [
+    'type Material =',
+    'type Point =',
+    'interface Bounds {',
+    'interface World {',
+    'box(from:',
+    'surfaceShell(options:',
+  ])
+    assert.ok(studio.includes(token), token);
+  assert.ok(!studio.includes('plinth(options:'));
+  assert.ok(systemPrompt({ ...params, designAuthority: 'fixed' }).includes(WORLD_DTS));
+  assert.ok(systemPrompt({ ...params, massingEnabled: true }).includes(WORLD_DTS));
+  assert.ok(systemPrompt({ ...params, worldDts: STUB_WORLD_DTS }).includes(STUB_WORLD_DTS));
+});
+
+it('Studio 单独传原稿时先看图再局部改稿，空白任务、固定方案与其他变体维持原流程', () => {
+  const params = {
+    worldDts: STUB_WORLD_DTS,
+    maxTurns: null,
+    submitWindow: 2,
+    windowTools: WINDOW_TOOLS,
+    variant: 'studio',
+  } as const;
+  const seeded = systemPrompt({ ...params, refineSeed: true });
+  assert.match(seeded, /第一轮依次调用 read_code、check_code、view_building/u);
+  assert.match(seeded, /只用 edit_code/u);
+  assert.match(seeded, /同一角度/u);
+  assert.match(seeded, /原题全部必经点/u);
+  assert.doesNotMatch(seeded, /write_code|write_design|read_design|massing/u);
+  assert.match(systemPrompt(params), /第一轮只调用 write_design/u);
+  for (const variant of ['studio', 'base', 'detail', 'refine'] as const) {
+    const other = { ...params, variant, ...(variant === 'studio' ? { designAuthority: 'fixed' as const } : {}) };
+    assert.equal(systemPrompt({ ...other, refineSeed: true }), systemPrompt(other));
+  }
+});
+
+it('Studio 精修阶段的工具、执行限制、事实行与提交同步，复用原有全景验收', async (t) => {
+  // 两格碰撞夹具、占位代码与模拟渲染只用于校验工具顺序和动线过期。
+  const dir = mkdtempSync(join(tmpdir(), 'studio-refine-'));
+  const store = createRunDir(dir, 'refine');
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const registry = loadRegistry();
+  const fixture = createWorld(registry.table);
+  fixture.world.box([0, 0, 0], [1, 0, 0], 'stone');
+  const { grid } = fixture.compose();
+  const hash = hashGrid(grid);
+  const archive = writeArchive(grid, API_VERSION);
+  const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+  const assets = { source: 'fallback', mcVersion: null, models: 0, coveredBlocks: 0, states: 0, textures: 0 } as const;
+  const unused = (): never => {
+    throw new Error('离线精修协议测试不应触发真实调用');
+  };
+  const deps: RunnerDeps = {
+    client: { complete: unused },
+    store,
+    clock: () => 0,
+    countTokens: () => 0,
+    worldDts: STUB_WORLD_DTS,
+    versions: {
+      git: { commit: 'test', dirty: false, diff: null },
+      node: '24',
+      precheck: 'p',
+      sandbox: 's',
+      worldApi: API_VERSION,
+      worldDts: 'd',
+      archiveFormat: 1,
+      analysis: 'a',
+    },
+    check: {
+      registry,
+      prechecker: { check: () => Promise.resolve({ kind: 'ok' }) },
+      runCode: () =>
+        Promise.resolve({
+          kind: 'ok',
+          hash,
+          grid,
+          archive,
+          wallMs: 1,
+          report: { hash, status: 'ok', calls: grid.calls().length, overlaps: [], console: [], consoleTruncated: 0 },
+        }),
+    },
+    render: (_bytes, req) =>
+      Promise.resolve({
+        kind: 'ok',
+        wallMs: 1,
+        images: req.views.map((view) => ({
+          view,
+          png,
+          sha256: createHash('sha256').update(png).digest('hex'),
+          pixelsPerCell: 8,
+          bbox: [0, 0, 4, 4],
+          frameFill: 0.5,
+          camera: {
+            position: [0, 0, 0],
+            target: [0, 0, 0],
+            up: [0, 1, 0],
+            left: 0,
+            right: 1,
+            top: 1,
+            bottom: 0,
+            near: 0.1,
+            far: 9,
+          },
+        })),
+        scene: {
+          cells: 2,
+          faces: 0,
+          belowGround: 0,
+          skipped: 0,
+          fallbackColor: [],
+          simplified: {},
+          blockedRequests: 0,
+          officialCells: 0,
+          assets,
+        },
+        version: {
+          protocol: 1,
+          chrome: 'c',
+          puppeteer: 'p',
+          three: 't',
+          flags: [],
+          webglRenderer: 'w',
+          cpuModel: 'cpu',
+          assets,
+        },
+      }),
+  };
+  const input: RunnerInput = {
+    task: { raw: '', fed: '', source: null },
+    seed: 0,
+    limits: { maxCostCny: 1, maxTurns: null, submitWindow: 2, wallMs: 60000 },
+    config: null,
+    mode: 'script',
+    variant: 'studio',
+    requireRoute: 'built',
+    initialDraft: { code: 'const fixture = 1;' },
+  };
+  for (const extra of [
+    { initialDraft: { code: ' ' } },
+    { initialDesign: '测试' },
+    { initialImages: [] },
+    { requireDesign: true },
+  ]) {
+    assert.ok(resolveTarget({ ...input, ...extra }, deps).tools.some((tool) => tool.function.name === 'write_design'));
+  }
+  const target = resolveTarget(input, deps);
+  assert.doesNotMatch(
+    target.system(input, input.limits) + JSON.stringify(target.tools),
+    /write_code|write_design|read_design/u,
+  );
+  const budget = {
+    images: 0,
+    imageBytes: 0,
+    inWindow: false,
+    remainingCny: () => 1,
+    reserveSubrun: unused,
+    settleSubrun: unused,
+  };
+  const session = target.create(input, budget);
+  const invoke = (turn: number, ...calls: [string, unknown?][]) =>
+    session.runTools(
+      calls.map(([name, args], i) => ({
+        id: 'call_' + String(turn) + '_' + String(i),
+        type: 'function',
+        function: { name, arguments: JSON.stringify(args ?? {}) },
+      })),
+      new Set(),
+      { store, turn, seed: 0, clock: deps.clock, budget },
+    );
+  const edit: [string, unknown] = ['edit_code', { edits: [{ find: '1;', replace: '2;' }] }];
+  const submit: [string, unknown] = ['submit', { note: '离线协议测试' }];
+  const walk: [string, unknown] = [
+    'probe',
+    {
+      route: [
+        [0, 1, 0],
+        [1, 1, 0],
+      ],
+    },
+  ];
+  const facts = (nextTurn: number) =>
+    session.formatFacts({
+      ...input.limits,
+      nextTurn,
+      spentCny: 0,
+      elapsedMs: 1,
+      window: { remaining: null, entering: true },
+    });
+  assert.doesNotMatch(facts(1), /write_code|write_design/u);
+  const first = await invoke(
+    1,
+    ['write_design', { content: '测试' }],
+    ['write_code', { code: '替换' }],
+    ['read_code'],
+    ['check_code'],
+    walk,
+    ['view_building'],
+    edit,
+    submit,
+  );
+  assert.deepEqual(
+    first.summaries.map((s) => s.status),
+    ['invalid-tool-call', 'invalid-tool-call', 'ok', 'ok', 'ok', 'ok', 'invalid-tool-call', 'invalid-tool-call'],
+  );
+  assert.match(facts(2), /已返回原稿全景/u);
+  const changed = await invoke(2, edit, submit);
+  assert.equal(changed.submitted, false);
+  assert.match(facts(3), /同一视角/u);
+  assert.equal((await invoke(3, ['view_building'], submit)).submitted, false);
+  const missingRoute = await invoke(4, submit);
+  assert.equal(missingRoute.submitted, false);
+  assert.match(missingRoute.toolMessages[0]?.content ?? '', /动线证据/u);
+  const proven = await invoke(5, walk, submit);
+  assert.equal(proven.submitted, true, JSON.stringify(proven.summaries));
 });

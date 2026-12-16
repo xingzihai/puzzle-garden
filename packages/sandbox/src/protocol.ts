@@ -91,7 +91,7 @@ export const workerRequestSchema = z
   .object({
     id: z.int().positive(),
     code: z.string().refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_CODE_BYTES, {
-      message: `代码超过 ${String(MAX_CODE_BYTES)} 字节上限`,
+      error: `代码超过 ${String(MAX_CODE_BYTES)} 字节上限`,
     }),
   })
   .readonly();
@@ -168,6 +168,26 @@ export const overlapSampleDetailSchema = z
   })
   .readonly();
 const overlapPointSchema = z.tuple([z.int(), z.int(), z.int()]).readonly();
+const maskedFixtureSchema = z
+  .strictObject({
+    block: z
+      .string()
+      .max(128)
+      .regex(/^[a-z0-9_]+$/u),
+    point: overlapPointSchema,
+    line: z.int().min(0),
+    carveLine: z.int().min(0),
+  })
+  .readonly();
+const maskedFixturesSchema = z
+  .strictObject({
+    cells: z.int().positive(),
+    samples: z.array(maskedFixtureSchema).min(1).max(8).readonly(),
+  })
+  .refine(
+    ({ cells, samples }) => samples.length <= cells && new Set(samples.map((s) => s.block)).size === samples.length,
+  )
+  .readonly();
 
 export const overlapGroupSchema = z
   .strictObject({
@@ -185,6 +205,8 @@ export const overlapSummarySchema = z
     lostDecor: z.int().min(0),
     groups: z.array(overlapGroupSchema).max(3).readonly(),
     groupsOmitted: z.int().min(0),
+    maskedFixtures: maskedFixturesSchema.optional(),
+    clearedFixtures: maskedFixturesSchema.optional(),
   })
   .readonly();
 export type OverlapSampleDetail = z.infer<typeof overlapSampleDetailSchema>;
@@ -204,7 +226,7 @@ export const overlapSchema = z
   .refine(
     (o) =>
       o.sampleDetail === undefined || (o.kind === 'cross-layer' && o.lostDecor !== undefined && o.sample !== undefined),
-    { message: 'sampleDetail 必须绑定跨层 lostDecor 的 sample' },
+    { error: 'sampleDetail 必须绑定跨层 lostDecor 的 sample' },
   )
   .readonly();
 export type OverlapReport = z.infer<typeof overlapSchema>;
@@ -261,7 +283,7 @@ export type ChildInput = z.infer<typeof childInputSchema>;
 export const runInputSchema = z
   .strictObject({
     code: z.string().refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_CODE_BYTES, {
-      message: `代码超过 ${String(MAX_CODE_BYTES)} 字节上限`,
+      error: `代码超过 ${String(MAX_CODE_BYTES)} 字节上限`,
     }),
     seed: z
       .int()

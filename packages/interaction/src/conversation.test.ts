@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import type { ChatClient } from '@pg/llm/client';
-import type { ChatResponse, Usage } from '@pg/llm/schema';
+import type { ChatRequest, ChatResponse, Usage } from '@pg/llm/schema';
 
 import type { BuildBrief } from './build.ts';
 import { runDesignConversation } from './conversation.ts';
@@ -218,6 +218,9 @@ test('fake：无澄清问题 → 直接设计 → 确认 → artifacts 与 sessi
   assert.equal(result.artifacts === null, false);
   assert.equal(result.state.stage, 'compile');
   assert.equal(result.state.confirmedDesignRevision, 1);
+  assert.equal(result.scheme.meta.status, 'confirmed');
+  assert.deepEqual(result.scheme, result.state.designs.at(-1));
+  assert.match(result.brief?.designMarkdown ?? '', /状态：已确认/);
   assert.equal(result.questions.length, 0);
   assert.equal(result.answers.length, 0);
   assert.equal(result.revisions, 1);
@@ -243,6 +246,41 @@ test('fake：无澄清问题 → 直接设计 → 确认 → artifacts 与 sessi
   }
   assert.equal(io.asked.length, 1);
   assert.match(io.asked[0] ?? '', /是否确认方案/);
+});
+
+test('fake：需求抽取默认关闭 thinking，DesignConversationOptions.thinking 显式覆盖生效', async () => {
+  const graph = exampleRequirements();
+  const captured: ChatRequest[] = [];
+  const makeClient = (): ChatClient => {
+    const inner = fakeClient({ requirements: [graph], schemes: [schemeFor(graph)] });
+    return {
+      complete(request, options) {
+        captured.push(request);
+        return inner.complete(request, options);
+      },
+    };
+  };
+
+  await runDesignConversation(
+    makeClient(),
+    { sessionId: 'ses-conv-thinking-default', task: '在村口做一间小茶室。' },
+    askOnlyIO(['yes']),
+    { storage: memoryStorage(), designMode: 'legacy' },
+  );
+  const defaultRequest = captured.find((request) => request.tools[0]?.function.name === 'submit_requirements');
+  assert.ok(defaultRequest !== undefined);
+  assert.deepEqual(defaultRequest.thinking, { type: 'disabled' });
+
+  captured.length = 0;
+  await runDesignConversation(
+    makeClient(),
+    { sessionId: 'ses-conv-thinking-override', task: '在村口做一间小茶室。' },
+    askOnlyIO(['yes']),
+    { storage: memoryStorage(), designMode: 'legacy', thinking: 'enabled' },
+  );
+  const overrideRequest = captured.find((request) => request.tools[0]?.function.name === 'submit_requirements');
+  assert.ok(overrideRequest !== undefined);
+  assert.deepEqual(overrideRequest.thinking, { type: 'enabled' });
 });
 
 test('fake：2 个问题 → 用户回答 → 需求 revision+1 → 设计', async () => {

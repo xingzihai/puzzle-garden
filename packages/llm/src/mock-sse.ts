@@ -86,13 +86,53 @@ function isComplete(response: ChatResponse | PartialResponse): response is ChatR
   return 'message' in response;
 }
 
+/**
+ * 把 rawArguments 解析为「最终 tool_calls 下标 → 原文」。
+ * 新响应已是最终下标；旧记录里 index 是供应方流式 index（旧拼装按排序后的 calls 顺序 push），
+ * 若与最终下标不一致，按顺序重映射到参数被替换为 "{}" 的调用位置，避免丢掉原文改发合法 "{}"。
+ */
+function rawArgumentMap(response: ChatResponse): Map<number, string> {
+  const calls = response.message.tool_calls ?? [];
+  const map = new Map<number, string>();
+  if (response.rawArguments.length === 0 || calls.length === 0) return map;
+  const isCandidate = (position: number): boolean =>
+    Number.isInteger(position) &&
+    position >= 0 &&
+    position < calls.length &&
+    calls[position]?.function.arguments === '{}';
+  const allFinal = response.rawArguments.every((entry, i) => {
+    if (!isCandidate(entry.index)) return false;
+    return response.rawArguments.findIndex((other) => other.index === entry.index) === i;
+  });
+  if (allFinal) {
+    for (const entry of response.rawArguments) map.set(entry.index, entry.text);
+    return map;
+  }
+  const candidates = calls.flatMap((call, position) => (call.function.arguments === '{}' ? [position] : []));
+  const entries = [...response.rawArguments].sort((a, b) => a.index - b.index);
+  if (entries.length > calls.length) throw new Error('rawArguments 条目多于 tool_calls，无法恢复参数原文');
+  const remaining: typeof entries = [];
+  for (const entry of entries) {
+    if (isCandidate(entry.index) && !map.has(entry.index)) map.set(entry.index, entry.text);
+    else remaining.push(entry);
+  }
+  const free = calls.map((_call, position) => position).filter((position) => !map.has(position));
+  const freeCandidates = candidates.filter((position) => !map.has(position));
+  const ordered = [...freeCandidates, ...free.filter((position) => !freeCandidates.includes(position))];
+  for (const [i, entry] of remaining.entries()) {
+    const position = ordered[i];
+    if (position !== undefined) map.set(position, entry.text);
+  }
+  return map;
+}
+
 /** 完整响应的 tool_call：被替换成 "{}" 的参数用 rawArguments 里的原文发出，保证往返一致。 */
 function callsOf(response: ChatResponse | PartialResponse, options: EncodeSseOptions): WireCall[] {
   if (!isComplete(response)) {
     const callId = options.callId ?? defaultCallId;
     return response.arguments.map((a) => ({ index: a.index, id: callId(a.index), name: a.name ?? '', args: a.text }));
   }
-  const raw = new Map(response.rawArguments.map((r) => [r.index, r.text]));
+  const raw = rawArgumentMap(response);
   return (response.message.tool_calls ?? []).map((call, index) => ({
     index,
     id: call.id,

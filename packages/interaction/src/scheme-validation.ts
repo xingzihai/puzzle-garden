@@ -330,10 +330,17 @@ export function checkDesignScheme(scheme: DesignSchemeData, ctx: z.RefinementCtx
           message: `家具 ${furniture.id} 引用了不存在的材质 ${furniture.materialId}`,
         });
       }
-      // 家具只要求与所属空间有重叠：灯具、招牌、坐凳可以局部外挑，
-      // 但不能完全落在空间之外。空间引用本身已在上面校验。
+      // 室内允许局部外挑。室外空间只记录一层铺装；其上的家具应落在顶面、投影在铺装内。
       const space = spaceById.get(interior.spaceId);
-      if (space !== undefined && !boundsOverlap(furniture.bounds, space.bounds)) {
+      const onPaving =
+        space?.kind === 'outdoor' &&
+        furniture.bounds.min[1] === space.bounds.max[1] &&
+        furniture.bounds.max[1] <= scheme.site.bounds.max[1] &&
+        furniture.bounds.min[0] >= space.bounds.min[0] &&
+        furniture.bounds.max[0] <= space.bounds.max[0] &&
+        furniture.bounds.min[2] >= space.bounds.min[2] &&
+        furniture.bounds.max[2] <= space.bounds.max[2];
+      if (space !== undefined && !onPaving && !boundsOverlap(furniture.bounds, space.bounds)) {
         ctx.addIssue({
           code: 'custom',
           path: ['interiors', index, 'furnitureSpecs', furnitureIndex, 'bounds'],
